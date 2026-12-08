@@ -70,3 +70,20 @@
 ### 实测
 - x86 native：smoke 16 项 0 failures（239ms）。
 - 板上：SMOKE_WORKERS=2/3/4 ALL PASSED ×3（~1.0s）、stress_cancel 干净、repro_pp 20 万 yield PASS。
+
+## 2026-12-08 — back-vs-TLS 性能 A/B（bench_switch，同代码仅 back 访问路径不同）
+
+| 场景 | TLS 版 | task->back 版 | 差 |
+|---|---|---|---|
+| 板上 w1 self-yield | 307.6 ns | 357.5 ns | **+50ns (+16%)** |
+| 板上 w1 ping-pong | 308.3 ns | 308.3 ns | **0** |
+| x86 w1 self-yield | 60.5 ns | 60.5 ns | 0 |
+| x86 w1 ping-pong | 92.6 ns | 92.5 ns | 0 |
+| x86 w2 self-yield | ~218 ns | ~224 ns | 噪声内 |
+| 板上 w2（field） | — | self-yield ~1.5µs / ping-pong ~665ns | mutex 争用主导，50ns 不可见 |
+
+- 差异只在板上（aarch64 顺序核）+ self-yield 形态可见；反汇编 field 版静态指令更少
+  （4 条 vs 6 条、帧 32B vs 48B），慢在运行时 load 依赖链（tls_task→back 两级串行 load）。
+- 结论：**真实形态（多协程 ping-pong / IO 阻塞 / 多 worker 争用）下影响 = 0～噪声**；
+  极端 self-yield 小核形态 +16%。正确性收益（多 worker 不崩）远大于代价。
+- 若要消除：yield 改 bridge 式栈传参（libgo 形态，0 load）——protocol 改造，暂不做。
