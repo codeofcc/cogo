@@ -352,3 +352,60 @@ dispatch）→ OS 置 stage=2 → 协程后跑置 stage=1 **覆盖** → 协程
 `while(stage<1)` 删除。修后：diag_mixed 2000 轮 ALL OK、smoke_sync x86
 + TSan 全绿。**教训：混合 OS/协程测试必须先确立"谁先持锁"，否则 stage
 握手会被抢跑打乱**。
+
+## 2026-12-08 — milestone 6: netio（reactor + fd 等待 + 静态 hook 层）✅ 双端全绿
+
+### 交付
+- `src/cogo/netio.c`（~1,380 行单文件）：fd 表（per-fd 超时）+ 单 epoll
+  reactor 线程（level-triggered、MOD arm）+ `fd_wait`（唯一等待原语 =
+  epoll + suspend_until）+ 显式 socket API（cogo_net_read/...）+ STATIC
+  hook 层（libc 形状 wrapper + original 别名走 syscall()，不走 dlsym）+
+  install/describe 状态机。
+- `tests/smoke_netio.c`（~530 行 11 节）：fd_basic/park_read/backpressure/
+  read_timeout/cancel_read/concurrent/tcp_loop/hook_install/hook_park/
+  close_clears 等。
+- smoke_netio 全绿：x86 非 TSan ×5、x86 TSan（0 warnings）、板上 4/4。
+
+### errno 跨协程迁移 bug（本次最深的坑，档案级）
+- **现象**：板上/x86 `read_timeout` 与 `cancel_read` 断言失败——协程里
+  `cogo_net_read` 超时返回 -1 后读到 errno=2（ENOENT），而 netio 明明写了
+  EAGAIN(11)。5/5 稳定复现，且"errno 指针"每轮漂移 ±0x8010000 系
+  （pthread 栈区间距）。
+- **排查排除**：libc 绑定正常（GOT 直指 libc）、fs/TCB 正常
+  （ARCH_GET_FS + inline asm）、最小复现 pthread/cogo_sleep_ms 均正常、
+  LD_BIND_NOW 无效。
+- **根因链**：glibc 把 `__errno_location()` 声明 `__attribute_const__` →
+  clang 把 rw_generic 内所有 errno 访问 CSE/hoist 成挂起前的一次取槽
+  （缓存在 callee-saved 寄存器，反汇编实证：`mov %rax,%r14` 后整个函数
+  再无 `call __errno_location@plt`）→ 协程在 fd_wait 挂起后被**另一个
+  worker** 恢复 → 写 EAGAIN 落在**旧线程**的 TLS errno 槽，测试读当前
+  线程槽 → 陈旧值。**noinline 单纯转发不救**：转发函数仍是 const 纯
+  函数，调用照样被 hoist 跨过挂起点。
+- **修复（定版）**：netio.c 内 `cogo_errno_loc()` = noinline + 经
+  `static int *(*volatile)` 函数指针间接调 `__errno_location` +
+  `#undef errno / #define errno (*cogo_errno_loc())`。volatile 读是
+  编译器可观测副作用、fd_wait 是不透明调用（可能改指针全局）→ 取槽
+  不可 hoist 到挂起前，每次 errno 访问都拿**当前线程**槽 = hook 层
+  承诺的 POSIX 视角。修后 x86 ×5 + TSan + 板 4/4 全绿。
+- **适用面**：M:N 协程库里"挂起后再访问 errno"的一切代码。cogo 其余
+  模块错误码走 cogo_result 不用 errno，仅 hook 层受影响。
+
+### 次级修复
+- **arm64 无 SYS_poll**：aarch64 内核只有 ppoll → raw_poll 加
+  `#if defined(SYS_poll)` 回退 ppoll（timespec 换算，语义等价）。
+- **TSan race（测试侧）**：parked_reader 先 `atomic_store(s_r2_got)` 后
+  `memcpy(s_r2_buf)` → 主线程见标志即读 buf，TSan 报 race。改为
+  **data first, flag second**（与 publish-before-suspend 同族原则）→
+  TSan 0 warnings。
+- **smoke_context.c 三参跟进**：cogo_ctx_jump 三参签名后 ctx 冒烟测试
+  4 处补 `NULL` 第三参。
+- **板上 4×6 回归解读**：run1 smoke_sync exit=124 + mixed FAIL =
+  板上二进制落后于 cfc3cf6 的 mixed 防护（FAIL 行号 211 vs 212 为证）；
+  重传后板上 sync 6/6 全绿，非新 bug。
+
+### M6 设计不变量（进清单）
+11. **hook 层内一切 errno 访问必须经 `cogo_errno_loc()`**（netio.c 的
+    `#define errno`）；新增代码若在挂起后读写 errno，禁止直接调
+    `__errno_location()`（const 属性 = 会被 hoist 跨挂起）。
+12. **publish 顺序铁律（测试同样适用）**：先写数据、后置标志；标志用
+    atomic，数据靠 release/acquire 传递 happens-before。

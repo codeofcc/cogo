@@ -1,0 +1,1376 @@
+/*
+ * cogo/netio.c - reactor, fd table, explicit socket API, STATIC libc hooks
+ *
+ * One file on purpose: the hook layer and the reactor share the fd table
+ * and the install state machine, and the predecessor's split across five
+ * files with friend classes is exactly the shape that made "is the hook
+ * really installed?" unanswerable.
+ *
+ * Layout:
+ *   1. fd table            - per-fd timeouts, registered set, epoll state
+ *   2. reactor             - one epoll thread, level-triggered, MOD to arm
+ *   3. fd_wait             - the single wait primitive (epoll + suspend)
+ *   4. explicit socket API - cogo_net_read/... built on fd_wait
+ *   5. STATIC hook layer   - libc-shaped wrappers + original aliases
+ *   6. install/describe    - the state machine + the debug report
+ *
+ * Originals (the "call libc for real" path) go through syscall(SYS_...)
+ * unconditionally - NOT through dlsym(RTLD_NEXT) (that fails on static
+ * links, netio.h) and NOT through libc.a internal aliases alone (glibc's
+ * libc.a has no __recv/__send). syscall() is the one path that behaves
+ * identically across dynamic, static, glibc and bionic. Where libc.a does
+ * export an alias (weak-extern declared) we prefer it so errno/timeout
+ * quirks stay libc-native, and fall back to syscall() when it resolves to
+ * NULL; cogo_netio_describe() reports which were found.
+ *
+ * Lock ordering (one-way): fd_mu -> g_lock (fd_wait arms the waiter under
+ * fd_mu, then wakes outside it). The reactor thread takes fd_mu, never
+ * g_lock. No path takes g_lock and then fd_mu.
+ */
+#define _GNU_SOURCE /* for SYS_* and accept4 constants via headers */
+
+#include "cogo/netio.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "cogo/cogo.h"
+#include "cogo/timer.h"
+#include "internal.h"
+
+/* ---------------------------------------------------------------- */
+/* errno across coroutine migration                                   */
+/*                                                                    */
+/* glibc declares __errno_location() __attribute_const__, so the      */
+/* compiler CSEs every call inside a function: the pointer is taken   */
+/* once (usually cached in a callee-saved register) and reused. That  */
+/* is correct for plain threads, but a coroutine that suspends in     */
+/* fd_wait may be resumed on a DIFFERENT worker thread - the cached   */
+/* pointer then names the old thread's TLS errno slot, so             */
+/* "errno = EAGAIN" writes where the caller will never look.          */
+/*                                                                    */
+/* Defeat the CSE inside this file: our own non-const, noinline       */
+/* wrapper forces a fresh __errno_location() at every use, so all     */
+/* errno reads/writes after a resume name the *current* thread's      */
+/* slot - exactly the POSIX view the hook layer promises.             */
+/* ---------------------------------------------------------------- */
+static int *(*volatile cogo_errno_fp)(void);
+static int *cogo_errno_loc(void) __attribute__((noinline));
+static int *cogo_errno_loc(void) {
+    /* volatile function pointer: opaque to the optimizer, so every
+     * call is a genuine, un-foldable call into libc. */
+    if (!cogo_errno_fp) {
+        cogo_errno_fp = __errno_location;
+    }
+    return cogo_errno_fp();
+}
+#undef errno
+#define errno (*cogo_errno_loc())
+
+/* ---------------------------------------------------------------- */
+/* raw originals                                                     */
+/* ---------------------------------------------------------------- */
+
+static ssize_t raw_read(int fd, void *buf, size_t n) {
+    return (ssize_t)syscall(SYS_read, fd, buf, n);
+}
+static ssize_t raw_write(int fd, const void *buf, size_t n) {
+    return (ssize_t)syscall(SYS_write, fd, buf, n);
+}
+static ssize_t raw_readv(int fd, const struct iovec *iov, int cnt) {
+    return (ssize_t)syscall(SYS_readv, fd, iov, cnt);
+}
+static ssize_t raw_writev(int fd, const struct iovec *iov, int cnt) {
+    return (ssize_t)syscall(SYS_writev, fd, iov, cnt);
+}
+static ssize_t raw_recvfrom(int fd, void *buf, size_t n, int flags,
+                            struct sockaddr *src, socklen_t *slen) {
+    return (ssize_t)syscall(SYS_recvfrom, fd, buf, n, flags, src, slen);
+}
+static ssize_t raw_sendto(int fd, const void *buf, size_t n, int flags,
+                          const struct sockaddr *dst, socklen_t dlen) {
+    return (ssize_t)syscall(SYS_sendto, fd, buf, n, flags, dst, dlen);
+}
+static int raw_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
+#if defined(SYS_poll)
+    return (int)syscall(SYS_poll, fds, nfds, timeout_ms);
+#else
+    /* aarch64 (and other new-ish ABIs) has no poll syscall - only ppoll.
+     * Same semantics: ms timeout, -1 = infinite; EINTR handling unchanged. */
+    struct timespec ts, *tsp = NULL;
+    if (timeout_ms >= 0) {
+        ts.tv_sec = timeout_ms / 1000;
+        ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+        tsp = &ts;
+    }
+    return (int)syscall(SYS_ppoll, fds, nfds, tsp, NULL);
+#endif
+}
+static int raw_close(int fd) {
+    return (int)syscall(SYS_close, fd);
+}
+static int raw_accept(int fd, struct sockaddr *addr, socklen_t *len) {
+    return (int)syscall(SYS_accept4, fd, addr, len, 0);
+}
+static int raw_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    return (int)syscall(SYS_connect, fd, addr, len);
+}
+static int raw_socket(int dom, int type, int proto) {
+    return (int)syscall(SYS_socket, dom, type, proto);
+}
+static int raw_socketpair(int dom, int type, int proto, int sv[2]) {
+    return (int)syscall(SYS_socketpair, dom, type, proto, sv);
+}
+static int raw_pipe(int fds[2]) {
+    return (int)syscall(SYS_pipe2, fds, 0);
+}
+static int raw_dup(int fd) {
+    return (int)syscall(SYS_dup, fd);
+}
+static int raw_dup2(int oldfd, int newfd) {
+    return (int)syscall(SYS_dup3, oldfd, newfd, 0);
+}
+static int raw_fcntl(int fd, int cmd, long arg) {
+    return (int)syscall(SYS_fcntl, fd, cmd, arg);
+}
+static int raw_select(int nfds, fd_set *r, fd_set *w, fd_set *e,
+                      struct timeval *tv) {
+    /* pselect6 with zero sigmask is select with POSIX semantics */
+    struct timespec ts, *tsp = NULL;
+    if (tv) {
+        ts.tv_sec = tv->tv_sec;
+        ts.tv_nsec = tv->tv_usec * 1000;
+        tsp = &ts;
+    }
+    return (int)syscall(SYS_pselect6, nfds, r, w, e, tsp, NULL);
+}
+static int raw_nanosleep(const struct timespec *req, struct timespec *rem) {
+    return (int)syscall(SYS_nanosleep, req, rem);
+}
+static int raw_usleep(unsigned int us) {
+    struct timespec ts;
+    ts.tv_sec = us / 1000000u;
+    ts.tv_nsec = (long)(us % 1000000u) * 1000L;
+    while (raw_nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+        /* interrupted: retry with the remaining time */
+    }
+    return 0;
+}
+static unsigned int raw_sleep(unsigned int sec) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)sec;
+    ts.tv_nsec = 0;
+    while (raw_nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+        /* interrupted: retry with the remaining time */
+    }
+    return 0;
+}
+
+/* libc.a aliases, resolved weakly; NULL means "use the raw syscall". */
+extern ssize_t __read(int, void *, size_t) __attribute__((weak));
+extern ssize_t __write(int, const void *, size_t) __attribute__((weak));
+extern ssize_t __readv(int, const struct iovec *, int) __attribute__((weak));
+extern ssize_t __writev(int, const struct iovec *, int) __attribute__((weak));
+extern ssize_t __recvfrom(int, void *, size_t, int, struct sockaddr *,
+                          socklen_t *) __attribute__((weak));
+extern ssize_t __sendto(int, const void *, size_t, int, const struct sockaddr *,
+                        socklen_t) __attribute__((weak));
+extern int __poll(struct pollfd *, nfds_t, int) __attribute__((weak));
+extern int __close(int) __attribute__((weak));
+extern int __accept(int, struct sockaddr *, socklen_t *) __attribute__((weak));
+extern int __connect(int, const struct sockaddr *, socklen_t)
+    __attribute__((weak));
+extern int __socket(int, int, int) __attribute__((weak));
+extern int __socketpair(int, int, int, int[2]) __attribute__((weak));
+extern int __pipe(int[2]) __attribute__((weak));
+extern int __dup(int) __attribute__((weak));
+extern int __dup2(int, int) __attribute__((weak));
+extern int __nanosleep(const struct timespec *, struct timespec *)
+    __attribute__((weak));
+extern unsigned int __sleep(unsigned int) __attribute__((weak));
+extern int __usleep(useconds_t) __attribute__((weak));
+extern int __fcntl(int, int, ...) __attribute__((weak));
+
+static ssize_t orig_read(int fd, void *buf, size_t n) {
+    return __read ? __read(fd, buf, n) : raw_read(fd, buf, n);
+}
+static ssize_t orig_write(int fd, const void *buf, size_t n) {
+    return __write ? __write(fd, buf, n) : raw_write(fd, buf, n);
+}
+static ssize_t orig_readv(int fd, const struct iovec *iov, int c) {
+    return __readv ? __readv(fd, iov, c) : raw_readv(fd, iov, c);
+}
+static ssize_t orig_writev(int fd, const struct iovec *iov, int c) {
+    return __writev ? __writev(fd, iov, c) : raw_writev(fd, iov, c);
+}
+static ssize_t orig_recvfrom(int fd, void *b, size_t n, int fl,
+                             struct sockaddr *s, socklen_t *l) {
+    return __recvfrom ? __recvfrom(fd, b, n, fl, s, l)
+                      : raw_recvfrom(fd, b, n, fl, s, l);
+}
+static ssize_t orig_sendto(int fd, const void *b, size_t n, int fl,
+                           const struct sockaddr *d, socklen_t l) {
+    return __sendto ? __sendto(fd, b, n, fl, d, l)
+                    : raw_sendto(fd, b, n, fl, d, l);
+}
+static int orig_poll(struct pollfd *f, nfds_t n, int t) {
+    return __poll ? __poll(f, n, t) : raw_poll(f, n, t);
+}
+static int orig_close(int fd) {
+    return __close ? __close(fd) : raw_close(fd);
+}
+static int orig_accept(int fd, struct sockaddr *a, socklen_t *l) {
+    return __accept ? __accept(fd, a, l) : raw_accept(fd, a, l);
+}
+static int orig_connect(int fd, const struct sockaddr *a, socklen_t l) {
+    return __connect ? __connect(fd, a, l) : raw_connect(fd, a, l);
+}
+static int orig_socket(int d, int t, int p) {
+    return __socket ? __socket(d, t, p) : raw_socket(d, t, p);
+}
+static int orig_socketpair(int d, int t, int p, int sv[2]) {
+    return __socketpair ? __socketpair(d, t, p, sv)
+                        : raw_socketpair(d, t, p, sv);
+}
+static int orig_pipe(int fds[2]) {
+    return __pipe ? __pipe(fds) : raw_pipe(fds);
+}
+static int orig_dup(int fd) {
+    return __dup ? __dup(fd) : raw_dup(fd);
+}
+static int orig_dup2(int o, int n) {
+    return __dup2 ? __dup2(o, n) : raw_dup2(o, n);
+}
+static int orig_fcntl(int fd, int cmd, long arg) {
+    return __fcntl ? __fcntl(fd, cmd, arg) : raw_fcntl(fd, cmd, arg);
+}
+static int orig_nanosleep(const struct timespec *r, struct timespec *rem) {
+    return __nanosleep ? __nanosleep(r, rem) : raw_nanosleep(r, rem);
+}
+static unsigned int orig_sleep(unsigned int s) {
+    return __sleep ? __sleep(s) : raw_sleep(s);
+}
+static int orig_usleep(useconds_t us) {
+    return __usleep ? __usleep(us) : raw_usleep(us);
+}
+
+/* ---------------------------------------------------------------- */
+/* 1. fd table                                                       */
+/* ---------------------------------------------------------------- */
+
+#define COGO_NETIO_FD_MAX 4096
+
+typedef struct fd_ctx {
+    cogo_us recv_to_us;    /* 0 or COGO_NO_DEADLINE = none */
+    cogo_us send_to_us;
+    uint8_t registered;    /* in cogo's managed set (hook auto-register) */
+    uint8_t nonblocking;   /* cache of O_NONBLOCK */
+} fd_ctx;
+
+static fd_ctx s_fd[COGO_NETIO_FD_MAX];
+static pthread_mutex_t s_fdmu = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int s_installed = 0;    /* hook layer state */
+static pthread_mutex_t s_install_mu = PTHREAD_MUTEX_INITIALIZER;
+static int s_hook_mode = COGO_HOOK_NONE;
+static char s_missing[256];           /* aliases not found, for describe */
+
+static int fd_ok(int fd) {
+    return fd >= 0 && fd < COGO_NETIO_FD_MAX;
+}
+
+static int fd_registered(int fd) {
+    if (!fd_ok(fd)) {
+        return 0;
+    }
+    pthread_mutex_lock(&s_fdmu);
+    int r = s_fd[fd].registered;
+    pthread_mutex_unlock(&s_fdmu);
+    return r;
+}
+
+COGO_EXPORT cogo_result cogo_fd_set_nonblocking(int fd, int nonblocking) {
+    if (!fd_ok(fd)) {
+        return COGO_EINVAL;
+    }
+    int fl = orig_fcntl(fd, F_GETFL, 0);
+    if (fl < 0) {
+        return COGO_ERROR;
+    }
+    fl = nonblocking ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK);
+    if (orig_fcntl(fd, F_SETFL, fl) < 0) {
+        return COGO_ERROR;
+    }
+    pthread_mutex_lock(&s_fdmu);
+    s_fd[fd].nonblocking = nonblocking ? 1 : 0;
+    pthread_mutex_unlock(&s_fdmu);
+    return COGO_OK;
+}
+
+COGO_EXPORT int cogo_fd_is_nonblocking(int fd) {
+    if (!fd_ok(fd)) {
+        return 0;
+    }
+    int fl = orig_fcntl(fd, F_GETFL, 0);
+    return (fl >= 0 && (fl & O_NONBLOCK)) ? 1 : 0;
+}
+
+COGO_EXPORT cogo_result cogo_fd_register(int fd) {
+    if (!fd_ok(fd)) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&s_fdmu);
+    s_fd[fd].registered = 1;
+    pthread_mutex_unlock(&s_fdmu);
+    return COGO_OK;
+}
+
+COGO_EXPORT cogo_result cogo_fd_unregister(int fd) {
+    if (!fd_ok(fd)) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&s_fdmu);
+    s_fd[fd].registered = 0;
+    pthread_mutex_unlock(&s_fdmu);
+    return COGO_OK;
+}
+
+static cogo_us fd_timeout_get(const fd_ctx *c, int send) {
+    cogo_us v = send ? c->send_to_us : c->recv_to_us;
+    return (v == 0) ? COGO_NO_DEADLINE : v;
+}
+
+COGO_EXPORT cogo_result cogo_fd_set_recv_timeout(int fd, cogo_us timeout_us) {
+    if (!fd_ok(fd)) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&s_fdmu);
+    s_fd[fd].recv_to_us = timeout_us; /* 0 clears, NO_DEADLINE = none */
+    pthread_mutex_unlock(&s_fdmu);
+    return COGO_OK;
+}
+COGO_EXPORT cogo_result cogo_fd_set_send_timeout(int fd, cogo_us timeout_us) {
+    if (!fd_ok(fd)) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&s_fdmu);
+    s_fd[fd].send_to_us = timeout_us;
+    pthread_mutex_unlock(&s_fdmu);
+    return COGO_OK;
+}
+COGO_EXPORT cogo_result cogo_fd_set_connect_timeout(int fd, cogo_ms tms) {
+    (void)fd;
+    (void)tms;
+    return COGO_EUNSUPPORTED; /* v0.1: connect timeout set per-call */
+}
+COGO_EXPORT cogo_us cogo_fd_get_recv_timeout(int fd) {
+    if (!fd_ok(fd)) {
+        return COGO_NO_DEADLINE;
+    }
+    pthread_mutex_lock(&s_fdmu);
+    cogo_us v = fd_timeout_get(&s_fd[fd], 0);
+    pthread_mutex_unlock(&s_fdmu);
+    return v;
+}
+
+/* ---------------------------------------------------------------- */
+/* 2. reactor: one epoll thread + eventfd for stop                   */
+/* ---------------------------------------------------------------- */
+
+static int s_epfd = -1;
+static int s_evfd = -1;               /* stop notification */
+static pthread_t s_reactor_thr;
+static atomic_int s_reactor_on = 0;
+
+/* 3. fd_waiter table: one waiter per fd at a time (netio.h contract). */
+typedef struct fd_waiter {
+    cogo_suspend_token tok;   /* who is parked */
+    int events;               /* requested interest */
+    int fired;                /* reactor wrote result */
+    int events_out;
+    int canceled;             /* fd closed/canceled while parked */
+} fd_waiter;
+
+static fd_waiter *s_wait[COGO_NETIO_FD_MAX];
+
+static void waiter_finish_locked(int fd, int fired, int ev, int canceled) {
+    fd_waiter *w = s_wait[fd];
+    if (!w) {
+        return;
+    }
+    w->fired = fired;
+    w->events_out = ev;
+    w->canceled = canceled;
+    if (fired || canceled) {
+        s_wait[fd] = NULL; /* slot free; w itself is on the waiter's stack */
+    }
+    cogo_wakeup_now(w->tok);
+}
+
+static int epoll_to_ev(uint32_t e);
+
+static void *reactor_main(void *arg) {
+    (void)arg;
+    struct epoll_event evs[64];
+    while (atomic_load(&s_reactor_on)) {
+        int n = epoll_wait(s_epfd, evs, 64, 200);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            if (evs[i].data.ptr == &s_evfd) {
+                continue; /* stop token: just loops back to the flag check */
+            }
+            int fd = (int)(intptr_t)evs[i].data.ptr;
+            int ev = epoll_to_ev(evs[i].events);
+            pthread_mutex_lock(&s_fdmu);
+            waiter_finish_locked(fd, 1, ev, 0);
+            pthread_mutex_unlock(&s_fdmu);
+        }
+    }
+    return NULL;
+}
+
+static cogo_result reactor_start_locked(void) {
+    if (atomic_load(&s_reactor_on)) {
+        return COGO_OK;
+    }
+    s_epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (s_epfd < 0) {
+        return COGO_ERROR;
+    }
+    s_evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (s_evfd < 0) {
+        raw_close(s_epfd);
+        s_epfd = -1;
+        return COGO_ERROR;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.ptr = &s_evfd;
+    if (epoll_ctl(s_epfd, EPOLL_CTL_ADD, s_evfd, &ev) < 0) {
+        raw_close(s_evfd);
+        raw_close(s_epfd);
+        s_evfd = s_epfd = -1;
+        return COGO_ERROR;
+    }
+    atomic_store(&s_reactor_on, 1);
+    if (pthread_create(&s_reactor_thr, NULL, reactor_main, NULL) != 0) {
+        atomic_store(&s_reactor_on, 0);
+        raw_close(s_evfd);
+        raw_close(s_epfd);
+        s_evfd = s_epfd = -1;
+        return COGO_ERROR;
+    }
+    return COGO_OK;
+}
+
+/* ---------------------------------------------------------------- */
+/* 3. fd_wait - the single wait primitive                            */
+/* ---------------------------------------------------------------- */
+
+static int ev_to_epoll(int events) {
+    int e = 0;
+    if (events & COGO_EV_READ) {
+        e |= EPOLLIN;
+    }
+    if (events & COGO_EV_WRITE) {
+        e |= EPOLLOUT;
+    }
+    return e; /* ERR/HUP are always reported by epoll, not maskable */
+}
+
+static int epoll_to_ev(uint32_t e) {
+    int ev = 0;
+    if (e & EPOLLIN) {
+        ev |= COGO_EV_READ;
+    }
+    if (e & EPOLLOUT) {
+        ev |= COGO_EV_WRITE;
+    }
+    if (e & EPOLLERR) {
+        ev |= COGO_EV_ERROR;
+    }
+    if (e & EPOLLHUP) {
+        ev |= COGO_EV_HUP;
+    }
+    return ev;
+}
+
+/* Map events + zero timeout to a poll() call for OS-thread callers. */
+static cogo_result fd_wait_os(int fd, int events, cogo_us deadline_us,
+                              int *events_out) {
+    struct pollfd p;
+    p.fd = fd;
+    p.events = (short)events;
+    p.revents = 0;
+    int timeout_ms = -1;
+    if (deadline_us != COGO_NO_DEADLINE) {
+        cogo_us now = cogo_now_us();
+        timeout_ms = (deadline_us > now) ? (int)((deadline_us - now) / 1000)
+                                         : 0;
+    }
+    int r = orig_poll(&p, 1, timeout_ms);
+    if (r < 0) {
+        return (errno == EINTR) ? COGO_ECANCELED : COGO_ERROR;
+    }
+    if (r == 0) {
+        return COGO_ETIMEDOUT;
+    }
+    if (events_out) {
+        *events_out = p.revents & (events | POLLERR | POLLHUP | POLLNVAL);
+    }
+    return COGO_OK;
+}
+
+COGO_EXPORT cogo_result cogo_fd_wait(int fd, int events, cogo_us deadline_us,
+                                     int *events_out) {
+    if (!fd_ok(fd) || events == 0) {
+        return COGO_EINVAL;
+    }
+    if (events_out) {
+        *events_out = 0;
+    }
+
+    if (!cogo_in_coroutine()) {
+        return fd_wait_os(fd, events, deadline_us, events_out);
+    }
+
+    cogo_result rr;
+    pthread_mutex_lock(&s_install_mu);
+    rr = reactor_start_locked();
+    pthread_mutex_unlock(&s_install_mu);
+    if (rr != COGO_OK) {
+        cogo_set_last_error("netio: reactor failed to start");
+        return COGO_ERROR;
+    }
+
+    fd_waiter w;
+    memset(&w, 0, sizeof(w));
+    w.tok = cogo_self_token();
+
+    /* Arm: claim the fd's single waiter slot, then make epoll watch. */
+    pthread_mutex_lock(&s_fdmu);
+    if (s_wait[fd]) {
+        pthread_mutex_unlock(&s_fdmu);
+        cogo_set_last_error("fd_wait: another coroutine waits on this fd");
+        return COGO_EBUSY;
+    }
+    s_wait[fd] = &w;
+    pthread_mutex_unlock(&s_fdmu);
+
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = (uint32_t)ev_to_epoll(events);
+    ev.data.ptr = (void *)(intptr_t)fd;
+    const char *ctl_err = NULL;
+    if (epoll_ctl(s_epfd, EPOLL_CTL_MOD, fd, &ev) < 0) {
+        if (errno == ENOENT) {
+            if (epoll_ctl(s_epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+                ctl_err = strerror(errno);
+            }
+        } else {
+            ctl_err = strerror(errno);
+        }
+    }
+    if (ctl_err) {
+        pthread_mutex_lock(&s_fdmu);
+        s_wait[fd] = NULL;
+        pthread_mutex_unlock(&s_fdmu);
+        cogo_set_last_error("fd_wait: epoll_ctl failed");
+        return COGO_ERROR;
+    }
+
+    /* Park. OK = reactor or cancel woke us; ETIMEDOUT = deadline. */
+    cogo_result r = cogo_suspend_until(deadline_us, NULL);
+
+    pthread_mutex_lock(&s_fdmu);
+    int fired = w.fired;
+    int ev_out = w.events_out;
+    int canceled = w.canceled;
+    /* Timeout path: we own the slot still. Cancelled-by-close path sets
+     * w.canceled but the close already freed the slot. */
+    if (!fired && !canceled) {
+        s_wait[fd] = NULL;
+        /* disarm so a stale event cannot wake a future waiter */
+        memset(&ev, 0, sizeof(ev));
+        epoll_ctl(s_epfd, EPOLL_CTL_DEL, fd, &ev);
+    }
+    pthread_mutex_unlock(&s_fdmu);
+
+    if (canceled || cogo_task_canceled()) {
+        if (events_out) {
+            *events_out = 0;
+        }
+        return COGO_ECANCELED;
+    }
+    if (fired) {
+        if (events_out) {
+            *events_out = ev_out;
+        }
+        return COGO_OK;
+    }
+    return r; /* COGO_ETIMEDOUT */
+}
+
+COGO_EXPORT cogo_result cogo_fd_wait_for(int fd, int events, cogo_us dur_us,
+                                         int *events_out) {
+    cogo_us dl = (dur_us == COGO_NO_DEADLINE) ? COGO_NO_DEADLINE
+                                              : cogo_now_us() + dur_us;
+    return cogo_fd_wait(fd, events, dl, events_out);
+}
+
+COGO_EXPORT cogo_result cogo_fd_wait_readable(int fd, cogo_us deadline_us) {
+    int ev = 0;
+    cogo_result r = cogo_fd_wait(fd, COGO_EV_READ | COGO_EV_ERROR |
+                                          COGO_EV_HUP,
+                                 deadline_us, &ev);
+    if (r == COGO_OK && (ev & COGO_EV_ERROR) && !(ev & COGO_EV_READ)) {
+        /* Only an error condition is ready: report it via SO_ERROR so the
+         * caller's next syscall fails with the real reason. */
+        int soerr = 0;
+        socklen_t sl = sizeof(soerr);
+        (void)syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+        (void)soerr; /* visible via the caller's next syscall errno */
+    }
+    return r;
+}
+
+COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us) {
+    return cogo_fd_wait(fd, COGO_EV_WRITE | COGO_EV_ERROR | COGO_EV_HUP,
+                        deadline_us, NULL);
+}
+
+/* ---------------------------------------------------------------- */
+/* 4. explicit socket API                                            */
+/* ---------------------------------------------------------------- */
+
+static cogo_us wait_deadline_for_fd(int fd, int send, cogo_us per_call) {
+    if (per_call != COGO_NO_DEADLINE) {
+        return cogo_now_us() + per_call;
+    }
+    pthread_mutex_lock(&s_fdmu);
+    cogo_us to = fd_timeout_get(&s_fd[fd], send);
+    pthread_mutex_unlock(&s_fdmu);
+    /* table stores a DURATION; fd_wait takes an ABSOLUTE deadline */
+    return (to == COGO_NO_DEADLINE) ? COGO_NO_DEADLINE : cogo_now_us() + to;
+}
+
+static ssize_t rw_generic(int fd, void *buf, size_t n, int flags,
+                          struct sockaddr *addr, socklen_t *alen, int send,
+                          int datagram) {
+    (void)datagram;
+    int is_recv = !send;
+    for (;;) {
+        ssize_t r = is_recv ? (flags ? orig_recvfrom(fd, buf, n, flags, addr,
+                                                     alen)
+                                     : orig_read(fd, buf, n))
+                            : (flags || addr ? orig_sendto(fd, buf, n, flags,
+                                                           addr,
+                                                           alen ? *alen : 0)
+                                             : orig_write(fd, buf, n));
+        if (r >= 0) {
+            return r;
+        }
+        if (errno == EINTR) {
+            if (cogo_task_canceled()) {
+                errno = EINTR;
+                return -1;
+            }
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return -1;
+        }
+        cogo_us dl = wait_deadline_for_fd(fd, send, COGO_NO_DEADLINE);
+        int ev = 0;
+        int interest = is_recv ? (COGO_EV_READ | COGO_EV_ERROR | COGO_EV_HUP)
+                               : (COGO_EV_WRITE | COGO_EV_ERROR | COGO_EV_HUP);
+        cogo_result wr =
+            cogo_fd_wait(fd, interest, dl, &ev);
+
+        if (wr == COGO_ETIMEDOUT) {
+            errno = EAGAIN;
+            return -1;
+        }
+        if (wr == COGO_ECANCELED) {
+            errno = EINTR;
+            return -1;
+        }
+        if (wr != COGO_OK) {
+            errno = EIO;
+            return -1;
+        }
+        /* OK: loop and retry the syscall; ERR/HUP makes the syscall itself
+         * report the real failure. */
+    }
+}
+
+COGO_EXPORT ssize_t cogo_net_read(int fd, void *buf, size_t n) {
+    return rw_generic(fd, buf, n, 0, NULL, NULL, 0, 0);
+}
+COGO_EXPORT ssize_t cogo_net_write(int fd, const void *buf, size_t n) {
+    return rw_generic(fd, (void *)buf, n, 0, NULL, NULL, 1, 0);
+}
+COGO_EXPORT ssize_t cogo_net_recv(int fd, void *buf, size_t n, int flags) {
+    return rw_generic(fd, buf, n, flags, NULL, NULL, 0, 1);
+}
+COGO_EXPORT ssize_t cogo_net_send(int fd, const void *buf, size_t n, int flags) {
+    return rw_generic(fd, (void *)buf, n, flags, NULL, NULL, 1, 1);
+}
+COGO_EXPORT ssize_t cogo_net_recvfrom(int fd, void *buf, size_t n, int flags,
+                                      struct sockaddr *src,
+                                      socklen_t *src_len) {
+    return rw_generic(fd, buf, n, flags, src, src_len, 0, 1);
+}
+COGO_EXPORT ssize_t cogo_net_sendto(int fd, const void *buf, size_t n,
+                                    int flags, const struct sockaddr *dst,
+                                    socklen_t dst_len) {
+    /* copy-in the length, then pass the value (sendto takes it by value) */
+    socklen_t dl = dst_len;
+    return rw_generic(fd, (void *)buf, n, flags, (struct sockaddr *)dst, &dl,
+                      1, 1);
+}
+
+COGO_EXPORT int cogo_net_accept(int fd, struct sockaddr *addr,
+                                socklen_t *len) {
+    for (;;) {
+        int cfd = orig_accept(fd, addr, len);
+        if (cfd >= 0) {
+            if (fd_ok(cfd)) {
+                cogo_fd_register(cfd);
+                cogo_fd_set_nonblocking(cfd, 1);
+            }
+            return cfd;
+        }
+        if (errno == EINTR) {
+            if (cogo_task_canceled()) {
+                return -1;
+            }
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return -1;
+        }
+        cogo_us dl = wait_deadline_for_fd(fd, 0, COGO_NO_DEADLINE);
+        cogo_result wr = cogo_fd_wait_readable(fd, dl);
+        if (wr == COGO_ETIMEDOUT) {
+            errno = EAGAIN;
+            return -1;
+        }
+        if (wr != COGO_OK) {
+            return -1; /* ECANCELED: errno left at EINTR by fd_wait? set it */
+        }
+    }
+}
+
+COGO_EXPORT int cogo_net_connect(int fd, const struct sockaddr *addr,
+                                 socklen_t len) {
+    /* require non-blocking fd for the connect itself */
+    int nb = cogo_fd_is_nonblocking(fd);
+    if (!nb && cogo_fd_set_nonblocking(fd, 1) != COGO_OK) {
+        return -1;
+    }
+    int r = orig_connect(fd, addr, len);
+    if (r == 0) {
+        return 0;
+    }
+    if (errno != EINPROGRESS) {
+        return -1;
+    }
+    cogo_us dl = wait_deadline_for_fd(fd, 1, COGO_NO_DEADLINE);
+    int ev = 0;
+    cogo_result wr =
+        cogo_fd_wait(fd, COGO_EV_WRITE | COGO_EV_ERROR | COGO_EV_HUP, dl, &ev);
+    if (wr != COGO_OK) {
+        if (wr == COGO_ETIMEDOUT) {
+            errno = ETIMEDOUT;
+        } else {
+            errno = EINTR;
+        }
+        return -1;
+    }
+    int soerr = 0;
+    socklen_t sl = sizeof(soerr);
+    (void)syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+    if (soerr) {
+        errno = soerr;
+        return -1;
+    }
+    return 0;
+}
+
+COGO_EXPORT int cogo_net_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
+    if (!cogo_in_coroutine()) {
+        return orig_poll(fds, nfds, timeout_ms);
+    }
+    /* v0.1: poll over N fds = wait on the first fd that has interest.
+     * Full N-fd reactor support lands with the multi-wait milestone;
+     * callers needing N-fd waits today use cogo_net_epoll_wait or the
+     * explicit per-fd waits. */
+    cogo_us now = cogo_now_us();
+    cogo_us dl = (timeout_ms < 0) ? COGO_NO_DEADLINE : now +
+                    (cogo_us)timeout_ms * 1000;
+    for (;;) {
+        /* fast path: anything already ready? */
+        int r = orig_poll(fds, nfds, 0);
+        if (r != 0) {
+            return r; /* includes error/timeout-free readiness */
+        }
+        if (dl != COGO_NO_DEADLINE && cogo_now_us() >= dl) {
+            return 0;
+        }
+        /* wait on each fd with interest until one fires or timeout */
+        cogo_result wr = COGO_ETIMEDOUT;
+        for (nfds_t i = 0; i < nfds; i++) {
+            if (fds[i].fd < 0 || fds[i].events == 0) {
+                continue;
+            }
+            int ev = 0;
+            wr = cogo_fd_wait(fds[i].fd, (int)fds[i].events, dl, &ev);
+            if (wr == COGO_OK) {
+                break;
+            }
+            if (wr == COGO_ECANCELED) {
+                errno = EINTR;
+                return -1;
+            }
+        }
+        if (wr == COGO_ETIMEDOUT) {
+            return 0;
+        }
+        r = orig_poll(fds, nfds, 0);
+        return r;
+    }
+}
+
+COGO_EXPORT int cogo_net_epoll_wait(int epfd, struct epoll_event *events,
+                                    int maxevents, int timeout_ms) {
+    if (!cogo_in_coroutine()) {
+        return (int)syscall(SYS_epoll_pwait, epfd, events, maxevents,
+                            timeout_ms, NULL);
+    }
+    cogo_result rr;
+    pthread_mutex_lock(&s_install_mu);
+    rr = reactor_start_locked();
+    pthread_mutex_unlock(&s_install_mu);
+    if (rr != COGO_OK) {
+        errno = EIO;
+        return -1;
+    }
+    /* Park this coroutine on the epfd itself (epoll-in-epoll is legal).
+     * Arm it for READ, wait, then let the caller drain the real events. */
+    cogo_us dl = (timeout_ms < 0) ? COGO_NO_DEADLINE
+                                  : cogo_now_us() + (cogo_us)timeout_ms * 1000;
+    cogo_result wr =
+        cogo_fd_wait(epfd, COGO_EV_READ | COGO_EV_ERROR, dl, NULL);
+    if (wr == COGO_ETIMEDOUT) {
+        return 0;
+    }
+    if (wr != COGO_OK) {
+        errno = EINTR;
+        return -1;
+    }
+    int n = (int)syscall(SYS_epoll_pwait, epfd, events, maxevents, 0, NULL);
+    if (n < 0 && errno == EAGAIN) {
+        n = 0; /* spurious wake: report "nothing ready" rather than fail */
+    }
+    return n;
+}
+
+COGO_EXPORT ssize_t cogo_net_read_full(int fd, void *buf, size_t n) {
+    uint8_t *p = buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = cogo_net_read(fd, p + got, n - got);
+        if (r < 0) {
+            return -1;
+        }
+        if (r == 0) {
+            errno = ECONNRESET;
+            return (ssize_t)got;
+        }
+        got += (size_t)r;
+    }
+    return (ssize_t)got;
+}
+
+COGO_EXPORT ssize_t cogo_net_write_full(int fd, const void *buf, size_t n) {
+    const uint8_t *p = buf;
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t r = cogo_net_write(fd, p + sent, n - sent);
+        if (r < 0) {
+            return -1;
+        }
+        sent += (size_t)r;
+    }
+    return (ssize_t)sent;
+}
+
+COGO_EXPORT cogo_result cogo_fd_on_close(int fd) {
+    if (!fd_ok(fd)) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&s_fdmu);
+    fd_ctx saved = s_fd[fd];
+    memset(&s_fd[fd], 0, sizeof(s_fd[fd]));
+    if (s_wait[fd]) {
+        /* the number is about to be recycled: wake the waiter with cancel */
+        waiter_finish_locked(fd, 0, 0, 1);
+    }
+    pthread_mutex_unlock(&s_fdmu);
+    if (s_epfd >= 0) {
+        epoll_ctl(s_epfd, EPOLL_CTL_DEL, fd, NULL);
+    }
+    (void)saved;
+    return COGO_OK;
+}
+
+/* ---------------------------------------------------------------- */
+/* 5. STATIC hook layer                                              */
+/* ---------------------------------------------------------------- */
+
+/* The hook table the header exposes, filled at install time. */
+static cogo_libc_hooks s_hooks;
+static char s_hooks_resolved[2048]; /* describe buffer: what got hooked */
+
+#define HOOK_SYS(name, params, args, rawcall)                                 \
+    static ssize_t h_##name params {                                          \
+        if (atomic_load(&s_installed) && fd_registered(fd) &&                 \
+            cogo_in_coroutine()) {                                            \
+            return cogo_net_##name args;                                      \
+        }                                                                     \
+        return orig_##name args;                                              \
+    }
+
+/* read/write/recv/send: redirect to the coroutine API for managed fds. */
+COGO_EXPORT ssize_t read(int fd, void *buf, size_t n) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine()) {
+        return cogo_net_read(fd, buf, n);
+    }
+    return orig_read(fd, buf, n);
+}
+COGO_EXPORT ssize_t write(int fd, const void *buf, size_t n) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine()) {
+        return cogo_net_write(fd, buf, n);
+    }
+    return orig_write(fd, buf, n);
+}
+COGO_EXPORT ssize_t recv(int fd, void *buf, size_t n, int flags) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine()) {
+        return cogo_net_recv(fd, buf, n, flags);
+    }
+    return orig_recvfrom(fd, buf, n, flags, NULL, NULL);
+}
+COGO_EXPORT ssize_t send(int fd, const void *buf, size_t n, int flags) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine()) {
+        return cogo_net_send(fd, buf, n, flags);
+    }
+    return orig_sendto(fd, buf, n, flags, NULL, 0);
+}
+COGO_EXPORT ssize_t recvfrom(int fd, void *buf, size_t n, int flags,
+                             struct sockaddr *src, socklen_t *slen) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine()) {
+        return cogo_net_recvfrom(fd, buf, n, flags, src, slen);
+    }
+    return orig_recvfrom(fd, buf, n, flags, src, slen);
+}
+COGO_EXPORT ssize_t sendto(int fd, const void *buf, size_t n, int flags,
+                           const struct sockaddr *dst, socklen_t dlen) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine()) {
+        return cogo_net_sendto(fd, buf, n, flags, dst, dlen);
+    }
+    return orig_sendto(fd, buf, n, flags, dst, dlen);
+}
+COGO_EXPORT ssize_t readv(int fd, const struct iovec *iov, int cnt) {
+    /* v0.1: vector calls pass through single-buffer path when iovcnt==1 */
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine() && cnt == 1) {
+        return cogo_net_read(fd, iov[0].iov_base, iov[0].iov_len);
+    }
+    return orig_readv(fd, iov, cnt);
+}
+COGO_EXPORT ssize_t writev(int fd, const struct iovec *iov, int cnt) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine() && cnt == 1) {
+        return cogo_net_write(fd, iov[0].iov_base, iov[0].iov_len);
+    }
+    return orig_writev(fd, iov, cnt);
+}
+
+COGO_EXPORT int poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
+    if (atomic_load(&s_installed) && cogo_in_coroutine()) {
+        int managed = 0;
+        for (nfds_t i = 0; i < nfds; i++) {
+            if (fds[i].fd >= 0 && fd_registered(fds[i].fd)) {
+                managed = 1;
+                break;
+            }
+        }
+        if (managed) {
+            return cogo_net_poll(fds, nfds, timeout_ms);
+        }
+    }
+    return orig_poll(fds, nfds, timeout_ms);
+}
+COGO_EXPORT int select(int nfds, fd_set *r, fd_set *w, fd_set *e,
+                       struct timeval *tv) {
+    /* v0.1: select passes through (callers should use poll/epoll);
+     * hooked but not redirected so the hook table stays complete. */
+    return raw_select(nfds, r, w, e, tv);
+}
+COGO_EXPORT int accept(int fd, struct sockaddr *addr, socklen_t *len) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine()) {
+        return cogo_net_accept(fd, addr, len);
+    }
+    return orig_accept(fd, addr, len);
+}
+COGO_EXPORT int connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine()) {
+        return cogo_net_connect(fd, addr, len);
+    }
+    return orig_connect(fd, addr, len);
+}
+COGO_EXPORT int close(int fd) {
+    if (atomic_load(&s_installed) && fd_ok(fd)) {
+        cogo_fd_on_close(fd);
+    }
+    return orig_close(fd);
+}
+COGO_EXPORT int socket(int dom, int type, int proto) {
+    int fd = orig_socket(dom, type, proto);
+    if (fd >= 0 && atomic_load(&s_installed) && fd_ok(fd)) {
+        cogo_fd_register(fd);
+        cogo_fd_set_nonblocking(fd, 1);
+    }
+    return fd;
+}
+COGO_EXPORT int socketpair(int dom, int type, int proto, int sv[2]) {
+    int r = orig_socketpair(dom, type, proto, sv);
+    if (r == 0 && atomic_load(&s_installed)) {
+        for (int i = 0; i < 2; i++) {
+            if (fd_ok(sv[i])) {
+                cogo_fd_register(sv[i]);
+                cogo_fd_set_nonblocking(sv[i], 1);
+            }
+        }
+    }
+    return r;
+}
+COGO_EXPORT int pipe(int fds[2]) {
+    int r = orig_pipe(fds);
+    if (r == 0 && atomic_load(&s_installed)) {
+        for (int i = 0; i < 2; i++) {
+            if (fd_ok(fds[i])) {
+                cogo_fd_register(fds[i]);
+                cogo_fd_set_nonblocking(fds[i], 1);
+            }
+        }
+    }
+    return r;
+}
+COGO_EXPORT int dup(int fd) {
+    int nfd = orig_dup(fd);
+    if (nfd >= 0 && atomic_load(&s_installed) && fd_ok(nfd)) {
+        cogo_fd_register(nfd);
+    }
+    return nfd;
+}
+COGO_EXPORT int dup2(int oldfd, int newfd) {
+    int r = orig_dup2(oldfd, newfd);
+    if (r == 0 && atomic_load(&s_installed) && fd_ok(newfd)) {
+        cogo_fd_register(newfd);
+    }
+    return r;
+}
+COGO_EXPORT int fcntl(int fd, int cmd, ...) {
+    /* fcntl stays raw; O_NONBLOCK toggles are the caller's business and
+     * cogo_fd_is_nonblocking reads the real state when it needs it. */
+    va_list ap;
+    va_start(ap, cmd);
+    long arg = va_arg(ap, long);
+    va_end(ap);
+    return orig_fcntl(fd, cmd, arg);
+}
+COGO_EXPORT int getsockopt(int fd, int lvl, int opt, void *v, socklen_t *l) {
+    return (int)syscall(SYS_getsockopt, fd, lvl, opt, v, l);
+}
+COGO_EXPORT int setsockopt(int fd, int lvl, int opt, const void *v, socklen_t l) {
+    return (int)syscall(SYS_setsockopt, fd, lvl, opt, v, l);
+}
+COGO_EXPORT int usleep(unsigned int us) {
+    if (atomic_load(&s_installed) && cogo_in_coroutine()) {
+        return (int)cogo_sleep_us((cogo_us)us);
+    }
+    return orig_usleep(us);
+}
+COGO_EXPORT int nanosleep(const struct timespec *req, struct timespec *rem) {
+    if (atomic_load(&s_installed) && cogo_in_coroutine()) {
+        cogo_us total = (cogo_us)req->tv_sec * 1000000u +
+                        (cogo_us)(req->tv_nsec / 1000u);
+        cogo_result r = cogo_sleep_us(total);
+        if (r != COGO_OK && rem) {
+            memset(rem, 0, sizeof(*rem)); /* slept in full */
+        }
+        return 0;
+    }
+    return orig_nanosleep(req, rem);
+}
+COGO_EXPORT unsigned int sleep(unsigned int sec) {
+    if (atomic_load(&s_installed) && cogo_in_coroutine()) {
+        (void)cogo_sleep_us((cogo_us)sec * 1000000u);
+        return 0;
+    }
+    return orig_sleep(sec);
+}
+COGO_EXPORT int ioctl(int fd, unsigned long req, ...) {
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    return (int)syscall(SYS_ioctl, fd, req, arg);
+}
+COGO_EXPORT int dup3(int oldfd, int newfd, int flags) {
+    int r = (int)syscall(SYS_dup3, oldfd, newfd, flags);
+    if (r == 0 && atomic_load(&s_installed) && fd_ok(newfd)) {
+        cogo_fd_register(newfd);
+    }
+    return r;
+}
+COGO_EXPORT int pipe2(int fds[2], int flags) {
+    int r = (int)syscall(SYS_pipe2, fds, flags);
+    if (r == 0 && atomic_load(&s_installed)) {
+        for (int i = 0; i < 2; i++) {
+            if (fd_ok(fds[i])) {
+                cogo_fd_register(fds[i]);
+            }
+        }
+    }
+    return r;
+}
+
+COGO_EXPORT cogo_result cogo_netio_get_hooks(cogo_libc_hooks *out) {
+    if (!out) {
+        return COGO_EINVAL;
+    }
+    *out = s_hooks;
+    return COGO_OK;
+}
+
+static int name_matches(const char *name, const char *cand) {
+    return strcmp(name, cand) == 0;
+}
+
+COGO_EXPORT int cogo_netio_hook_active(const char *name) {
+    if (!name || !atomic_load(&s_installed)) {
+        return 0;
+    }
+    if (name_matches(name, "read")) {
+        return s_hooks.read != NULL;
+    }
+    if (name_matches(name, "write")) {
+        return s_hooks.write != NULL;
+    }
+    if (name_matches(name, "recv")) {
+        return s_hooks.recv != NULL;
+    }
+    if (name_matches(name, "send")) {
+        return s_hooks.send != NULL;
+    }
+    if (name_matches(name, "poll")) {
+        return s_hooks.poll != NULL;
+    }
+    if (name_matches(name, "close")) {
+        return s_hooks.close != NULL;
+    }
+    if (name_matches(name, "socket")) {
+        return s_hooks.socket != NULL;
+    }
+    if (name_matches(name, "usleep")) {
+        return s_hooks.usleep != NULL;
+    }
+    if (name_matches(name, "nanosleep")) {
+        return s_hooks.nanosleep != NULL;
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- */
+/* 6. install / describe / uninstall                                 */
+/* ---------------------------------------------------------------- */
+
+COGO_EXPORT cogo_result cogo_netio_install(cogo_hook_mode mode) {
+    pthread_mutex_lock(&s_install_mu);
+    if (atomic_load(&s_installed)) {
+        pthread_mutex_unlock(&s_install_mu);
+        return COGO_OK; /* idempotent */
+    }
+    if (mode == COGO_HOOK_NONE) {
+        s_hook_mode = COGO_HOOK_NONE;
+        pthread_mutex_unlock(&s_install_mu);
+        return COGO_OK;
+    }
+    if (mode == COGO_HOOK_DYNAMIC) {
+        /* v0.1 ships the STATIC layer; a shared-library build can use it
+         * too (the wrappers call libc directly, no RTLD_NEXT involved).
+         * The classic dlsym layer is a v2 item. */
+        cogo_set_last_error("netio: DYNAMIC hook mode arrives in v2; "
+                            "STATIC works for both link shapes");
+        pthread_mutex_unlock(&s_install_mu);
+        return COGO_EUNSUPPORTED;
+    }
+    /* STATIC (and AUTO resolves to STATIC: this layer works for both
+     * static and shared links because originals never go through
+     * RTLD_NEXT). */
+
+    /* Fill the visible table first (values are what callers see). */
+    memset(&s_hooks, 0, sizeof(s_hooks));
+    s_hooks.read = read;
+    s_hooks.write = write;
+    s_hooks.recv = recv;
+    s_hooks.send = send;
+    s_hooks.recvfrom = recvfrom;
+    s_hooks.sendto = sendto;
+    s_hooks.readv = readv;
+    s_hooks.writev = writev;
+    s_hooks.poll = poll;
+    s_hooks.select = select;
+    s_hooks.accept = accept;
+    s_hooks.connect = connect;
+    s_hooks.close = close;
+    s_hooks.socket = socket;
+    s_hooks.socketpair = socketpair;
+    s_hooks.pipe = pipe;
+    s_hooks.fcntl = fcntl;
+    s_hooks.dup = dup;
+    s_hooks.dup2 = dup2;
+    s_hooks.getsockopt = getsockopt;
+    s_hooks.setsockopt = setsockopt;
+    s_hooks.usleep = usleep;
+    s_hooks.nanosleep = nanosleep;
+    s_hooks.sleep = sleep;
+    s_hooks.ioctl = ioctl;
+    s_hooks.dup3 = dup3;
+    s_hooks.pipe2 = pipe2;
+
+    /* Which libc.a aliases resolved? Weak externs are NULL when absent. */
+    s_missing[0] = '\0';
+    s_hooks_resolved[0] = '\0';
+    char *p = s_hooks_resolved;
+    size_t left = sizeof(s_hooks_resolved);
+    struct {
+        const char *name;
+        void *addr;
+    } alias[] = {
+        { "__read", (void *)__read },           { "__write", (void *)__write },
+        { "__readv", (void *)__readv },         { "__writev", (void *)__writev },
+        { "__recvfrom", (void *)__recvfrom },   { "__sendto", (void *)__sendto },
+        { "__poll", (void *)__poll },           { "__close", (void *)__close },
+        { "__accept", (void *)__accept },       { "__connect", (void *)__connect },
+        { "__socket", (void *)__socket },       { "__socketpair", (void *)__socketpair },
+        { "__pipe", (void *)__pipe },           { "__dup", (void *)__dup },
+        { "__dup2", (void *)__dup2 },           { "__nanosleep", (void *)__nanosleep },
+        { "__sleep", (void *)__sleep },         { "__usleep", (void *)__usleep },
+    };
+    size_t n_alias = sizeof(alias) / sizeof(alias[0]);
+    for (size_t i = 0; i < n_alias; i++) {
+        if (alias[i].addr) {
+            int w = snprintf(p, left, "%s ", alias[i].name);
+            if (w > 0 && (size_t)w < left) {
+                p += w;
+                left -= (size_t)w;
+            }
+        } else {
+            size_t mlen = strlen(s_missing);
+            if (mlen + strlen(alias[i].name) + 2 < sizeof(s_missing)) {
+                strcat(s_missing, alias[i].name);
+                strcat(s_missing, " ");
+            }
+        }
+    }
+
+    s_hook_mode = COGO_HOOK_STATIC;
+    atomic_store(&s_installed, 1);
+
+    /* reactor starts lazily on first fd_wait; starting here too is fine */
+    cogo_result rr = reactor_start_locked();
+    pthread_mutex_unlock(&s_install_mu);
+    return rr;
+}
+
+COGO_EXPORT cogo_result cogo_netio_describe(char *report, size_t report_size) {
+    if (!report || report_size == 0) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&s_install_mu);
+    int n = snprintf(report, report_size,
+                     "cogo netio\n"
+                     "  mode: %s\n"
+                     "  installed: %s\n"
+                     "  reactor: %d thread(s) (options.reactor_count>1 is a "
+                     "v2 experiment)\n"
+                     "  libc aliases resolved: %s\n"
+                     "  aliases missing (raw syscall used): %s\n"
+                     "  hook table: read=%s write=%s recv=%s send=%s "
+                     "poll=%s close=%s\n",
+                     s_hook_mode == COGO_HOOK_STATIC
+                         ? "static"
+                         : (s_hook_mode == COGO_HOOK_NONE ? "none"
+                                                          : "other"),
+                     atomic_load(&s_installed) ? "yes" : "no",
+                     atomic_load(&s_reactor_on) ? 1 : 0,
+                     s_hooks_resolved[0] ? s_hooks_resolved : "(none)",
+                     s_missing[0] ? s_missing : "(none)",
+                     s_hooks.read ? "on" : "off", s_hooks.write ? "on" : "off",
+                     s_hooks.recv ? "on" : "off", s_hooks.send ? "on" : "off",
+                     s_hooks.poll ? "on" : "off", s_hooks.close ? "on" : "off");
+    pthread_mutex_unlock(&s_install_mu);
+    if (n < 0 || (size_t)n >= report_size) {
+        return COGO_ERROR; /* truncated */
+    }
+    return COGO_OK;
+}
+
+COGO_EXPORT cogo_result cogo_netio_uninstall(void) {
+    pthread_mutex_lock(&s_install_mu);
+    atomic_store(&s_installed, 0);
+    memset(&s_hooks, 0, sizeof(s_hooks));
+    s_hook_mode = COGO_HOOK_NONE;
+    pthread_mutex_unlock(&s_install_mu);
+    return COGO_OK;
+}
+
+COGO_EXPORT int cogo_netio_is_installed(void) {
+    return atomic_load(&s_installed);
+}
+
+COGO_EXPORT int cogo_netio_reactor_count(void) {
+    return atomic_load(&s_reactor_on) ? 1 : 0;
+}

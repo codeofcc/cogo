@@ -52,7 +52,7 @@ static void ctx_tramp(cogo_transfer t)
      * (1 bootstrap + ROUNDS-1 returns + 1 final that lands after the loop),
      * and our exit jump rides home on main's last jump. */
     for (long i = 0; i < ROUNDS - 1; i++) {
-        cogo_transfer r = cogo_ctx_jump(self->peer, self);
+        cogo_transfer r = cogo_ctx_jump(self->peer, self, NULL);
 
         if (r.data != (void *)self) {
             fprintf(stderr, "coro %d: resume data mismatch (%p != %p)\n",
@@ -71,7 +71,7 @@ static void ctx_tramp(cogo_transfer t)
     }
 
     self->done = 1;
-    cogo_ctx_jump(self->peer, self);
+    cogo_ctx_jump(self->peer, self, NULL);
     fprintf(stderr, "coro %d: resumed after exit jump\n", self->id);
     exit(2);
 }
@@ -108,9 +108,9 @@ int main(void)
 
     double t0 = now_s();
     for (long i = 0; i < ROUNDS; i++) {
-        cogo_transfer ta = cogo_ctx_jump(g_a.handle, &g_a);
+        cogo_transfer ta = cogo_ctx_jump(g_a.handle, &g_a, NULL);
         g_a.handle = ta.fctx;
-        cogo_transfer tb = cogo_ctx_jump(g_b.handle, &g_b);
+        cogo_transfer tb = cogo_ctx_jump(g_b.handle, &g_b, NULL);
         g_b.handle = tb.fctx;
     }
     double t1 = now_s();
