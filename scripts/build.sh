@@ -116,19 +116,23 @@ elif [ "$MODE" = "arm64" ]; then
     echo "built: build/smoke_netio_arm64"
 
 elif [ "$MODE" = "windows-arm64" ]; then
-    # Win32 Fiber context backend, cross-compiled with zig cc (mingw-w64
-    # crt + winpthreads, zero install). Six suites build; netio.h #errors
-    # out on _WIN32 by design (WSAPoll is v2). -lwinmm: the scheduler
-    # requests 1 ms timer resolution (timeBeginPeriod) so cond-timeout
-    # deadlines are not late by a 15.6 ms system tick. Canonical target
-    # is aarch64 (the Windows test box is ARM64-native); x64 exes run
-    # under emulation and are no longer used for diagnosis.
+    # Windows context backend = fcontext PE asm (m9), cross-compiled with
+    # zig cc (mingw-w64 crt, zero install). The former Win32 Fiber backend
+    # is gone (thread-bound resume + global FIFO = scheduler-fiber
+    # double-run DEP crash); fcontext is migration-safe, so multi-worker
+    # runs here like on POSIX. Six suites build; netio.h #errors out on
+    # _WIN32 by design (WSAPoll is v2). -lwinmm: the scheduler requests
+    # 1 ms timer resolution (timeBeginPeriod) so cond-timeout deadlines
+    # are not late by a 15.6 ms system tick. Canonical target is aarch64
+    # (the Windows test box is ARM64-native); x64 exes run under emulation
+    # and are no longer used for diagnosis.
     ZIG=${ZIG:-$HOME/projects/mediaserver-eval/zig-get/zig/zig}
+    WIN_ASM="src/cogo/asm/make_arm64_aapcs_pe_armclang.S src/cogo/asm/jump_arm64_aapcs_pe_armclang.S"
     WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c"
     for t in smoke_context smoke_sched smoke_sync smoke_chan smoke_spsc smoke_timer; do
         $ZIG cc -target aarch64-windows-gnu -std=c11 -O2 -Wall \
             -Iinclude -Isrc -Isrc/cogo \
-            -o "build/${t}_win_arm64.exe" "tests/$t.c" $WIN_CORE -lwinmm
+            -o "build/${t}_win_arm64.exe" "tests/$t.c" $WIN_CORE $WIN_ASM -lwinmm
         echo "built: build/${t}_win_arm64.exe"
     done
 
@@ -191,6 +195,10 @@ elif [ "$MODE" = "asm-check" ]; then
     acheck aarch64-apple-macos11 "" src/cogo/asm/jump_arm64_aapcs_macho_gas.S
     acheck x86_64-apple-macos10.12 "" src/cogo/asm/make_x86_64_sysv_macho_gas.S
     acheck x86_64-apple-macos10.12 "" src/cogo/asm/jump_x86_64_sysv_macho_gas.S
+    # Windows PE pairs (clang's integrated assembler accepts the GNU-family
+    # armclang syntax; .def/.seh_* and .drectve included).
+    acheck aarch64-windows-gnu "" src/cogo/asm/make_arm64_aapcs_pe_armclang.S
+    acheck aarch64-windows-gnu "" src/cogo/asm/jump_arm64_aapcs_pe_armclang.S
     [ $FAIL = 0 ] && echo "ASM CHECK ALL OK" || exit 1
 
 else

@@ -507,3 +507,40 @@ dispatch）→ OS 置 stage=2 → 协程后跑置 stage=1 **覆盖** → 协程
 - Android arm64/x64：编译验证通过（hook 模式差异见 M7 审计 D）。
 - Windows ARM64（+x64 编译）：context/sched/sync/chan/spsc/timer 运行全绿（单 worker）；netio v2（WSAPoll）。
 - 剩余缺口：③CLS/多调度器/rwmutex（设计取舍，在册）④macOS/BSD netio ⑤Windows 多 worker（v2）。
+
+## M9 - Windows 切 fcontext 后端，多 worker 恢复 (2026-12-08)
+
+### 动机
+Win32 Fiber 后端两大问题：① SwitchToFiber 线程绑定 + 全局 FIFO = 跨 worker
+恢复时调度 fiber 双跑（DEP 0xC0000005，m8 dump 实锤），只能单 worker clamp；
+② fiber 语义坑面（winpthreads wake-loss、桥槽 TLS 假设）。用户拍板切换
+fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm——对 zig cc
+工具链不成立）。
+
+### 可行性与性能实测（0.12 ARM64 原生）
+- boost 上游有 ARM64 PE 变体：make/jump_arm64_aapcs_pe_armclang.S
+  （armclang 语法 = GNU 家族）。zig cc aarch64-windows-gnu **零改动**汇编通过
+  （含 .def/.seh_proc PE 指令与 .drectve）。
+- 最小冒烟（裸 asm + VirtualAlloc 栈）：bootstrap/句柄刷新/栈隔离/重负载后
+  完整性全过；**12.2 ns/switch**（ping-pong 400 万次 48.8ms，QPC 计时）
+  vs Fiber 42.2 ns/switch = 快 3.4 倍。
+- PE asm 不是 ELF 换段格式：每次切换维护 TEB 栈范围
+  （StackBase/StackLimit/DeallocationStack/FiberData，x18=TEB），Windows
+  栈探测与 SEH 展开在协程栈上保持正确；带 .seh_proc/.seh_endproc 展开元数据。
+
+### 落地
+- src/cogo/asm/ +2 文件（PE 对，license 头原样）；asm-check 22 对全绿。
+- context.c：删 Win32 Fiber 后端（桥槽/trampoline/ConvertThreadToFiber 全部
+  消失），Windows 落入 fcontext 唯一路径；context.h 注释同步。栈管理本来就
+  平台无关（scheduler malloc + cogo_ctx_make(top,size)），零改动。
+- scheduler.c：删 Windows 单 worker clamp（多 worker 恢复）；cores_online/
+  cogo_now_us 注释更新（cogo_now_us 改写 per-thread epoch 旧说法为 wtick2
+  定谳 + LLP64 教训：long=32 位截断 QPC 值，时间戳一律 uint64_t）。
+- build.sh：windows-arm64 档带 PE 对；asm-check 加 PE 对。
+
+### 验证
+- 0.12 六套件（多 worker 默认档）runall 全绿：context 四项 OK +
+  sched/sync/chan/spsc/timer ALL PASSED；x86 六件套 + asm-check 全绿。
+- runall.ps1 更新（补 smoke_context 入列）。
+- 尚未验证：fcontext 下 winpthreads mutex 形态（os.h SRWLOCK 修复仍保留，
+  与后端无关）；WSAPoll netio 仍在册 v2。

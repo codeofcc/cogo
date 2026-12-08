@@ -1,25 +1,28 @@
 /*
  * cogo/context.h - INTERNAL context-switch layer. Not part of the public API.
  *
- * Two backends behind one API:
+ * One backend on every platform: a thin wrapper over the vendored
+ * Boost.Context fcontext assembly (src/cogo/asm/, provenance in
+ * src/cogo/asm/README.md) - ELF (Linux/Android), Mach-O (macOS) and, since
+ * m9, Windows PE (arm64_aapcs_pe_armclang.S, assembled unchanged by zig cc).
+ * The Windows PE asm maintains the TEB stack range across switches, so
+ * stack probing and SEH unwind stay correct on coroutine stacks.
  *
- *   POSIX (Linux/Android/macOS): thin wrapper over the vendored Boost.Context
- *   fcontext assembly (src/cogo/asm/, provenance in src/cogo/asm/README.md).
- *
- *   Windows (_WIN32): Win32 Fibers (CreateFiberEx/SwitchToFiber), zero asm.
- *   The kernel owns the stacks and the SEH unwind plumbing; the FIBER
- *   backend pins a coroutine to the OS thread that created it
- *   (SwitchToFiber is thread-bound) - cross-worker task migration must
- *   NOT be enabled on this backend until the scheduler enforces
- *   same-worker execution (see context.c for the TLS bridge rationale).
+ * The previous Windows backend was Win32 Fibers. It is gone: SwitchToFiber
+ * is thread-bound, and with the global run queue a task suspended on
+ * worker A could be resumed by worker B, double-running a scheduler fiber
+ * (DEP access violation on Windows ARM64, dump-verified, m8). A pure
+ * register/stack restore has no thread binding, so the fcontext path is
+ * migration-safe by construction - and faster (12.2 vs 42.2 ns/switch on
+ * the same box).
  *
  * Semantics (new Boost.Context, boost >= 1.56):
  *
  *   ctx = cogo_ctx_make(stack_top, stack_size, fn)
  *       Returns the initial handle of a context that will start at fn
- *       when first jumped to. stack_top = highest address of the stack.
- *       On Windows stack_top is ignored (the kernel allocates the stack);
- *       stack_size is passed to CreateFiberEx as the commit size.
+ *       when first jumped to. stack_top = highest address of the stack
+ *       (the caller owns the stack memory on every platform; the handle
+ *       points into it, stack_size is only carried along).
  *
  *   t = cogo_ctx_jump(to, data)
  *       Suspends the caller and resumes `to`. The transfer a freshly
@@ -28,20 +31,15 @@
  *       are the same shape:
  *           t.fctx = the context of whoever jumped TO us, as suspended now
  *           t.data = the data they passed
- *       POSIX: the handle is a stack position and CHANGES on every suspend.
- *       Windows: the handle is a stable fiber handle. Both satisfy the
+ *       The handle is a stack position and CHANGES on every suspend. The
  *       one rule callers must follow: always resume with the t.fctx of the
  *       most recent transfer - never an older one.
  *
- *   If a context function RETURNS, the backend's finish path exits the
- *   process (asm finish label -> _exit(0) on POSIX; trampoline ->
- *   ExitProcess on Windows): a coroutine body leaves via cogo_ctx_jump,
- *   never by return.
+ *   If a context function RETURNS, the asm finish path exits the process
+ *   (_exit(0)): a coroutine body leaves via cogo_ctx_jump, never by return.
  *
- *   cogo_ctx_destroy(h): release a context that will never be resumed
- *   again (finished or cancelled). POSIX: no-op (the caller frees the
- *   stack it malloc'd). Windows: DeleteFiber - legal only from a
- *   different fiber than h.
+ *   cogo_ctx_destroy(h): no-op - the handle IS the stack position, the
+ *   caller frees the stack it malloc'd.
  */
 #ifndef COGO_CTX_H
 #define COGO_CTX_H
@@ -52,10 +50,8 @@
 extern "C" {
 #endif
 
-/* Layout is ABI on the POSIX backend: passed/returned in register pairs
- * (rdi:rsi args, rax:rdx return on x86_64 SysV; x0:x1 on arm64 AAPCS).
- * On the Windows backend it is a plain C struct carried through the
- * per-thread bridge slots (see context.c). */
+/* Layout is ABI on every backend: passed/returned in register pairs
+ * (rdi:rsi args, rax:rdx return on x86_64 SysV; x0:x1 on arm64 AAPCS). */
 typedef struct cogo_transfer { void *fctx; void *data; } cogo_transfer;
 
 typedef void *cogo_fctx;

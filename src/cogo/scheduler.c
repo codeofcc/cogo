@@ -341,7 +341,7 @@ static void *worker_main(void *arg)
 static int cores_online(void)
 {
 #if defined(_WIN32)
-    /* Win32 Fiber backend: GetSystemInfo is the sysconf equivalent. */
+    /* Win32 API equivalent of sysconf(_SC_NPROCESSORS_ONLN). */
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     long n = (long)si.dwNumberOfProcessors;
@@ -428,18 +428,9 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
      * cond-timeout deadline (timer dispatch, suspend_until) late by up to
      * one tick (measured pacer behind2 = 14.7 ms). Symmetric end in stop. */
     timeBeginPeriod(1);
-    /*
-     * Windows fiber backend: single worker, by architecture. The global
-     * FIFO lets worker B pop a task fiber that suspended on worker A;
-     * resuming it crashes with a DEP access violation (dump smoke_sched
-     * 2026-12-08: exec of unmapped heap, double-entry of one scheduling
-     * fiber). libgo's Windows fiber backend binds tasks to their P the
-     * same way, so single worker is feature-equivalent, not a downgrade.
-     * v2 fix shape: per-worker run queues (libgo-style) or a migration-
-     * safe bridge rebuild before every SwitchToFiber.
-     */
-    min_threads = 1;
-    max_threads = 1;
+    /* Multi-worker is safe again as of m9: the context layer is fcontext
+     * everywhere (the thread-bound Win32 Fiber backend with its
+     * double-run scheduler-fiber crash is gone - see context.c). */
 #endif
     s->threads = calloc((size_t)min_threads, sizeof *s->threads);
     if (!s->threads) {
@@ -1043,11 +1034,15 @@ cogo_result cogo_set_task_name(const char *name)
 cogo_us cogo_now_us(void)
 {
 #if defined(_WIN32)
-    /* winpthreads' clock_gettime(CLOCK_MONOTONIC) uses a PER-THREAD epoch
-     * (measured 2026-12-08 on Win10 22H2 ARM64: timer thread vs main thread
-     * disagreed by ~114 minutes), so cross-thread deadline comparisons are
-     * garbage. QueryPerformanceCounter is system-wide and matches QPC in
-     * every thread; freq is a boot-time constant (benign write race). */
+    /* QueryPerformanceCounter, not winpthreads' clock_gettime: on the
+     * cross-checked probe (wtick2) the two clocks agree in every thread
+     * to the nanosecond, but QPC is read in one instruction with no
+     * per-call allocation overhead and its frequency is a boot constant
+     * (the lazy freq init has a benign write race). The LLP64 trap is
+     * in the CONSUMERS, not here: `long` is 32 bits on Windows, so any
+     * `long`/`atomic_long` timestamp truncates QPC-scale microseconds
+     * and wraps after ~71 minutes - timer smoke "fired 114 minutes in
+     * the past" was exactly that. Keep timestamps in uint64_t. */
     static LARGE_INTEGER freq;
     LARGE_INTEGER c;
     if (!freq.QuadPart) {
