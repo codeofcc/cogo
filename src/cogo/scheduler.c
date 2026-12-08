@@ -41,10 +41,13 @@ static cogo_task **g_reg_buckets;                 /* g_lock */
 static size_t g_reg_cap = 0;                      /* g_lock */
 static size_t g_reg_count = 0;                    /* g_lock */
 
-/* per-thread coroutine state. tls_back is the resume context of the worker
- * currently carrying this coroutine; it is seeded by the trampoline from
- * the bootstrap transfer (never read before written - the libgo fork trap)
- * and refreshed from every subsequent transfer. */
+/* per-thread coroutine state (scheduler-level). These are only read right
+ * after being re-seeded on the same thread - never relied on across a
+ * context switch. The resume context itself lives in task->back, NOT here:
+ * see internal.h for the full rationale (TLS values that survive across
+ * jumps break on static glibc 2.27 multi-worker; measured perf cost of the
+ * task field is negligible in realistic shapes). TODO: tls_task/tls_sched/
+ * tls_err are still TLS-based; same hazard class, migrate eventually. */
 static COGO_THREAD_LOCAL cogo_task      *tls_task = NULL;
 static COGO_THREAD_LOCAL cogo_scheduler *tls_sched = NULL;
 

@@ -57,10 +57,22 @@ struct cogo_task {
     uint32_t       stack_size;
     cogo_fctx      handle;        /* see state machine comment            */
     cogo_fctx      back;          /* ctx of the last resuming worker;     */
-                                   /* yield/suspend/exit jump here. Lives  */
-                                   /* in the task, NOT in TLS: some        */
-                                   /* static toolchains miscompute TLS     */
-                                   /* across context switches (arm64+clang)*/
+                                  /* yield/suspend/exit jump here. Lives  */
+                                  /* in the task, NOT in TLS: TLS values  */
+                                  /* that survive across jumps break on   */
+                                  /* static glibc 2.27 multi-worker       */
+                                  /* (libgo segfaults identically with    */
+                                  /* clang AND gcc cross builds - not a   */
+                                  /* codegen bug). Perf A/B (NOTES.md):   */
+                                  /* ping-pong 0% diff; x86 all shapes    */
+                                  /* within noise; concurrent migration   */
+                                  /* ~8% FASTER (back rides the task cache*/
+                                  /* line that settle already bounces, no */
+                                  /* independent contention); only cost:  */
+                                  /* self-yield on in-order arm64 +50ns.  */
+                                  /* No order-of-magnitude gap -          */
+                                  /* correctness wins. Do NOT move back   */
+                                  /* into TLS.                            */
     cogo_scheduler *sched;
     cogo_id        id;
     uint64_t       epoch;         /* bumped on DONE and cancel-of-wait    */
