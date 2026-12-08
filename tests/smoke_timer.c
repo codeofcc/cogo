@@ -10,6 +10,10 @@
  * rebase, set_interval, advance, disabled / 1000-timer soak.
  */
 #include <stdatomic.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,8 +37,12 @@ static int g_fail = 0;
 
 static void msleep(int ms)
 {
+#if defined(_WIN32)
+    Sleep((DWORD)ms); /* winpthreads nanosleep hangs under zig cc */
+#else
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
+#endif
 }
 
 #define POLL_UNTIL(cond, timeout_ms)                                       \
@@ -75,12 +83,12 @@ static void test_now_monotonic(void)
 /* ---------------------------------------------------------------- */
 
 static atomic_int s_fired;
-static atomic_long s_fired_at;
+static atomic_ullong s_fired_at;
 
 static cogo_result fired_task(void *ctx)
 {
     (void)ctx;
-    atomic_store(&s_fired_at, (long)cogo_now_us());
+    atomic_store(&s_fired_at, (unsigned long long)cogo_now_us());
     atomic_fetch_add(&s_fired, 1);
     return COGO_OK;
 }
@@ -106,12 +114,12 @@ static void test_timer_after_fires(void)
 
 #define ORD_N 5
 static atomic_int s_ord_done;
-static atomic_long s_ord_at[ORD_N];
+static atomic_ullong s_ord_at[ORD_N];
 
 static cogo_result ord_task(void *ctx)
 {
     long idx = (long)(intptr_t)ctx;
-    atomic_store(&s_ord_at[idx], (long)cogo_now_us());
+    atomic_store(&s_ord_at[idx], (unsigned long long)cogo_now_us());
     atomic_fetch_add(&s_ord_done, 1);
     return COGO_OK;
 }

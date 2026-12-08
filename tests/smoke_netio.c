@@ -26,6 +26,10 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <time.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include <unistd.h>
 
 #include "cogo/cogo.h"
@@ -51,8 +55,12 @@ static int orig_socket_x(int dom, int type, int proto) {
 static in_port_t s_listen_port; /* network order */
 
 static void msleep_os(int ms) {
+#if defined(_WIN32)
+    Sleep((DWORD)ms); /* winpthreads nanosleep hangs under zig cc */
+#else
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
+#endif
 }
 
 static void close_pair(int sv[2]) {

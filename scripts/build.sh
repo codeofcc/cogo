@@ -117,18 +117,20 @@ elif [ "$MODE" = "arm64" ]; then
 
 elif [ "$MODE" = "windows-arm64" ]; then
     # Win32 Fiber context backend, cross-compiled with zig cc (mingw-w64
-    # crt + winpthreads, zero install). v1 scope: context layer only -
-    # timer/chan/sync compile but are not yet validated on Windows, and
-    # netio.h #errors out on _WIN32 by design (WSAPoll is v2).
+    # crt + winpthreads, zero install). Six suites build; netio.h #errors
+    # out on _WIN32 by design (WSAPoll is v2). -lwinmm: the scheduler
+    # requests 1 ms timer resolution (timeBeginPeriod) so cond-timeout
+    # deadlines are not late by a 15.6 ms system tick. Canonical target
+    # is aarch64 (the Windows test box is ARM64-native); x64 exes run
+    # under emulation and are no longer used for diagnosis.
     ZIG=${ZIG:-$HOME/projects/mediaserver-eval/zig-get/zig/zig}
-    $ZIG cc -target aarch64-windows-gnu -std=c11 -O2 -Wall \
-        -Iinclude -Isrc -Isrc/cogo \
-        -o build/smoke_context_arm64.exe tests/smoke_context.c src/cogo/context.c
-    echo "built: build/smoke_context_arm64.exe"
-    $ZIG cc -target x86_64-windows-gnu -std=c11 -O2 -Wall \
-        -Iinclude -Isrc -Isrc/cogo \
-        -o build/smoke_context_x64.exe tests/smoke_context.c src/cogo/context.c
-    echo "built: build/smoke_context_x64.exe"
+    WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c"
+    for t in smoke_context smoke_sched smoke_sync smoke_chan smoke_spsc smoke_timer; do
+        $ZIG cc -target aarch64-windows-gnu -std=c11 -O2 -Wall \
+            -Iinclude -Isrc -Isrc/cogo \
+            -o "build/${t}_win_arm64.exe" "tests/$t.c" $WIN_CORE -lwinmm
+        echo "built: build/${t}_win_arm64.exe"
+    done
 
 elif [ "$MODE" = "android-arm64" ] || [ "$MODE" = "android-x64" ]; then
     # Bionic (NDK). Compiles all seven suites; there is no Android device
@@ -151,7 +153,47 @@ elif [ "$MODE" = "android-arm64" ] || [ "$MODE" = "android-x64" ]; then
         echo "built: build/${t}_${SUF}"
     done
 
+elif [ "$MODE" = "asm-check" ]; then
+    # Vendor-asm regression gate: assemble every vendored make/jump pair
+    # to an object with clang's integrated assembler for its target. No
+    # execution (only x86_64 and arm64 have runnable targets here) - this
+    # catches accidental edits to the vendored asm, not semantics.
+    FAIL=0
+    T=""; X=""
+    acheck() { # target extra-flags file
+        if clang --target="$1" $2 -c "$3" -o /tmp/cogo_asm_check.o 2>/tmp/cogo_asm_err.log; then
+            echo "ok   $3 ($1)"
+        else
+            echo "FAIL $3 ($1)"; head -3 /tmp/cogo_asm_err.log; FAIL=1
+        fi
+    }
+    for f in make_x86_64_sysv_elf_gas.S jump_x86_64_sysv_elf_gas.S \
+             make_arm64_aapcs_elf_gas.S jump_arm64_aapcs_elf_gas.S \
+             make_i386_sysv_elf_gas.S jump_i386_sysv_elf_gas.S \
+             make_loongarch64_sysv_elf_gas.S jump_loongarch64_sysv_elf_gas.S \
+             make_ppc32_sysv_elf_gas.S jump_ppc32_sysv_elf_gas.S \
+             make_ppc64_sysv_elf_gas.S jump_ppc64_sysv_elf_gas.S; do
+        case $f in
+            *x86_64*) T=x86_64-linux-gnu; X="";;
+            *arm64*)  T=aarch64-linux-gnu; X="";;
+            *i386*)   T=i386-linux-gnu; X="";;
+            *loongarch64*) T=loongarch64-linux-gnu; X="";;
+            *ppc32*)  T=powerpc-linux-gnu; X="";;
+            *ppc64*)  T=powerpc64le-linux-gnu; X="";;
+        esac
+        acheck "$T" "$X" "src/cogo/asm/$f"
+    done
+    acheck arm-linux-gnueabihf "-march=armv7-a" src/cogo/asm/make_arm_aapcs_elf_gas.S
+    acheck arm-linux-gnueabihf "-march=armv7-a" src/cogo/asm/jump_arm_aapcs_elf_gas.S
+    acheck riscv64-linux-gnu "-march=rv64gc" src/cogo/asm/make_riscv64_sysv_elf_gas.S
+    acheck riscv64-linux-gnu "-march=rv64gc" src/cogo/asm/jump_riscv64_sysv_elf_gas.S
+    acheck aarch64-apple-macos11 "" src/cogo/asm/make_arm64_aapcs_macho_gas.S
+    acheck aarch64-apple-macos11 "" src/cogo/asm/jump_arm64_aapcs_macho_gas.S
+    acheck x86_64-apple-macos10.12 "" src/cogo/asm/make_x86_64_sysv_macho_gas.S
+    acheck x86_64-apple-macos10.12 "" src/cogo/asm/jump_x86_64_sysv_macho_gas.S
+    [ $FAIL = 0 ] && echo "ASM CHECK ALL OK" || exit 1
+
 else
-    echo "usage: $0 [x86|arm64|windows-arm64|android-arm64|android-x64] [bench]" >&2
+    echo "usage: $0 [x86|arm64|windows-arm64|android-arm64|android-x64|asm-check] [bench]" >&2
     exit 1
 fi

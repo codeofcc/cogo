@@ -34,6 +34,7 @@
 
 #include "context.h"
 #include "cogo/cogo.h"
+#include "os.h"
 
 #define COGO_MAX_THREADS 256
 
@@ -105,7 +106,7 @@ enum cogo_sched_state { COGO_SCHED_CREATED = 0, COGO_SCHED_RUNNING, COGO_SCHED_S
 
 struct cogo_scheduler {
     cogo_task    *qhead, *qtail;  /* FIFO run queue, g_lock held          */
-    pthread_cond_t cv;            /* workers idle here; signaled on push  */
+    cogo_os_cv cv;            /* workers idle here; signaled on push  */
     pthread_t    *threads;
     int           nthreads;
     int           max_threads;    /* growth beyond nthreads: v0.2         */
@@ -116,7 +117,7 @@ struct cogo_scheduler {
 };
 
 /* g_lock ordering: nothing else may be held while taking it. */
-extern pthread_mutex_t cogo_g_lock;
+extern cogo_os_mu cogo_g_lock;
 void cogo_sched_signal(cogo_scheduler *s);   /* g_lock held */
 
 /* internal helpers for the sync layer (src/cogo/sync.c) */

@@ -48,6 +48,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <stdlib.h>
+#include "os.h"
 
 /* One wait node, stack-allocated by the waiter. Element storage is
  * always COGO_CHAN_MAX_ELEM bytes: the node is ~300 bytes, cheap even on
@@ -82,8 +83,8 @@ struct cogo_chan {
     chan_wait          *popq,  *popq_tail;
 
     /* OS-thread blocking path. */
-    pthread_mutex_t     mu;
-    pthread_cond_t      cv_os;
+    cogo_os_mu     mu;
+    cogo_os_cv      cv_os;
 };
 
 /* ------------------------------------------------------------------ */
@@ -156,7 +157,7 @@ static void chan_resume(cogo_chan *ch, const chan_resume_ref *r)
     if (r->is_coro) {
         cogo_wakeup_now(r->tok);
     } else {
-        pthread_cond_broadcast(&ch->cv_os);
+        cogo_os_cv_bcast(&ch->cv_os);
     }
 }
 
@@ -222,8 +223,8 @@ COGO_EXPORT cogo_chan *cogo_chan_create(const char *name, size_t elem_size,
     ch->elem_destroy = elem_destroy;
     ch->destroy_ctx  = destroy_ctx;
     ch->ring         = capacity ? (uint8_t *)(ch + 1) : NULL;
-    pthread_mutex_init(&ch->mu, NULL);
-    pthread_cond_init(&ch->cv_os, NULL);
+    cogo_os_mu_init(&ch->mu);
+    cogo_os_cv_init(&ch->cv_os);
     return ch;
 }
 
@@ -237,9 +238,9 @@ COGO_EXPORT cogo_result cogo_chan_close(cogo_chan *ch)
     chan_resume_ref *refs = NULL;
     size_t nrefs = 0, cap_refs = 0;
 
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     if (ch->closed) {
-        pthread_mutex_unlock(&ch->mu);
+        cogo_os_mu_unlock(&ch->mu);
         return COGO_OK;                      /* idempotent                */
     }
     ch->closed = 1;
@@ -299,14 +300,14 @@ COGO_EXPORT cogo_result cogo_chan_close(cogo_chan *ch)
     }
     ch->count = 0;
 
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     for (size_t i = 0; i < nrefs; i++) {
         if (refs[i].is_coro) {
             cogo_wakeup_now(refs[i].tok);
         }
     }
     free(refs);
-    pthread_cond_broadcast(&ch->cv_os);      /* one broadcast wakes all OS*/
+    cogo_os_cv_bcast(&ch->cv_os);      /* one broadcast wakes all OS*/
     return COGO_OK;
 }
 
@@ -315,16 +316,16 @@ COGO_EXPORT cogo_result cogo_chan_destroy(cogo_chan *ch)
     if (!ch) {
         return COGO_EINVAL;
     }
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     int open = !ch->closed;
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     if (open) {
         /* A waiter could be parked right now; refuse so that no
          * coroutine ever waits on a channel that stops existing. */
         return COGO_EBADSTATE;
     }
-    pthread_mutex_destroy(&ch->mu);
-    pthread_cond_destroy(&ch->cv_os);
+    cogo_os_mu_destroy(&ch->mu);
+    cogo_os_cv_destroy(&ch->cv_os);
     free(ch);
     return COGO_OK;
 }
@@ -390,7 +391,7 @@ static cogo_result chan_push_park(cogo_chan *ch, const void *elem)
 {
     for (;;) {
         cogo_suspend_token tok = cogo_self_token();
-        pthread_mutex_lock(&ch->mu);
+        cogo_os_mu_lock(&ch->mu);
 
         chan_wait w;
         w.tok = tok;
@@ -405,7 +406,7 @@ static cogo_result chan_push_park(cogo_chan *ch, const void *elem)
         if (r == PF_WAIT) {
             cw_push(&ch->pushq, &ch->pushq_tail, &w);
         }
-        pthread_mutex_unlock(&ch->mu);
+        cogo_os_mu_unlock(&ch->mu);
         if (ref.is_coro >= 0) {
             chan_resume(ch, &ref);
         }
@@ -416,11 +417,11 @@ static cogo_result chan_push_park(cogo_chan *ch, const void *elem)
         cogo_suspend();                      /* publish-before-suspend    */
 
         /* Resumed: unlink ourselves (matcher/close may already have). */
-        pthread_mutex_lock(&ch->mu);
+        cogo_os_mu_lock(&ch->mu);
         cw_unlink(&ch->pushq, &ch->pushq_tail, &w);
         int granted = w.granted;
         int closedw = w.closed_wake;
-        pthread_mutex_unlock(&ch->mu);
+        cogo_os_mu_unlock(&ch->mu);
 
         if (granted) {
             /* Bytes were moved by the matcher (into its out buffer / the
@@ -448,18 +449,18 @@ static cogo_result chan_push_os(cogo_chan *ch, const void *elem)
     w.closed_wake = 0;
     memcpy(w.elem, elem, ch->elem_size);
 
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     cogo_result res;
     chan_resume_ref ref;
     int r = chan_push_fast(ch, elem, &res, &ref);
     if (r == PF_WAIT) {
         cw_push(&ch->pushq, &ch->pushq_tail, &w);
         while (!w.granted && !w.closed_wake) {
-            pthread_cond_wait(&ch->cv_os, &ch->mu);
+            cogo_os_cv_wait(&ch->cv_os, &ch->mu);
         }
         cw_unlink(&ch->pushq, &ch->pushq_tail, &w);
     }
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     if (r == PF_DONE && ref.is_coro >= 0) {
         chan_resume(ch, &ref);
         return res;
@@ -479,9 +480,9 @@ COGO_EXPORT cogo_result cogo_chan_push(cogo_chan *ch, const void *elem)
     cogo_result res;
     chan_resume_ref ref;
 
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     int r = chan_push_fast(ch, elem, &res, &ref);
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     if (ref.is_coro >= 0) {
         chan_resume(ch, &ref);
     }
@@ -499,9 +500,9 @@ COGO_EXPORT cogo_result cogo_chan_try_push(cogo_chan *ch, const void *elem)
     cogo_result res;
     chan_resume_ref ref;
 
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     int r = chan_push_fast(ch, elem, &res, &ref);
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     if (ref.is_coro >= 0) {
         chan_resume(ch, &ref);
     }
@@ -573,7 +574,7 @@ static cogo_result chan_pop_park(cogo_chan *ch, void *out)
 {
     for (;;) {
         cogo_suspend_token tok = cogo_self_token();
-        pthread_mutex_lock(&ch->mu);
+        cogo_os_mu_lock(&ch->mu);
 
         chan_wait w;
         w.tok = tok;
@@ -591,7 +592,7 @@ static cogo_result chan_pop_park(cogo_chan *ch, void *out)
         if (r == PF_WAIT) {
             cw_push(&ch->popq, &ch->popq_tail, &w);
         }
-        pthread_mutex_unlock(&ch->mu);
+        cogo_os_mu_unlock(&ch->mu);
         if (ref.is_coro >= 0) {
             chan_resume(ch, &ref);
         }
@@ -604,11 +605,11 @@ static cogo_result chan_pop_park(cogo_chan *ch, void *out)
 
         cogo_suspend();
 
-        pthread_mutex_lock(&ch->mu);
+        cogo_os_mu_lock(&ch->mu);
         cw_unlink(&ch->popq, &ch->popq_tail, &w);
         int granted = w.granted;
         int closedw = w.closed_wake;
-        pthread_mutex_unlock(&ch->mu);
+        cogo_os_mu_unlock(&ch->mu);
 
         if (granted) {
             /* The pusher copied its bytes into our node while we were
@@ -633,18 +634,18 @@ static cogo_result chan_pop_os(cogo_chan *ch, void *out)
     w.granted = 0;
     w.closed_wake = 0;
 
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     cogo_result res;
     chan_resume_ref ref;
     int r = chan_pop_fast(ch, out, &res, &ref);
     if (r == PF_WAIT) {
         cw_push(&ch->popq, &ch->popq_tail, &w);
         while (!w.granted && !w.closed_wake) {
-            pthread_cond_wait(&ch->cv_os, &ch->mu);
+            cogo_os_cv_wait(&ch->cv_os, &ch->mu);
         }
         cw_unlink(&ch->popq, &ch->popq_tail, &w);
     }
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     if (ref.is_coro >= 0) {
         chan_resume(ch, &ref);
     }
@@ -668,9 +669,9 @@ COGO_EXPORT cogo_result cogo_chan_pop(cogo_chan *ch, void *out)
     cogo_result res;
     chan_resume_ref ref;
 
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     int r = chan_pop_fast(ch, out, &res, &ref);
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     if (ref.is_coro >= 0) {
         chan_resume(ch, &ref);
     }
@@ -688,9 +689,9 @@ COGO_EXPORT cogo_result cogo_chan_try_pop(cogo_chan *ch, void *out)
     cogo_result res;
     chan_resume_ref ref;
 
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     int r = chan_pop_fast(ch, out, &res, &ref);
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     if (ref.is_coro >= 0) {
         chan_resume(ch, &ref);
     }
@@ -732,7 +733,7 @@ COGO_EXPORT int cogo_chan_drain(cogo_chan *ch, void *out_elems, size_t max,
     }
     size_t n = 0;
 
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     while (n < max && ch->count > 0) {
         memcpy((uint8_t *)out_elems + n * elem_stride, ring_head_slot(ch),
                ch->elem_size);
@@ -753,7 +754,7 @@ COGO_EXPORT int cogo_chan_drain(cogo_chan *ch, void *out_elems, size_t max,
             cogo_wakeup_now(r.tok);
         }
     }
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     return (int)n;
 }
 
@@ -767,9 +768,9 @@ COGO_EXPORT size_t cogo_chan_size(cogo_chan *ch)
     if (!ch) {
         return 0;
     }
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     size_t n = ch->count;
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     return n;
 }
 
@@ -778,9 +779,9 @@ COGO_EXPORT int cogo_chan_is_closed(cogo_chan *ch)
     if (!ch) {
         return 0;
     }
-    pthread_mutex_lock(&ch->mu);
+    cogo_os_mu_lock(&ch->mu);
     int c = ch->closed;
-    pthread_mutex_unlock(&ch->mu);
+    cogo_os_mu_unlock(&ch->mu);
     return c;
 }
 

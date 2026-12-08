@@ -17,7 +17,7 @@ static atomic_int done_flags = 0;
 
 static cogo_result worker(void *ctx)
 {
-    intptr_t id = (intptr_t)ctx;
+    (void)ctx;
     for (int i = 0; i < 50; i++) {
         cogo_result r = cogo_mutex_lock(&m);
         if (r != COGO_OK) continue;

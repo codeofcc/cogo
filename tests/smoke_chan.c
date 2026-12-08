@@ -11,6 +11,10 @@
  * shutdown (the audio-channel loop shape).
  */
 #include <stdatomic.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -31,8 +35,12 @@ static int g_fail = 0;
 
 static void msleep(int ms)
 {
+#if defined(_WIN32)
+    Sleep((DWORD)ms); /* winpthreads nanosleep hangs under zig cc */
+#else
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
+#endif
 }
 
 #define POLL_UNTIL(cond, timeout_ms)                                       \

@@ -30,9 +30,11 @@
 #define _GNU_SOURCE /* for SYS_* and accept4 constants via headers */
 
 #include "cogo/netio.h"
+#include "cogo/sync.h" /* cogo_mutex: DNS serialization (libgo g_dns_mtx) */
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
@@ -113,6 +115,12 @@ static ssize_t raw_recvfrom(int fd, void *buf, size_t n, int flags,
 static ssize_t raw_sendto(int fd, const void *buf, size_t n, int flags,
                           const struct sockaddr *dst, socklen_t dlen) {
     return (ssize_t)syscall(__NR_sendto, fd, buf, n, flags, dst, dlen);
+}
+static ssize_t raw_recvmsg(int fd, struct msghdr *msg, int flags) {
+    return (ssize_t)syscall(__NR_recvmsg, fd, msg, flags);
+}
+static ssize_t raw_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    return (ssize_t)syscall(__NR_sendmsg, fd, msg, flags);
 }
 static int raw_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
 #if defined(__NR_poll)
@@ -214,6 +222,23 @@ extern unsigned int __sleep(unsigned int) __attribute__((weak));
 extern int __usleep(useconds_t) __attribute__((weak));
 extern int __fcntl(int, int, ...) __attribute__((weak));
 
+/* glibc-internal aliases used to reach the ORIGINAL libc function from a
+ * same-named wrapper. bionic exports none of these: on Android the
+ * affected hook-table slots stay NULL (the header documents that). The
+ * names mirror what libgo's static_hook.cpp resolves on glibc. */
+extern int __new_fclose(FILE *) __attribute__((weak));
+extern ssize_t __recvmsg(int, struct msghdr *, int) __attribute__((weak));
+extern ssize_t __sendmsg(int, const struct msghdr *, int) __attribute__((weak));
+extern int __gethostbyname_r(const char *, struct hostent *, char *, size_t,
+                             struct hostent **, int *)
+    __attribute__((weak));
+extern int __gethostbyname2_r(const char *, int, struct hostent *, char *,
+                              size_t, struct hostent **, int *)
+    __attribute__((weak));
+extern int __gethostbyaddr_r(const void *, socklen_t, int, struct hostent *,
+                             char *, size_t, struct hostent **, int *)
+    __attribute__((weak));
+
 static ssize_t orig_read(int fd, void *buf, size_t n) {
     return __read ? __read(fd, buf, n) : raw_read(fd, buf, n);
 }
@@ -235,6 +260,12 @@ static ssize_t orig_sendto(int fd, const void *b, size_t n, int fl,
                            const struct sockaddr *d, socklen_t l) {
     return __sendto ? __sendto(fd, b, n, fl, d, l)
                     : raw_sendto(fd, b, n, fl, d, l);
+}
+static ssize_t orig_recvmsg(int fd, struct msghdr *m, int fl) {
+    return __recvmsg ? __recvmsg(fd, m, fl) : raw_recvmsg(fd, m, fl);
+}
+static ssize_t orig_sendmsg(int fd, const struct msghdr *m, int fl) {
+    return __sendmsg ? __sendmsg(fd, m, fl) : raw_sendmsg(fd, m, fl);
 }
 static int orig_poll(struct pollfd *f, nfds_t n, int t) {
     return __poll ? __poll(f, n, t) : raw_poll(f, n, t);
@@ -758,6 +789,53 @@ COGO_EXPORT ssize_t cogo_net_sendto(int fd, const void *buf, size_t n,
                       1, 1);
 }
 
+/* msg variant of rw_generic: same reactor loop, msghdr syscalls. */
+static ssize_t msg_generic(int fd, struct msghdr *msg, int flags, int send) {
+    for (;;) {
+        ssize_t r = send ? orig_sendmsg(fd, msg, flags)
+                         : orig_recvmsg(fd, msg, flags);
+        if (r >= 0) {
+            return r;
+        }
+        if (errno == EINTR) {
+            if (cogo_task_canceled()) {
+                errno = EINTR;
+                return -1;
+            }
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return -1;
+        }
+        cogo_us dl = wait_deadline_for_fd(fd, send, COGO_NO_DEADLINE);
+        int ev = 0;
+        int interest = send ? (COGO_EV_WRITE | COGO_EV_ERROR | COGO_EV_HUP)
+                            : (COGO_EV_READ | COGO_EV_ERROR | COGO_EV_HUP);
+        cogo_result wr = cogo_fd_wait(fd, interest, dl, &ev);
+        if (wr == COGO_ETIMEDOUT) {
+            errno = EAGAIN;
+            return -1;
+        }
+        if (wr == COGO_ECANCELED) {
+            errno = EINTR;
+            return -1;
+        }
+        if (wr != COGO_OK) {
+            errno = EIO;
+            return -1;
+        }
+    }
+}
+
+COGO_EXPORT ssize_t cogo_net_recvmsg(int fd, struct msghdr *msg, int flags) {
+    return msg_generic(fd, msg, flags, 0);
+}
+COGO_EXPORT ssize_t cogo_net_sendmsg(int fd, const struct msghdr *msg,
+                                     int flags) {
+    /* sendmsg takes the msghdr by value; the kernel does not write it. */
+    return msg_generic(fd, (struct msghdr *)(uintptr_t)msg, flags, 1);
+}
+
 COGO_EXPORT int cogo_net_accept(int fd, struct sockaddr *addr,
                                 socklen_t *len) {
     for (;;) {
@@ -1015,6 +1093,93 @@ COGO_EXPORT ssize_t sendto(int fd, const void *buf, size_t n, int flags,
     }
     return orig_sendto(fd, buf, n, flags, dst, dlen);
 }
+COGO_EXPORT ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine()) {
+        return cogo_net_recvmsg(fd, msg, flags);
+    }
+    return orig_recvmsg(fd, msg, flags);
+}
+COGO_EXPORT ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
+    if (atomic_load(&s_installed) && fd_registered(fd) &&
+        cogo_in_coroutine()) {
+        return cogo_net_sendmsg(fd, msg, flags);
+    }
+    return orig_sendmsg(fd, msg, flags);
+}
+#if !defined(__BIONIC__)
+/* bionic exports no __new_fclose / __gethostbyname*_r aliases, so there is
+ * no original to reach from a same-named wrapper: these hooks stay
+ * unapplied on Android (table slots NULL) and the calls go straight to
+ * bionic. glibc resolves the aliases weakly; when absent (musl etc.) the
+ * table stays NULL there too. */
+COGO_EXPORT int fclose(FILE *fp) {
+    if (atomic_load(&s_installed)) {
+        /* glibc declares fp nonnull; fclose(NULL) is UB there too. */
+        int fd = fileno(fp);
+        if (fd_ok(fd)) {
+            cogo_fd_on_close(fd); /* detach before close, mirrors close() */
+        }
+    }
+    return __new_fclose(fp);
+}
+
+/* DNS: the resolver cannot be parked on the reactor (no fd), and glibc's
+ * resolver is not re-entrant. libgo's answer is a process-wide CoMutex
+ * (g_dns_mtx) around every resolver call; same semantics here with a
+ * cogo_mutex - coroutines park on it, OS threads block, and re-entry is
+ * impossible. Works for OS threads and coroutines alike, installed or not
+ * (the wrapper is compiled in either way; serializing unconditionally is
+ * the safer default). */
+static cogo_mutex s_dns_mu; /* BSS-zero blob; sync layer lazy-inits */
+
+COGO_EXPORT int gethostbyname_r(const char *name, struct hostent *ret,
+                                char *buf, size_t buflen,
+                                struct hostent **result, int *h_errnop) {
+    if (!__gethostbyname_r) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (cogo_mutex_lock(&s_dns_mu) != COGO_OK) {
+        errno = EINTR;
+        return -1;
+    }
+    int r = __gethostbyname_r(name, ret, buf, buflen, result, h_errnop);
+    (void)cogo_mutex_unlock(&s_dns_mu);
+    return r;
+}
+COGO_EXPORT int gethostbyname2_r(const char *name, int af, struct hostent *ret,
+                                 char *buf, size_t buflen,
+                                 struct hostent **result, int *h_errnop) {
+    if (!__gethostbyname2_r) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (cogo_mutex_lock(&s_dns_mu) != COGO_OK) {
+        errno = EINTR;
+        return -1;
+    }
+    int r = __gethostbyname2_r(name, af, ret, buf, buflen, result, h_errnop);
+    (void)cogo_mutex_unlock(&s_dns_mu);
+    return r;
+}
+COGO_EXPORT int gethostbyaddr_r(const void *addr, socklen_t len, int af,
+                                struct hostent *ret, char *buf, size_t buflen,
+                                struct hostent **result, int *h_errnop) {
+    if (!__gethostbyaddr_r) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (cogo_mutex_lock(&s_dns_mu) != COGO_OK) {
+        errno = EINTR;
+        return -1;
+    }
+    int r = __gethostbyaddr_r(addr, len, af, ret, buf, buflen, result,
+                              h_errnop);
+    (void)cogo_mutex_unlock(&s_dns_mu);
+    return r;
+}
+#endif /* !__BIONIC__ */
 COGO_EXPORT ssize_t readv(int fd, const struct iovec *iov, int cnt) {
     /* v0.1: vector calls pass through single-buffer path when iovcnt==1 */
     if (atomic_load(&s_installed) && fd_registered(fd) &&
@@ -1233,6 +1398,21 @@ COGO_EXPORT int cogo_netio_hook_active(const char *name) {
     if (name_matches(name, "nanosleep")) {
         return s_hooks.nanosleep != NULL;
     }
+    if (name_matches(name, "recvmsg")) {
+        return s_hooks.recvmsg != NULL;
+    }
+    if (name_matches(name, "sendmsg")) {
+        return s_hooks.sendmsg != NULL;
+    }
+    if (name_matches(name, "fclose")) {
+        return s_hooks.fclose != NULL;
+    }
+    if (name_matches(name, "gethostbyname_r") ||
+        name_matches(name, "gethostbyname2_r") ||
+        name_matches(name, "gethostbyaddr_r")) {
+        /* all three share the DNS serialization gate */
+        return s_hooks.gethostbyname_r != NULL;
+    }
     return 0;
 }
 
@@ -1272,6 +1452,8 @@ COGO_EXPORT cogo_result cogo_netio_install(cogo_hook_mode mode) {
     s_hooks.send = send;
     s_hooks.recvfrom = recvfrom;
     s_hooks.sendto = sendto;
+    s_hooks.recvmsg = recvmsg;
+    s_hooks.sendmsg = sendmsg;
     s_hooks.readv = readv;
     s_hooks.writev = writev;
     s_hooks.poll = poll;
@@ -1293,6 +1475,22 @@ COGO_EXPORT cogo_result cogo_netio_install(cogo_hook_mode mode) {
     s_hooks.ioctl = ioctl;
     s_hooks.dup3 = dup3;
     s_hooks.pipe2 = pipe2;
+#if !defined(__BIONIC__)
+    /* Only applied when the glibc-internal alias actually resolved; a
+     * NULL slot means the call goes straight to libc. */
+    if (__new_fclose) {
+        s_hooks.fclose = fclose;
+    }
+    if (__gethostbyname_r) {
+        s_hooks.gethostbyname_r = gethostbyname_r;
+    }
+    if (__gethostbyname2_r) {
+        s_hooks.gethostbyname2_r = gethostbyname2_r;
+    }
+    if (__gethostbyaddr_r) {
+        s_hooks.gethostbyaddr_r = gethostbyaddr_r;
+    }
+#endif
 
     /* Which libc.a aliases resolved? Weak externs are NULL when absent. */
     s_missing[0] = '\0';
@@ -1312,6 +1510,12 @@ COGO_EXPORT cogo_result cogo_netio_install(cogo_hook_mode mode) {
         { "__pipe", (void *)__pipe },           { "__dup", (void *)__dup },
         { "__dup2", (void *)__dup2 },           { "__nanosleep", (void *)__nanosleep },
         { "__sleep", (void *)__sleep },         { "__usleep", (void *)__usleep },
+#if !defined(__BIONIC__)
+        { "__new_fclose", (void *)__new_fclose },
+        { "__gethostbyname_r", (void *)__gethostbyname_r },
+        { "__gethostbyname2_r", (void *)__gethostbyname2_r },
+        { "__gethostbyaddr_r", (void *)__gethostbyaddr_r },
+#endif
     };
     size_t n_alias = sizeof(alias) / sizeof(alias[0]);
     for (size_t i = 0; i < n_alias; i++) {

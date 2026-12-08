@@ -15,6 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include <unistd.h>
 
 #include "cogo/cogo.h"
@@ -31,8 +35,12 @@ static int g_fail = 0;
 
 static void msleep(int ms)
 {
+#if defined(_WIN32)
+    Sleep((DWORD)ms); /* winpthreads nanosleep hangs under zig cc */
+#else
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
+#endif
 }
 
 #define POLL_UNTIL(cond, timeout_ms)                                       \
@@ -181,7 +189,7 @@ static cogo_result mix_task(void *ctx)
     (void)ctx;
     cogo_mutex_lock(&s_mix_mutex);
     atomic_store(&s_mix_stage, 1);      /* os_side waits for this */
-    msleep(120);                        /* hold it across an OS block */
+    (void)cogo_sleep_ms(120);           /* hold it across an OS block; must yield, not block the worker */
     cogo_mutex_unlock(&s_mix_mutex);
     /* OS thread should now hold it */
     while (atomic_load(&s_mix_stage) < 2) { cogo_yield(); }
@@ -255,9 +263,8 @@ static cogo_result hc_a(void *ctx)
     cogo_id b = cogo_go(hc_b, NULL);
     /* wait until B is parked on the mutex */
     while (atomic_load(&s_hc_stage) == 0) { cogo_yield(); }
-    msleep(60);
+    (void)cogo_sleep_ms(60);            /* let cancel land (yield inside coroutine) */
     cogo_task_cancel(b);                /* B dies while queued          */
-    msleep(20);                         /* let the cancel land          */
     cogo_mutex_unlock(&s_hc_mutex);     /* handoff tries the dead B     */
     return COGO_OK;
 }
@@ -408,7 +415,7 @@ static cogo_result wgc_driver(void *ctx)
     (void)ctx;
     cogo_id w = cogo_go(wgc_waiter, NULL);
     while (cogo_waitgroup_count(&s_wgc_wg) == 0) { cogo_yield(); }
-    msleep(60);                          /* let the waiter park          */
+    (void)cogo_sleep_ms(60);             /* let the waiter park (yield: single-worker safe) */
     cogo_task_cancel(w);
     return COGO_OK;
 }
@@ -451,7 +458,7 @@ static cogo_result once_init_fn(void *ctx)
 {
     (void)ctx;
     atomic_fetch_add(&s_once_count, 1);
-    msleep(30);                          /* widen the race window        */
+    (void)cogo_sleep_ms(30);             /* widen the race window (yield inside coroutine) */
     return COGO_OK;
 }
 
@@ -581,7 +588,7 @@ static cogo_result fair_holder(void *ctx)
     cogo_mutex_lock(&s_fair_mutex);
     atomic_store(&s_fair_stage, 1);
     while (atomic_load(&s_fair_stage) < 1) { cogo_yield(); }
-    msleep(80);                          /* let fair_queued park         */
+    (void)cogo_sleep_ms(80);             /* let fair_queued park (yield inside coroutine) */
     cogo_mutex_unlock(&s_fair_mutex);    /* handoff to the queued waiter */
     return COGO_OK;
 }

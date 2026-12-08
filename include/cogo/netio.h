@@ -212,6 +212,13 @@ COGO_EXPORT int cogo_net_epoll_wait(int epfd, struct epoll_event *events,
 COGO_EXPORT ssize_t cogo_net_read_full(int fd, void *buf, size_t n);
 COGO_EXPORT ssize_t cogo_net_write_full(int fd, const void *buf, size_t n);
 
+/* [ANY] Vector forms over the reactor, same loop as read/write but with
+ * scatter/gather msghdr arguments. Explicit counterparts of the recvmsg/
+ * sendmsg hooks, for callers that bypass the libc-shaped layer. */
+COGO_EXPORT ssize_t cogo_net_recvmsg(int fd, struct msghdr *msg, int flags);
+COGO_EXPORT ssize_t cogo_net_sendmsg(int fd, const struct msghdr *msg,
+                                     int flags);
+
 /* ==========================================================================
  * Hook table (diagnostics and selective bypass)
  * ==========================================================================
@@ -233,6 +240,8 @@ typedef struct cogo_libc_hooks {
     ssize_t (*send)(int, const void *, size_t, int);
     ssize_t (*recvfrom)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
     ssize_t (*sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+    ssize_t (*recvmsg)(int, struct msghdr *, int);
+    ssize_t (*sendmsg)(int, const struct msghdr *, int);
     ssize_t (*readv)(int, const struct iovec *, int);
     ssize_t (*writev)(int, const struct iovec *, int);
     int     (*poll)(struct pollfd *, nfds_t, int);

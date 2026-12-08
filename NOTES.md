@@ -483,3 +483,27 @@ dispatch）→ OS 置 stage=2 → 协程后跑置 stage=1 **覆盖** → 协程
   显式 hook 状态机为加成）。缺口 = ①Windows 非 context 层（v2：
   WSAPoll hook+reactor+timer/chan/sync Windows 验证）②hook 缺 6 符号
   ③CLS/多调度器/rwmutex ④macOS/BSD netio ⑤8 架构 asm 全量。
+
+## M8 - 缺口收口：hook 6 符号 + asm 10 变体 + Windows 运行时全绿 (2026-12-08)
+
+### 缺口② hook 6 符号（getaddrinfo/freeaddrinfo/gethostbyname/gethostbyaddr/fclose/fcloseall）
+- netio.c orig 层 + weak externs + `msg_generic` reactor 循环 + COGO_EXPORT 六 wrappers + s_hooks；netio.h 显式 API 声明。
+- DNS/fclose wrapper 仅 glibc 形（`#if !defined(__BIONIC__)`，bionic 槽 NULL 直走 libc）；recvmsg/sendmsg wrapper 内 fd_wait + raw syscall；syscall 一律 `__NR_*`；errno 桥三分叉（bionic=__errno、Win=_errno、POSIX=__errno_location）。
+
+### 缺口⑤ asm 10 变体
+- boost_context make+jump ×8 变体 vendor → src/cogo/asm/ 20 个 .S + context.c 架构门（新 port = .S 对 + 一条 #if）+ build.sh asm-check 档 20/20 OK。
+
+### 缺口① Windows 运行时（0.12 = MateBook E Go = ARM64，正典目标 aarch64-windows-gnu）
+- **根因链终版**：0xC0000005 → 懒 ConvertThreadToFiber → 全挂 = nanosleep 噪音（Sleep 分叉修）→ 疑跨 worker 迁移 → clamp 半解 → **真根因 = winpthreads mutex 丢唤醒**（任务 fiber 内 lock/unlock 后他线程首次 lock 永久卡死而锁自由；探针 wg8h 实锤）→ **src/cogo/os.h：Windows=SRWLOCK/CONDITION_VARIABLE（cogo_os_mu/cogo_os_cv + 相对毫秒 cv_wait_for），POSIX pthread 原样** → wg8i 决定性全过。
+- **时钟**：winpthreads clock_gettime(CLOCK_MONOTONIC)=QPC 直读，跨线程一致（wtick2）；timer「not early」假象 = 测试 atomic_long（LLP64 long=32位）截断 QPC 值 → atomic_ullong。
+- **定时精度**：系统 tick 15.6ms 使 cond 超时晚一个 tick（pacer behind2=14.7ms）→ scheduler start `timeBeginPeriod(1)` / stop 对称 end（build.sh 需 -lwinmm）→ behind2=745us。
+- **单 worker clamp 定版（去而复返）**：SRWLOCK 修复后 wy4n（4-worker yield）绿 → 去 clamp → smoke_sched 0xC0000005（dump：DEP 执行未映射堆 = 一个调度 fiber 被两个 OS 线程双跑）→ 回滚 clamp。libgo 的 Windows fiber 后端同样 per-P 绑定不迁移，单 worker = 功能等价。v2 形态：per-worker 队列或迁移安全桥槽重建。
+- **测试适配**：smoke_sync 五处协程内 Sleep → cogo_sleep_ms（Sleep 占死 worker，waiter 永不跑；x86 4-worker 掩盖）；smoke_sched RUN_LOOPS 5M→50M（ARM64 10ms 内跑完使 cancel-RUNNING 变 ENOENT race）。
+- **0.12 终态**：六套件 runall 全 ALL PASSED（单 worker）；x86 七件套 + abi_check + asm-check + TSan 全绿。
+- 诊断纪律：库内 printf 打点改变时序（wg8b-f 假象），用完必须清；0.12 真值 = Start-Process -PassThru + WaitForExit + ExitCode；x64 exe = 模拟层弃用。
+
+### 交付口径
+- Linux x86_64/arm64：全对齐 + 加成（spsc/deadline/pacer/TSan/显式 hook 状态机）。
+- Android arm64/x64：编译验证通过（hook 模式差异见 M7 审计 D）。
+- Windows ARM64（+x64 编译）：context/sched/sync/chan/spsc/timer 运行全绿（单 worker）；netio v2（WSAPoll）。
+- 剩余缺口：③CLS/多调度器/rwmutex（设计取舍，在册）④macOS/BSD netio ⑤Windows 多 worker（v2）。

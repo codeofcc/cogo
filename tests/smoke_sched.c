@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include <unistd.h>
 
 #include "cogo/cogo.h"
@@ -27,8 +31,12 @@ static int g_fail = 0;
 
 static void msleep(int ms)
 {
+#if defined(_WIN32)
+    Sleep((DWORD)ms); /* winpthreads nanosleep hangs under zig cc */
+#else
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
+#endif
 }
 
 /* poll until cond, with timeout in ms; returns 1 on success */
@@ -345,7 +353,7 @@ static void test_cancel_parked(void)
 /* 8. cancel RUNNING: cooperative poll                              */
 /* ---------------------------------------------------------------- */
 
-#define RUN_LOOPS 5000000
+#define RUN_LOOPS 50000000 /* LLP64 ARM64 finishes 5M in <10ms */
 static atomic_int s_run_exit;
 
 static cogo_result running_task(void *ctx)

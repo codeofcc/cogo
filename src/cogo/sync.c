@@ -46,6 +46,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include "os.h"
 
 #define SLOT_BUSY ((uint64_t)-1)
 
@@ -138,8 +139,8 @@ static int swait_unlink(swait_list *l, swait *w)
 /* ------------------------------------------------------------------ */
 
 typedef struct mux_impl {
-    pthread_mutex_t mu;         /* guards everything below            */
-    pthread_cond_t  cv_os;      /* OS-thread waiters                  */
+    cogo_os_mu mu;         /* guards everything below            */
+    cogo_os_cv  cv_os;      /* OS-thread waiters                  */
     swait_list      q;
     int             locked;
     int             n_os;
@@ -150,8 +151,8 @@ typedef struct mux_impl {
 static void mux_build(void *p)
 {
     mux_impl *m = p;
-    pthread_mutex_init(&m->mu, NULL);
-    pthread_cond_init(&m->cv_os, NULL);
+    cogo_os_mu_init(&m->mu);
+    cogo_os_cv_init(&m->cv_os);
 }
 
 static mux_impl *mux_of(cogo_mutex *m)
@@ -208,7 +209,7 @@ static int mux_handoff_locked(mux_impl *m, cogo_suspend_token *out)
     m->locked = 0;
     m->owner_task = 0;
     if (m->n_os > 0) {
-        pthread_cond_signal(&m->cv_os);
+        cogo_os_cv_signal(&m->cv_os);
     }
     out->task_id = 0;
     return 0;
@@ -226,28 +227,28 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
     whoami me = whoami_now();
 
     if (!me.coro) {
-        pthread_mutex_lock(&mi->mu);
+        cogo_os_mu_lock(&mi->mu);
         while (mi->locked) {
             mi->n_os++;
-            pthread_cond_wait(&mi->cv_os, &mi->mu);
+            cogo_os_cv_wait(&mi->cv_os, &mi->mu);
             mi->n_os--;
         }
         mi->locked = 1;
         mi->owner_task = 0;
         mi->owner_tid = pthread_self();
-        pthread_mutex_unlock(&mi->mu);
+        cogo_os_mu_unlock(&mi->mu);
         return COGO_OK;
     }
 
     swait w;
     for (;;) {
         cogo_suspend_token tok = cogo_self_token();
-        pthread_mutex_lock(&mi->mu);
+        cogo_os_mu_lock(&mi->mu);
         if (!mi->locked) {
             mi->locked = 1;
             mi->owner_task = tok.task_id;
             mi->owner_tid = pthread_self();
-            pthread_mutex_unlock(&mi->mu);
+            cogo_os_mu_unlock(&mi->mu);
             return COGO_OK;
         }
         if (mi->owner_task == tok.task_id && tok.task_id != 0) {
@@ -256,21 +257,21 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
              * RUNNING - its wakeup only left a wake_flag. The grant is
              * already ours; take it without re-queueing (a non-recursive
              * mutex can only observe owner==self through that window). */
-            pthread_mutex_unlock(&mi->mu);
+            cogo_os_mu_unlock(&mi->mu);
             return COGO_OK;
         }
         w.tok = tok;
         w.granted = 0;
         swait_push(&mi->q, &w);
-        pthread_mutex_unlock(&mi->mu);
+        cogo_os_mu_unlock(&mi->mu);
 
         cogo_suspend();                /* publish-before-suspend done    */
 
         /* Resumed: unlink ourselves (may already be gone via handoff). */
-        pthread_mutex_lock(&mi->mu);
+        cogo_os_mu_lock(&mi->mu);
         swait_unlink(&mi->q, &w);
         int granted = w.granted;
-        pthread_mutex_unlock(&mi->mu);
+        cogo_os_mu_unlock(&mi->mu);
 
         if (granted) {
             if (cogo_task_canceled()) {
@@ -278,9 +279,9 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
                  * the lock can never leak to a canceled task. */
                 cogo_suspend_token next;
                 int handed;
-                pthread_mutex_lock(&mi->mu);
+                cogo_os_mu_lock(&mi->mu);
                 handed = mux_handoff_locked(mi, &next);
-                pthread_mutex_unlock(&mi->mu);
+                cogo_os_mu_unlock(&mi->mu);
                 if (handed) {
                     cogo_wakeup_now(next);
                 }
@@ -305,9 +306,9 @@ cogo_result cogo_mutex_try_lock(cogo_mutex *m)
         return COGO_ENOMEM;
     }
     whoami me = whoami_now();
-    pthread_mutex_lock(&mi->mu);
+    cogo_os_mu_lock(&mi->mu);
     if (mi->locked) {
-        pthread_mutex_unlock(&mi->mu);
+        cogo_os_mu_unlock(&mi->mu);
         return COGO_EBUSY;
     }
     mi->locked = 1;
@@ -317,7 +318,7 @@ cogo_result cogo_mutex_try_lock(cogo_mutex *m)
         mi->owner_task = 0;
         mi->owner_tid = pthread_self();
     }
-    pthread_mutex_unlock(&mi->mu);
+    cogo_os_mu_unlock(&mi->mu);
     return COGO_OK;
 }
 
@@ -343,14 +344,14 @@ cogo_result cogo_mutex_unlock(cogo_mutex *m)
         return COGO_ENOMEM;
     }
     whoami me = whoami_now();
-    pthread_mutex_lock(&mi->mu);
+    cogo_os_mu_lock(&mi->mu);
     if (!mi->locked || !mux_owner_is_me(mi, &me)) {
-        pthread_mutex_unlock(&mi->mu);
+        cogo_os_mu_unlock(&mi->mu);
         return COGO_EPERM;
     }
     cogo_suspend_token next;
     int handed = mux_handoff_locked(mi, &next);
-    pthread_mutex_unlock(&mi->mu);
+    cogo_os_mu_unlock(&mi->mu);
     if (handed) {
         cogo_wakeup_now(next);
     }
@@ -366,9 +367,9 @@ int cogo_mutex_is_locked(const cogo_mutex *m)
     if (!mi) {
         return 0;
     }
-    pthread_mutex_lock(&mi->mu);
+    cogo_os_mu_lock(&mi->mu);
     int locked = mi->locked;
-    pthread_mutex_unlock(&mi->mu);
+    cogo_os_mu_unlock(&mi->mu);
     return locked;
 }
 
@@ -379,9 +380,9 @@ cogo_result cogo_mutex_init(cogo_mutex *m)
     }
     mux_impl *old = slot_ptr(m->_cogo_storage);
     if (old) {
-        pthread_mutex_lock(&old->mu);
+        cogo_os_mu_lock(&old->mu);
         int bad = old->locked || old->q.head != NULL || old->n_os > 0;
-        pthread_mutex_unlock(&old->mu);
+        cogo_os_mu_unlock(&old->mu);
         return bad ? COGO_EBADSTATE : COGO_OK;
     }
     return slot_lazy_init(m->_cogo_storage, sizeof(mux_impl), mux_build)
@@ -397,14 +398,14 @@ cogo_result cogo_mutex_destroy(cogo_mutex *m)
     if (!mi) {
         return COGO_OK;                /* zero blob: nothing to do       */
     }
-    pthread_mutex_lock(&mi->mu);
+    cogo_os_mu_lock(&mi->mu);
     int busy = mi->locked || mi->q.head != NULL || mi->n_os > 0;
-    pthread_mutex_unlock(&mi->mu);
+    cogo_os_mu_unlock(&mi->mu);
     if (busy) {
         return COGO_EBADSTATE;
     }
-    pthread_mutex_destroy(&mi->mu);
-    pthread_cond_destroy(&mi->cv_os);
+    cogo_os_mu_destroy(&mi->mu);
+    cogo_os_cv_destroy(&mi->cv_os);
     free(mi);
     atomic_store((_Atomic uint64_t *)m->_cogo_storage, 0);
     return COGO_OK;
@@ -415,8 +416,8 @@ cogo_result cogo_mutex_destroy(cogo_mutex *m)
 /* ------------------------------------------------------------------ */
 
 typedef struct cond_impl {
-    pthread_mutex_t mu;         /* guards the list and counters       */
-    pthread_cond_t  cv_os;      /* OS-thread waiters                  */
+    cogo_os_mu mu;         /* guards the list and counters       */
+    cogo_os_cv  cv_os;      /* OS-thread waiters                  */
     swait_list      q;
     int             nwait;      /* coroutine waiters parked now       */
     int             n_os;
@@ -425,8 +426,8 @@ typedef struct cond_impl {
 static void cond_build(void *p)
 {
     cond_impl *c = p;
-    pthread_mutex_init(&c->mu, NULL);
-    pthread_cond_init(&c->cv_os, NULL);
+    cogo_os_mu_init(&c->mu);
+    cogo_os_cv_init(&c->cv_os);
 }
 
 static cond_impl *cond_of(cogo_cond *c)
@@ -456,9 +457,9 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
     }
     whoami me = whoami_now();
 
-    pthread_mutex_lock(&mi->mu);
+    cogo_os_mu_lock(&mi->mu);
     int holds = mi->locked && mux_owner_is_me(mi, &me);
-    pthread_mutex_unlock(&mi->mu);
+    cogo_os_mu_unlock(&mi->mu);
     if (!holds) {
         return COGO_EPERM;             /* pthread would be UB here       */
     }
@@ -467,39 +468,39 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
         /* OS thread: release m, block on the condvar, retake m. */
         cogo_suspend_token next;
         int handed;
-        pthread_mutex_lock(&mi->mu);
+        cogo_os_mu_lock(&mi->mu);
         handed = mux_handoff_locked(mi, &next);
-        pthread_mutex_unlock(&mi->mu);
+        cogo_os_mu_unlock(&mi->mu);
         if (handed) {
             cogo_wakeup_now(next);
         }
-        pthread_mutex_lock(&ci->mu);
+        cogo_os_mu_lock(&ci->mu);
         ci->n_os++;
-        pthread_cond_wait(&ci->cv_os, &ci->mu);
+        cogo_os_cv_wait(&ci->cv_os, &ci->mu);
         ci->n_os--;
-        pthread_mutex_unlock(&ci->mu);
+        cogo_os_mu_unlock(&ci->mu);
         return cogo_mutex_lock(m);
     }
 
     /* Coroutine path. */
     swait w;
     cogo_suspend_token tok = cogo_self_token();
-    pthread_mutex_lock(&ci->mu);
+    cogo_os_mu_lock(&ci->mu);
     w.tok = tok;
     w.granted = 0;
     swait_push(&ci->q, &w);
     ci->nwait++;
-    pthread_mutex_unlock(&ci->mu);
+    cogo_os_mu_unlock(&ci->mu);
 
     cogo_mutex_unlock(m);              /* release while parked           */
     cogo_suspend();
 
     /* Resumed: notify_one may already have unlinked us. */
-    pthread_mutex_lock(&ci->mu);
+    cogo_os_mu_lock(&ci->mu);
     if (swait_unlink(&ci->q, &w)) {
         ci->nwait--;               /* only if notify did not already   */
     }
-    pthread_mutex_unlock(&ci->mu);
+    cogo_os_mu_unlock(&ci->mu);
 
     cogo_result r = cogo_mutex_lock(m);/* retake; may re-park            */
     if (r != COGO_OK) {
@@ -540,7 +541,7 @@ int cogo_cond_notify_one(cogo_cond *c)
     if (!ci) {
         return 0;
     }
-    pthread_mutex_lock(&ci->mu);
+    cogo_os_mu_lock(&ci->mu);
     swait *w = ci->q.head;
     if (w) {
         ci->q.head = w->next;
@@ -549,9 +550,9 @@ int cogo_cond_notify_one(cogo_cond *c)
         }
         ci->nwait--;
     } else if (ci->n_os > 0) {
-        pthread_cond_signal(&ci->cv_os);
+        cogo_os_cv_signal(&ci->cv_os);
     }
-    pthread_mutex_unlock(&ci->mu);
+    cogo_os_mu_unlock(&ci->mu);
     if (w) {
         cogo_wakeup_now(w->tok);
         return 1;
@@ -568,13 +569,13 @@ int cogo_cond_notify_all(cogo_cond *c)
     if (!ci) {
         return 0;
     }
-    pthread_mutex_lock(&ci->mu);
+    cogo_os_mu_lock(&ci->mu);
     int n_coros;
     swait *list = cond_take_all_locked(ci, &n_coros);
     if (ci->n_os > 0) {
-        pthread_cond_broadcast(&ci->cv_os);
+        cogo_os_cv_bcast(&ci->cv_os);
     }
-    pthread_mutex_unlock(&ci->mu);
+    cogo_os_mu_unlock(&ci->mu);
     while (list) {
         swait *next = list->next;
         cogo_wakeup_now(list->tok);
@@ -592,9 +593,9 @@ int cogo_cond_waiter_count(cogo_cond *c)
     if (!ci) {
         return 0;
     }
-    pthread_mutex_lock(&ci->mu);
+    cogo_os_mu_lock(&ci->mu);
     int n = ci->nwait;
-    pthread_mutex_unlock(&ci->mu);
+    cogo_os_mu_unlock(&ci->mu);
     return n;
 }
 
@@ -605,9 +606,9 @@ cogo_result cogo_cond_init(cogo_cond *c)
     }
     cond_impl *old = slot_ptr(c->_cogo_storage);
     if (old) {
-        pthread_mutex_lock(&old->mu);
+        cogo_os_mu_lock(&old->mu);
         int bad = old->q.head != NULL || old->n_os > 0;
-        pthread_mutex_unlock(&old->mu);
+        cogo_os_mu_unlock(&old->mu);
         return bad ? COGO_EBADSTATE : COGO_OK;
     }
     return slot_lazy_init(c->_cogo_storage, sizeof(cond_impl), cond_build)
@@ -623,14 +624,14 @@ cogo_result cogo_cond_destroy(cogo_cond *c)
     if (!ci) {
         return COGO_OK;
     }
-    pthread_mutex_lock(&ci->mu);
+    cogo_os_mu_lock(&ci->mu);
     int busy = ci->q.head != NULL || ci->n_os > 0;
-    pthread_mutex_unlock(&ci->mu);
+    cogo_os_mu_unlock(&ci->mu);
     if (busy) {
         return COGO_EBADSTATE;
     }
-    pthread_mutex_destroy(&ci->mu);
-    pthread_cond_destroy(&ci->cv_os);
+    cogo_os_mu_destroy(&ci->mu);
+    cogo_os_cv_destroy(&ci->cv_os);
     free(ci);
     atomic_store((_Atomic uint64_t *)c->_cogo_storage, 0);
     return COGO_OK;
@@ -641,8 +642,8 @@ cogo_result cogo_cond_destroy(cogo_cond *c)
 /* ------------------------------------------------------------------ */
 
 typedef struct wg_impl {
-    pthread_mutex_t mu;
-    pthread_cond_t  cv_os;
+    cogo_os_mu mu;
+    cogo_os_cv  cv_os;
     swait_list      q;
     int             count;
 } wg_impl;
@@ -650,8 +651,8 @@ typedef struct wg_impl {
 static void wg_build(void *p)
 {
     wg_impl *w = p;
-    pthread_mutex_init(&w->mu, NULL);
-    pthread_cond_init(&w->cv_os, NULL);
+    cogo_os_mu_init(&w->mu);
+    cogo_os_cv_init(&w->cv_os);
 }
 
 static wg_impl *wg_of(cogo_waitgroup *wg)
@@ -668,9 +669,9 @@ cogo_result cogo_waitgroup_add(cogo_waitgroup *wg, int delta)
     if (!w) {
         return COGO_ENOMEM;
     }
-    pthread_mutex_lock(&w->mu);
+    cogo_os_mu_lock(&w->mu);
     if (w->count + delta < 0) {        /* validate BEFORE mutating       */
-        pthread_mutex_unlock(&w->mu);
+        cogo_os_mu_unlock(&w->mu);
         return COGO_EINVAL;
     }
     w->count += delta;
@@ -681,9 +682,9 @@ cogo_result cogo_waitgroup_add(cogo_waitgroup *wg, int delta)
         w->q.head = w->q.tail = NULL;
         wake_os = 1;
     }
-    pthread_mutex_unlock(&w->mu);
+    cogo_os_mu_unlock(&w->mu);
     if (wake_os) {
-        pthread_cond_broadcast(&w->cv_os);
+        cogo_os_cv_bcast(&w->cv_os);
     }
     while (list) {
         swait *next = list->next;
@@ -707,9 +708,9 @@ int cogo_waitgroup_count(cogo_waitgroup *wg)
     if (!w) {
         return 0;
     }
-    pthread_mutex_lock(&w->mu);
+    cogo_os_mu_lock(&w->mu);
     int c = w->count;
-    pthread_mutex_unlock(&w->mu);
+    cogo_os_mu_unlock(&w->mu);
     return c;
 }
 
@@ -723,33 +724,33 @@ cogo_result cogo_waitgroup_wait(cogo_waitgroup *wg)
         return COGO_ENOMEM;
     }
     if (!cogo_in_coroutine()) {
-        pthread_mutex_lock(&w->mu);
+        cogo_os_mu_lock(&w->mu);
         while (w->count != 0) {
-            pthread_cond_wait(&w->cv_os, &w->mu);
+            cogo_os_cv_wait(&w->cv_os, &w->mu);
         }
-        pthread_mutex_unlock(&w->mu);
+        cogo_os_mu_unlock(&w->mu);
         return COGO_OK;
     }
 
     swait node;
     for (;;) {
         cogo_suspend_token tok = cogo_self_token();
-        pthread_mutex_lock(&w->mu);
+        cogo_os_mu_lock(&w->mu);
         if (w->count == 0) {
-            pthread_mutex_unlock(&w->mu);
+            cogo_os_mu_unlock(&w->mu);
             return COGO_OK;
         }
         node.tok = tok;
         node.granted = 0;
         swait_push(&w->q, &node);
-        pthread_mutex_unlock(&w->mu);
+        cogo_os_mu_unlock(&w->mu);
 
         cogo_suspend();
 
-        pthread_mutex_lock(&w->mu);
+        cogo_os_mu_lock(&w->mu);
         swait_unlink(&w->q, &node);
         int count = w->count;
-        pthread_mutex_unlock(&w->mu);
+        cogo_os_mu_unlock(&w->mu);
 
         if (count == 0) {
             return COGO_OK;            /* completion wins over cancel    */
@@ -827,9 +828,9 @@ cogo_result cogo_waitgroup_init(cogo_waitgroup *wg)
     }
     wg_impl *old = slot_ptr(wg->_cogo_storage);
     if (old) {
-        pthread_mutex_lock(&old->mu);
+        cogo_os_mu_lock(&old->mu);
         int bad = old->q.head != NULL;
-        pthread_mutex_unlock(&old->mu);
+        cogo_os_mu_unlock(&old->mu);
         return bad ? COGO_EBADSTATE : COGO_OK;
     }
     return slot_lazy_init(wg->_cogo_storage, sizeof(wg_impl), wg_build)
@@ -845,14 +846,14 @@ cogo_result cogo_waitgroup_destroy(cogo_waitgroup *wg)
     if (!w) {
         return COGO_OK;
     }
-    pthread_mutex_lock(&w->mu);
+    cogo_os_mu_lock(&w->mu);
     int busy = w->q.head != NULL;
-    pthread_mutex_unlock(&w->mu);
+    cogo_os_mu_unlock(&w->mu);
     if (busy) {
         return COGO_EBADSTATE;
     }
-    pthread_mutex_destroy(&w->mu);
-    pthread_cond_destroy(&w->cv_os);
+    cogo_os_mu_destroy(&w->mu);
+    cogo_os_cv_destroy(&w->cv_os);
     free(w);
     atomic_store((_Atomic uint64_t *)wg->_cogo_storage, 0);
     return COGO_OK;
@@ -883,7 +884,7 @@ typedef struct once_wait {
 
 static once_wait *g_once_waits;                  /* cogo_g_lock */
 
-static pthread_cond_t g_once_os_cv = PTHREAD_COND_INITIALIZER;
+static cogo_os_cv g_once_os_cv = COGO_OS_CV_INIT;
 
 static void once_waiter_push(once_wait *w)
 {
@@ -963,30 +964,30 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
             uint64_t runner;
             cogo_suspend_token wt = cogo_self_token(); /* take OUTSIDE g_lock:
                                                           self_token locks it */
-            pthread_mutex_lock(&cogo_g_lock);
+            cogo_os_mu_lock(&cogo_g_lock);
             runner = once_find_runner(o);
             if (me.coro && runner != 0 && runner == me.task_id) {
-                pthread_mutex_unlock(&cogo_g_lock);
+                cogo_os_mu_unlock(&cogo_g_lock);
                 return COGO_EINTERNAL; /* init re-entered this once       */
             }
             if (!me.coro) {
                 /* OS thread: block on the global condvar. */
                 while (!(once_state(o) & ONCE_DONE)) {
-                    pthread_cond_wait(&g_once_os_cv, &cogo_g_lock);
+                    cogo_os_cv_wait(&g_once_os_cv, &cogo_g_lock);
                 }
-                pthread_mutex_unlock(&cogo_g_lock);
+                cogo_os_mu_unlock(&cogo_g_lock);
                 return COGO_OK;
             }
             /* coroutine waiter: publish, then suspend */
             once_wait w = { wt, o, NULL };
             once_waiter_push(&w);
-            pthread_mutex_unlock(&cogo_g_lock);
+            cogo_os_mu_unlock(&cogo_g_lock);
 
             cogo_suspend();
 
             /* Resumed: always self-unlink (the runner may have taken us,
              * or this resume may be a cancel-requeue). */
-            pthread_mutex_lock(&cogo_g_lock);
+            cogo_os_mu_lock(&cogo_g_lock);
             once_wait **pp = &g_once_waits;
             while (*pp && *pp != &w) {
                 pp = &(*pp)->next;
@@ -994,7 +995,7 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
             if (*pp) {
                 *pp = w.next;
             }
-            pthread_mutex_unlock(&cogo_g_lock);
+            cogo_os_mu_unlock(&cogo_g_lock);
 
             if (once_state(o) & ONCE_DONE) {
                 return COGO_OK;        /* completion wins over cancel    */
@@ -1008,13 +1009,13 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
         uint64_t want = 0;
         if (atomic_compare_exchange_strong(s, &want, ONCE_BUSY)) {
             once_runner r = { o, me.coro ? me.task_id : 0, g_once_runners };
-            pthread_mutex_lock(&cogo_g_lock);
+            cogo_os_mu_lock(&cogo_g_lock);
             g_once_runners = &r;
-            pthread_mutex_unlock(&cogo_g_lock);
+            cogo_os_mu_unlock(&cogo_g_lock);
 
             cogo_result rres = init(init_ctx);   /* may suspend: no g_lock */
 
-            pthread_mutex_lock(&cogo_g_lock);
+            cogo_os_mu_lock(&cogo_g_lock);
             once_runner **rp = &g_once_runners;
             while (*rp && *rp != &r) {
                 rp = &(*rp)->next;
@@ -1023,11 +1024,11 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
                 *rp = r.next;
             }
             once_wait *wake = once_take_waiters(o);
-            pthread_mutex_unlock(&cogo_g_lock);
+            cogo_os_mu_unlock(&cogo_g_lock);
 
             atomic_store(s, (rres == COGO_OK) ? ONCE_DONE : 0u);
             /* failed init resets to 0 so another caller may retry */
-            pthread_cond_broadcast(&g_once_os_cv);
+            cogo_os_cv_bcast(&g_once_os_cv);
             while (wake) {
                 once_wait *next = wake->next;
                 cogo_wakeup_now(wake->tok);

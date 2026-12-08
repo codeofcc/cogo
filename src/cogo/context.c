@@ -79,6 +79,21 @@ cogo_transfer cogo_ctx_jump(cogo_fctx to, void *data, void *tsan_fiber)
      * is consumed only by the POSIX build. */
     (void)tsan_fiber;
 
+    if (!tls_cur_fiber) {
+        /* A worker thread can reach its first jump without ever having
+         * called cogo_ctx_make (it just picks a ready task off the run
+         * queue). SwitchToFiber from a non-fiber thread is a hard
+         * access violation, so convert here first - the exact same
+         * one-time setup cogo_ctx_make does on submitter threads. */
+        void *f = ConvertThreadToFiber(NULL);
+        if (f) {
+            tls_cur_fiber = f;
+        }
+        /* Conversion failing with ERROR_ALREADY_FIBER means the thread
+         * is already a fiber but the slot is unset - only possible for
+         * fibers created outside cogo, which never call jump. */
+
+    }
     void *self = tls_cur_fiber;
     tls_from_fiber = self;
     tls_from_data = data;
@@ -122,8 +137,38 @@ void cogo_ctx_destroy(cogo_fctx h)
  * The declarations must match the asm exactly: transfer is two pointers,
  * passed and returned in register pairs (x86_64 SysV: rdi:rsi in,
  * rax:rdx out; arm64 AAPCS: x0:x1 both ways).
+ *
+ * Architecture gate. The vendored asm covers make+jump for: x86_64 SysV,
+ * i386 SysV, arm64 AAPCS, arm32 AAPCS, riscv64, loongarch64, ppc64, ppc32
+ * (ELF) and arm64/x86_64 (Mach-O). Symbol naming for Mach-O is handled by
+ * the compiler's automatic leading underscore, so the C declarations are
+ * the same for every target. The gate below maps the compiler's arch
+ * macros to those files; new ports only need a matching .S pair vendored
+ * into src/cogo/asm/ plus one branch here.
  */
-#if defined(__x86_64__) || defined(__amd64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__amd64__)
+/* SysV ELF (Linux/BSD/Android x64) or Mach-O (macOS); same C symbol. */
+extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
+extern cogo_transfer jump_fcontext(void *to, void *data);
+#elif defined(__aarch64__)
+extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
+extern cogo_transfer jump_fcontext(void *to, void *data);
+#elif defined(__i386__)
+extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
+extern cogo_transfer jump_fcontext(void *to, void *data);
+#elif defined(__arm__)
+extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
+extern cogo_transfer jump_fcontext(void *to, void *data);
+#elif defined(__riscv) && (__riscv_xlen == 64)
+extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
+extern cogo_transfer jump_fcontext(void *to, void *data);
+#elif defined(__loongarch64)
+extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
+extern cogo_transfer jump_fcontext(void *to, void *data);
+#elif defined(__powerpc64__)
+extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
+extern cogo_transfer jump_fcontext(void *to, void *data);
+#elif defined(__powerpc__) || defined(__ppc32__)
 extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
 extern cogo_transfer jump_fcontext(void *to, void *data);
 #else
@@ -188,6 +233,8 @@ cogo_transfer cogo_ctx_jump(cogo_fctx to, void *data, void *tsan_fiber)
      * instrumentation, so switch+jump back-to-back is the safe window.
      */
     __tsan_switch_to_fiber(tsan_fiber, 0);
+#else
+    (void)tsan_fiber;
 #endif
     return jump_fcontext(to, data);
 }
