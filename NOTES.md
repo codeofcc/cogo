@@ -54,9 +54,12 @@
 - 现象：workers=4 稳定 SIGSEGV，pc=栈内、poison 干净、lr 正常。
 - 定谳实验（同代码仅一处差异）：`tls_back` 从 `__thread` 改为 task 字段 `back`——
   repro_pp 板上 5/5 段错误 → 5/5 PASS；smoke workers=4 三连 ALL PASSED。
-- 机理（推断+实证边界）：静态 clang21 交叉 + glibc 2.27 的 TLS 计算错位；
-  单 worker 读写同一错位自洽 ⇒ 全绿是假象；多 worker 错位交叉 ⇒ 跳垃圾栈址。
-  libgo 板上稳 = g++ 9.2 编译（codegen 不同）。tls_task/tls_sched/tls_err 还在 TLS 上，隐患同源。
+- 机理定谳（2026-12-08 补对照实验）：**与编译器无关**。libgo 同等条件
+  （2 协程×10 万次 co_yield + co_sched.Start(2,4) 多线程）板上 5/5 SIGSEGV——
+  clang 21 交叉静态版和 g++ 9.2 交叉静态版**双版全崩**。
+  ⇒ 板上 glibc 2.27 静态环境下，TLS 依赖 × 高频协程切换 = 普遍崩溃。
+  libgo 之前"板上全绿"只覆盖低频切换（100 coros×usleep，每协程 ~2 次切换）。
+  tls_task/tls_sched/tls_err 还在 TLS 上，隐患同源（低频下未暴露）。
 - 设计定版：**协程恢复上下文（back）必须存 task 结构体，禁止 TLS**。
 
 ### 测试自身两处修正
