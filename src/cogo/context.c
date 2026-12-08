@@ -1,6 +1,118 @@
 #include "context.h"
 
 /*
+ * Two backends, one API (see context.h for the contract):
+ *
+ *   _WIN32 : Win32 Fibers. Zero asm; the kernel owns stacks and unwind
+ *            info. Coroutines are PINNED to their creating OS thread.
+ *   else   : vendored Boost.Context fcontext assembly (src/cogo/asm/).
+ *            Handles are stack positions that change on every suspend.
+ */
+
+#if defined(_WIN32)
+
+/* ------------------------------------------------------------------ */
+/* Windows Fiber backend                                               */
+/* ------------------------------------------------------------------ */
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+/*
+ * Fiber bridge. SwitchToFiber carries no data, so the jump semantics
+ * (from-handle + payload, both directions) ride on two per-thread slots
+ * written immediately before the switch and read right after it.
+ *
+ * These are _Thread_local, and that is safe ONLY because a Windows fiber
+ * never migrates between OS threads (SwitchToFiber is thread-bound). The
+ * fcontext rule "no coroutine state in TLS" targets cross-thread
+ * resumption - worker A suspends, worker B resumes - which cannot happen
+ * on this backend. The scheduler must keep it that way: do not enable
+ * cross-worker task migration on Windows without switching the bridge to
+ * per-fiber storage (FLS) first.
+ */
+static _Thread_local void *tls_cur_fiber;  /* this thread's OS fiber */
+static _Thread_local void *tls_from_fiber; /* who jumped to us */
+static _Thread_local void *tls_from_data;  /* what they passed */
+
+static VOID CALLBACK ctx_trampoline(PVOID arg)
+{
+    void (*fn)(cogo_transfer) = (void (*)(cogo_transfer))arg;
+    cogo_transfer t;
+
+    /* Written by the first jumper on this thread before SwitchToFiber. */
+    t.fctx = tls_from_fiber;
+    t.data = tls_from_data;
+    fn(t);
+
+    /* fn returned - same one-way exit contract as the asm finish label. */
+    ExitProcess(0);
+}
+
+cogo_fctx cogo_ctx_make(void *stack_top, size_t stack_size,
+                        void (*fn)(cogo_transfer))
+{
+    /* stack_top is ignored: the kernel allocates the fiber stack
+     * (commit = stack_size, reserve = default). Caller-owned stacks are
+     * a POSIX-backend concept. */
+    (void)stack_top;
+
+    if (!tls_cur_fiber) {
+        /* Per-thread, once. If this thread is already a fiber the call
+         * fails with ERROR_ALREADY_FIBER and tls_cur_fiber is already
+         * set (or owned by code outside cogo, in which case the first
+         * cogo_ctx_jump records us via its own bridge write). */
+        void *f = ConvertThreadToFiber(NULL);
+        if (f) {
+            tls_cur_fiber = f;
+        }
+    }
+
+    return (cogo_fctx)CreateFiberEx((SIZE_T)stack_size, 0,
+                                    FIBER_FLAG_FLOAT_SWITCH,
+                                    ctx_trampoline, (PVOID)fn);
+}
+
+cogo_transfer cogo_ctx_jump(cogo_fctx to, void *data, void *tsan_fiber)
+{
+    /* ThreadSanitizer has no Windows fiber support; the third argument
+     * is consumed only by the POSIX build. */
+    (void)tsan_fiber;
+
+    void *self = tls_cur_fiber;
+    tls_from_fiber = self;
+    tls_from_data = data;
+    tls_cur_fiber = to;
+    SwitchToFiber((LPVOID)to);
+
+    /*
+     * Resumed. Whoever switched back wrote its own handle + payload into
+     * the bridge slots on this same thread before switching. The fiber
+     * handle is stable (unlike the fcontext stack pointer), so the
+     * frozen `self` local restores the current-fiber record exactly.
+     */
+    tls_cur_fiber = self;
+
+    cogo_transfer t;
+    t.fctx = tls_from_fiber;
+    t.data = tls_from_data;
+    return t;
+}
+
+void cogo_ctx_destroy(cogo_fctx h)
+{
+    if (h) {
+        DeleteFiber((LPVOID)h);
+    }
+}
+
+#else
+
+/* ------------------------------------------------------------------ */
+/* POSIX fcontext backend (Linux / Android / macOS)                    */
+/* ------------------------------------------------------------------ */
+
+/*
  * The vendored asm exports hidden symbols named exactly make_fcontext /
  * jump_fcontext (boost ABI). The Mach-O variants define the same names with
  * the leading underscore Mach-O requires, which the C compiler emits
@@ -79,3 +191,12 @@ cogo_transfer cogo_ctx_jump(cogo_fctx to, void *data, void *tsan_fiber)
 #endif
     return jump_fcontext(to, data);
 }
+
+void cogo_ctx_destroy(cogo_fctx h)
+{
+    /* The handle IS the stack position; the caller frees the stack it
+     * malloc'd. Nothing to release here. */
+    (void)h;
+}
+
+#endif /* _WIN32 */

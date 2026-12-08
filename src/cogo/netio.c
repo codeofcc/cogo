@@ -14,7 +14,7 @@
  *   5. STATIC hook layer   - libc-shaped wrappers + original aliases
  *   6. install/describe    - the state machine + the debug report
  *
- * Originals (the "call libc for real" path) go through syscall(SYS_...)
+ * Originals (the "call libc for real" path) go through syscall(__NR_...)
  * unconditionally - NOT through dlsym(RTLD_NEXT) (that fails on static
  * links, netio.h) and NOT through libc.a internal aliases alone (glibc's
  * libc.a has no __recv/__send). syscall() is the one path that behaves
@@ -73,9 +73,17 @@ static int *(*volatile cogo_errno_fp)(void);
 static int *cogo_errno_loc(void) __attribute__((noinline));
 static int *cogo_errno_loc(void) {
     /* volatile function pointer: opaque to the optimizer, so every
-     * call is a genuine, un-foldable call into libc. */
+     * call is a genuine, un-foldable call into libc.  The libc-side
+     * errno getter differs per platform: glibc/musl use
+     * __errno_location, bionic uses __errno, Windows CRT uses _errno. */
     if (!cogo_errno_fp) {
+#if defined(__BIONIC__) || defined(__ANDROID__)
+        cogo_errno_fp = __errno;
+#elif defined(_WIN32)
+        cogo_errno_fp = _errno;
+#else
         cogo_errno_fp = __errno_location;
+#endif
     }
     return cogo_errno_fp();
 }
@@ -87,28 +95,28 @@ static int *cogo_errno_loc(void) {
 /* ---------------------------------------------------------------- */
 
 static ssize_t raw_read(int fd, void *buf, size_t n) {
-    return (ssize_t)syscall(SYS_read, fd, buf, n);
+    return (ssize_t)syscall(__NR_read, fd, buf, n);
 }
 static ssize_t raw_write(int fd, const void *buf, size_t n) {
-    return (ssize_t)syscall(SYS_write, fd, buf, n);
+    return (ssize_t)syscall(__NR_write, fd, buf, n);
 }
 static ssize_t raw_readv(int fd, const struct iovec *iov, int cnt) {
-    return (ssize_t)syscall(SYS_readv, fd, iov, cnt);
+    return (ssize_t)syscall(__NR_readv, fd, iov, cnt);
 }
 static ssize_t raw_writev(int fd, const struct iovec *iov, int cnt) {
-    return (ssize_t)syscall(SYS_writev, fd, iov, cnt);
+    return (ssize_t)syscall(__NR_writev, fd, iov, cnt);
 }
 static ssize_t raw_recvfrom(int fd, void *buf, size_t n, int flags,
                             struct sockaddr *src, socklen_t *slen) {
-    return (ssize_t)syscall(SYS_recvfrom, fd, buf, n, flags, src, slen);
+    return (ssize_t)syscall(__NR_recvfrom, fd, buf, n, flags, src, slen);
 }
 static ssize_t raw_sendto(int fd, const void *buf, size_t n, int flags,
                           const struct sockaddr *dst, socklen_t dlen) {
-    return (ssize_t)syscall(SYS_sendto, fd, buf, n, flags, dst, dlen);
+    return (ssize_t)syscall(__NR_sendto, fd, buf, n, flags, dst, dlen);
 }
 static int raw_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
-#if defined(SYS_poll)
-    return (int)syscall(SYS_poll, fds, nfds, timeout_ms);
+#if defined(__NR_poll)
+    return (int)syscall(__NR_poll, fds, nfds, timeout_ms);
 #else
     /* aarch64 (and other new-ish ABIs) has no poll syscall - only ppoll.
      * Same semantics: ms timeout, -1 = infinite; EINTR handling unchanged. */
@@ -118,35 +126,35 @@ static int raw_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
         ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
         tsp = &ts;
     }
-    return (int)syscall(SYS_ppoll, fds, nfds, tsp, NULL);
+    return (int)syscall(__NR_ppoll, fds, nfds, tsp, NULL);
 #endif
 }
 static int raw_close(int fd) {
-    return (int)syscall(SYS_close, fd);
+    return (int)syscall(__NR_close, fd);
 }
 static int raw_accept(int fd, struct sockaddr *addr, socklen_t *len) {
-    return (int)syscall(SYS_accept4, fd, addr, len, 0);
+    return (int)syscall(__NR_accept4, fd, addr, len, 0);
 }
 static int raw_connect(int fd, const struct sockaddr *addr, socklen_t len) {
-    return (int)syscall(SYS_connect, fd, addr, len);
+    return (int)syscall(__NR_connect, fd, addr, len);
 }
 static int raw_socket(int dom, int type, int proto) {
-    return (int)syscall(SYS_socket, dom, type, proto);
+    return (int)syscall(__NR_socket, dom, type, proto);
 }
 static int raw_socketpair(int dom, int type, int proto, int sv[2]) {
-    return (int)syscall(SYS_socketpair, dom, type, proto, sv);
+    return (int)syscall(__NR_socketpair, dom, type, proto, sv);
 }
 static int raw_pipe(int fds[2]) {
-    return (int)syscall(SYS_pipe2, fds, 0);
+    return (int)syscall(__NR_pipe2, fds, 0);
 }
 static int raw_dup(int fd) {
-    return (int)syscall(SYS_dup, fd);
+    return (int)syscall(__NR_dup, fd);
 }
 static int raw_dup2(int oldfd, int newfd) {
-    return (int)syscall(SYS_dup3, oldfd, newfd, 0);
+    return (int)syscall(__NR_dup3, oldfd, newfd, 0);
 }
 static int raw_fcntl(int fd, int cmd, long arg) {
-    return (int)syscall(SYS_fcntl, fd, cmd, arg);
+    return (int)syscall(__NR_fcntl, fd, cmd, arg);
 }
 static int raw_select(int nfds, fd_set *r, fd_set *w, fd_set *e,
                       struct timeval *tv) {
@@ -157,10 +165,10 @@ static int raw_select(int nfds, fd_set *r, fd_set *w, fd_set *e,
         ts.tv_nsec = tv->tv_usec * 1000;
         tsp = &ts;
     }
-    return (int)syscall(SYS_pselect6, nfds, r, w, e, tsp, NULL);
+    return (int)syscall(__NR_pselect6, nfds, r, w, e, tsp, NULL);
 }
 static int raw_nanosleep(const struct timespec *req, struct timespec *rem) {
-    return (int)syscall(SYS_nanosleep, req, rem);
+    return (int)syscall(__NR_nanosleep, req, rem);
 }
 static int raw_usleep(unsigned int us) {
     struct timespec ts;
@@ -648,7 +656,7 @@ COGO_EXPORT cogo_result cogo_fd_wait_readable(int fd, cogo_us deadline_us) {
          * caller's next syscall fails with the real reason. */
         int soerr = 0;
         socklen_t sl = sizeof(soerr);
-        (void)syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+        (void)syscall(__NR_getsockopt, fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
         (void)soerr; /* visible via the caller's next syscall errno */
     }
     return r;
@@ -810,7 +818,7 @@ COGO_EXPORT int cogo_net_connect(int fd, const struct sockaddr *addr,
     }
     int soerr = 0;
     socklen_t sl = sizeof(soerr);
-    (void)syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+    (void)syscall(__NR_getsockopt, fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
     if (soerr) {
         errno = soerr;
         return -1;
@@ -865,7 +873,7 @@ COGO_EXPORT int cogo_net_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
 COGO_EXPORT int cogo_net_epoll_wait(int epfd, struct epoll_event *events,
                                     int maxevents, int timeout_ms) {
     if (!cogo_in_coroutine()) {
-        return (int)syscall(SYS_epoll_pwait, epfd, events, maxevents,
+        return (int)syscall(__NR_epoll_pwait, epfd, events, maxevents,
                             timeout_ms, NULL);
     }
     cogo_result rr;
@@ -889,7 +897,7 @@ COGO_EXPORT int cogo_net_epoll_wait(int epfd, struct epoll_event *events,
         errno = EINTR;
         return -1;
     }
-    int n = (int)syscall(SYS_epoll_pwait, epfd, events, maxevents, 0, NULL);
+    int n = (int)syscall(__NR_epoll_pwait, epfd, events, maxevents, 0, NULL);
     if (n < 0 && errno == EAGAIN) {
         n = 0; /* spurious wake: report "nothing ready" rather than fail */
     }
@@ -1120,10 +1128,10 @@ COGO_EXPORT int fcntl(int fd, int cmd, ...) {
     return orig_fcntl(fd, cmd, arg);
 }
 COGO_EXPORT int getsockopt(int fd, int lvl, int opt, void *v, socklen_t *l) {
-    return (int)syscall(SYS_getsockopt, fd, lvl, opt, v, l);
+    return (int)syscall(__NR_getsockopt, fd, lvl, opt, v, l);
 }
 COGO_EXPORT int setsockopt(int fd, int lvl, int opt, const void *v, socklen_t l) {
-    return (int)syscall(SYS_setsockopt, fd, lvl, opt, v, l);
+    return (int)syscall(__NR_setsockopt, fd, lvl, opt, v, l);
 }
 COGO_EXPORT int usleep(unsigned int us) {
     if (atomic_load(&s_installed) && cogo_in_coroutine()) {
@@ -1150,22 +1158,28 @@ COGO_EXPORT unsigned int sleep(unsigned int sec) {
     }
     return orig_sleep(sec);
 }
+#if defined(__BIONIC__) || defined(__ANDROID__)
+/* bionic declares ioctl(int, int, ...); a different-arity redefinition
+ * trips clang's overloadable checks. Match the libc declaration. */
+COGO_EXPORT int ioctl(int fd, int req, ...) {
+#else
 COGO_EXPORT int ioctl(int fd, unsigned long req, ...) {
+#endif
     va_list ap;
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    return (int)syscall(SYS_ioctl, fd, req, arg);
+    return (int)syscall(__NR_ioctl, fd, req, arg);
 }
 COGO_EXPORT int dup3(int oldfd, int newfd, int flags) {
-    int r = (int)syscall(SYS_dup3, oldfd, newfd, flags);
+    int r = (int)syscall(__NR_dup3, oldfd, newfd, flags);
     if (r == 0 && atomic_load(&s_installed) && fd_ok(newfd)) {
         cogo_fd_register(newfd);
     }
     return r;
 }
 COGO_EXPORT int pipe2(int fds[2], int flags) {
-    int r = (int)syscall(SYS_pipe2, fds, flags);
+    int r = (int)syscall(__NR_pipe2, fds, flags);
     if (r == 0 && atomic_load(&s_installed)) {
         for (int i = 0; i < 2; i++) {
             if (fd_ok(fds[i])) {

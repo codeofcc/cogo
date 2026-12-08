@@ -409,3 +409,77 @@ dispatch）→ OS 置 stage=2 → 协程后跑置 stage=1 **覆盖** → 协程
     `__errno_location()`（const 属性 = 会被 hoist 跨挂起）。
 12. **publish 顺序铁律（测试同样适用）**：先写数据、后置标志；标志用
     atomic，数据靠 release/acquire 传递 happens-before。
+
+## M7 — Windows Fiber 后端 + Android Bionic + libgo 对齐审计 (2026-12-08)
+
+### Windows（Win32 Fiber context 后端，v2 蓝图第一层）
+- **双后端 context.h/.c 落地**（复刻 libgo context/fiber/context.h 结构）：
+  POSIX = vendored fcontext asm 薄封装；`_WIN32` = CreateFiberEx/
+  SwitchToFiber 零 asm（内核拥有栈与 SEH unwind）。destroy API 新增
+  （Windows DeleteFiber / POSIX no-op）。
+- **桥槽设计**：SwitchToFiber 不携带数据 → `_Thread_local` 桥槽
+  (tls_from_fiber/tls_from_data) 写后切换、切回后读。安全性依赖
+  **Fiber 绑线程不迁移**（SwitchToFiber thread-bound）——注释写死：
+  Fiber 后端禁用跨 worker 任务迁移，直至 scheduler 强制同 worker。
+- **句柄稳定**：Fiber 句柄不随挂起漂移（vs fcontext 栈指针）；
+  `cogo_ctx_jump` 恢复时用冻结局部恢复 cur-fiber 记录。
+- **语义细节**：stack_top 忽略（内核分配栈），stack_size =
+  CreateFiberEx commit size；FIBER_FLAG_FLOAT_SWITCH 开启（浮点状态
+  保存）；trampoline 经 CreateFiber arg 传 fn；fn 返回 = ExitProcess(0)
+  （同 asm finish `_exit(0)` 单向退出契约）。
+- **实测（0.12 MateBook E Go Win11 ARM64）**：CTX SMOKE ALL OK
+  （bootstrap/handle refresh/栈隔离/单向退出），**42.2 ns/switch**
+  （裸 Fiber 原型 24ns + 桥槽读写 + FLOAT_SWITCH 开销，同量级）。
+- **交叉编译**：zig cc 0.17 `-target {aarch64,x86_64}-windows-gnu`
+  零警告；build.sh 新档 `windows-arm64`（双 .exe）。
+
+### Android（Bionic，NDK 28.2 编译验证，无真机按用户指示）
+- **Bionic 三差异及修复**：
+  1. errno getter = `__errno()`（非 glibc `__errno_location`）→
+     netio.c errno 桥三分叉（bionic/Windows `_errno`/POSIX）。
+  2. `SYS_*` 宏不存在（只有 `__NR_*`）→ netio.c 30 处 syscall 统一
+     改 `__NR_*`（glibc 同样提供，跨 libc 无回归）。
+  3. `ioctl` 声明为 `int ioctl(int, int, ...)`（不同 arity 的重定义
+     触发 clang overloadable 检查）→ wrapper 定义按平台分叉，
+     与 netio.h hook 表 Bionic 分支一致。
+- **结果**：NDK API24 aarch64 + x86_64 全套 7 smoke ×2 = 14 ELF
+  编译零警告（`android-arm64`/`android-x64` build.sh 档）。
+  arm64 AAPCS ELF asm 与 x86_64 SysV ELF asm 直接适用，无需改动。
+
+### libgo v3 功能对齐审计（功能面，bug 另计）
+- **A 内核**：context 同构（fcontext asm 同源 + Windows Fiber 同构）✅；
+  M:N 调度器（cogo 共享 run queue vs libgo Processer+stealing，语义
+  等价）✅；协程状态 task 字段 vs libgo TLS = 故意背离（板上实证）✅；
+  yield/栈选项 ✅；**多调度器实例 ❌**（libgo co_scheduler(pSched)）。
+- **B sync**：mutex/cond/once/waitgroup ✅；**rwmutex ❌**；
+  chan（Go 风格 close/range/drain/try）✅ + cogo_spsc 无锁 chan =
+  libgo 没有的加成；select 多路 = **libgo 也没有** ✅；
+  routine_sync（std 形状替换系）→ cogo 用 libc 形状原生 API，形状
+  不同功能等价 ⚠️。
+- **C timer**：CoTimer/TimerId ≈ cogo_timer(最小堆)/deadline/pacer ✅
+  （deadline/pacer 为 cogo 加成）。
+- **D netio/hook**：fd 表 + per-fd 超时 + reactor ✅；
+  libgo v3 static_hook ≈ cogo STATIC 档 ✅；disable_hook ≈
+  uninstall ✅；hook 符号面：cogo 28 libc 形状 + 18 cogo_net_*/fd_*
+  显式 API vs libgo 35——**缺 recvmsg/sendmsg/fclose/gethostbyname
+  系(DNS) ≈ 6 个**；libgo DYNAMIC(xhook PLT 注入) vs cogo
+  STATIC+explicit 状态机 = 模式差异（cogo 不需要 xhook 10k 行）⚠️。
+- **E 其他模块**：CLS 协程本地存储 ❌；defer（C++ 语法）N/A(C)；
+  cls 宏 ❌；pool/connection_pool ❌（应用层组件，按设计不入内核）。
+- **F 跨平台矩阵**（用户点名重点）：
+
+  | 平台 | libgo v3 | cogo v0.1 | 对齐 |
+  |---|---|---|---|
+  | Linux x86_64 | ✅ | ✅ 实测 8/8 | ✅ |
+  | Linux arm64 | ✅ | ✅ 板上实测 | ✅ |
+  | Linux 其他架构 | ✅ 8 架构 asm | ❌ 仅 2 架构（可补 asm） | ❌ |
+  | Windows | ✅ 完整(Fiber+winsock hook+reactor) | ⚠️ context 双架构实测 ✅，timer/chan/sync 未验，netio ❌(v2) | 部分 |
+  | Android | ✅ (xhook 故乡) | ✅ 双架构编译验证 (hook 模式差异同 D) | ✅ |
+  | macOS | ✅ (Mach-O asm+kqueue) | ⚠️ asm vendored 未编、netio ❌ | 部分 |
+  | BSD | ✅ (kqueue) | ❌ | ❌ |
+  | TSan | ❌(libgo 无) | ✅ COGO_TSAN fiber 桥 | cogo 加成 |
+
+- **结论**：Linux 主路径内核功能已全对齐（+spsc/deadline/pacer/TSan/
+  显式 hook 状态机为加成）。缺口 = ①Windows 非 context 层（v2：
+  WSAPoll hook+reactor+timer/chan/sync Windows 验证）②hook 缺 6 符号
+  ③CLS/多调度器/rwmutex ④macOS/BSD netio ⑤8 架构 asm 全量。

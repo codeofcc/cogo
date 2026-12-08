@@ -114,7 +114,44 @@ elif [ "$MODE" = "arm64" ]; then
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
         -o build/smoke_netio_arm64 tests/smoke_netio.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c
     echo "built: build/smoke_netio_arm64"
+
+elif [ "$MODE" = "windows-arm64" ]; then
+    # Win32 Fiber context backend, cross-compiled with zig cc (mingw-w64
+    # crt + winpthreads, zero install). v1 scope: context layer only -
+    # timer/chan/sync compile but are not yet validated on Windows, and
+    # netio.h #errors out on _WIN32 by design (WSAPoll is v2).
+    ZIG=${ZIG:-$HOME/projects/mediaserver-eval/zig-get/zig/zig}
+    $ZIG cc -target aarch64-windows-gnu -std=c11 -O2 -Wall \
+        -Iinclude -Isrc -Isrc/cogo \
+        -o build/smoke_context_arm64.exe tests/smoke_context.c src/cogo/context.c
+    echo "built: build/smoke_context_arm64.exe"
+    $ZIG cc -target x86_64-windows-gnu -std=c11 -O2 -Wall \
+        -Iinclude -Isrc -Isrc/cogo \
+        -o build/smoke_context_x64.exe tests/smoke_context.c src/cogo/context.c
+    echo "built: build/smoke_context_x64.exe"
+
+elif [ "$MODE" = "android-arm64" ] || [ "$MODE" = "android-x64" ]; then
+    # Bionic (NDK). Compiles all seven suites; there is no Android device
+    # on this network, so this is build-verification only (API 24+).
+    NDK=${NDK:-$HOME/Android/Sdk/ndk/28.2.13676358}
+    TC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+    INC="-Iinclude -Isrc -Isrc/cogo"
+    if [ "$MODE" = "android-arm64" ]; then
+        CCX=$TC/aarch64-linux-android24-clang
+        ASM="src/cogo/asm/make_arm64_aapcs_elf_gas.S src/cogo/asm/jump_arm64_aapcs_elf_gas.S"
+        SUF=android_arm64
+    else
+        CCX=$TC/x86_64-linux-android24-clang
+        ASM="src/cogo/asm/make_x86_64_sysv_elf_gas.S src/cogo/asm/jump_x86_64_sysv_elf_gas.S"
+        SUF=android_x64
+    fi
+    for t in smoke_context smoke_sched smoke_sync smoke_chan smoke_spsc smoke_timer smoke_netio; do
+        $CCX -std=c11 -O2 -Wall $INC -o "build/${t}_${SUF}" "tests/$t.c" \
+            $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c $ASM
+        echo "built: build/${t}_${SUF}"
+    done
+
 else
-    echo "usage: $0 [x86|arm64] [bench]" >&2
+    echo "usage: $0 [x86|arm64|windows-arm64|android-arm64|android-x64] [bench]" >&2
     exit 1
 fi

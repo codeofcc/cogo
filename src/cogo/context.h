@@ -1,14 +1,25 @@
 /*
  * cogo/context.h - INTERNAL context-switch layer. Not part of the public API.
  *
- * Thin wrapper over the vendored Boost.Context fcontext assembly
- * (src/cogo/asm/, provenance in src/cogo/asm/README.md).
+ * Two backends behind one API:
+ *
+ *   POSIX (Linux/Android/macOS): thin wrapper over the vendored Boost.Context
+ *   fcontext assembly (src/cogo/asm/, provenance in src/cogo/asm/README.md).
+ *
+ *   Windows (_WIN32): Win32 Fibers (CreateFiberEx/SwitchToFiber), zero asm.
+ *   The kernel owns the stacks and the SEH unwind plumbing; the FIBER
+ *   backend pins a coroutine to the OS thread that created it
+ *   (SwitchToFiber is thread-bound) - cross-worker task migration must
+ *   NOT be enabled on this backend until the scheduler enforces
+ *   same-worker execution (see context.c for the TLS bridge rationale).
  *
  * Semantics (new Boost.Context, boost >= 1.56):
  *
  *   ctx = cogo_ctx_make(stack_top, stack_size, fn)
  *       Returns the initial handle of a context that will start at fn
  *       when first jumped to. stack_top = highest address of the stack.
+ *       On Windows stack_top is ignored (the kernel allocates the stack);
+ *       stack_size is passed to CreateFiberEx as the commit size.
  *
  *   t = cogo_ctx_jump(to, data)
  *       Suspends the caller and resumes `to`. The transfer a freshly
@@ -17,13 +28,20 @@
  *       are the same shape:
  *           t.fctx = the context of whoever jumped TO us, as suspended now
  *           t.data = the data they passed
+ *       POSIX: the handle is a stack position and CHANGES on every suspend.
+ *       Windows: the handle is a stable fiber handle. Both satisfy the
+ *       one rule callers must follow: always resume with the t.fctx of the
+ *       most recent transfer - never an older one.
  *
- *   A suspended context's handle CHANGES on every suspend (it is the stack
- *   position at suspend time). The handle to use for the next resume is
- *   always the t.fctx of the most recent transfer - never an older one.
+ *   If a context function RETURNS, the backend's finish path exits the
+ *   process (asm finish label -> _exit(0) on POSIX; trampoline ->
+ *   ExitProcess on Windows): a coroutine body leaves via cogo_ctx_jump,
+ *   never by return.
  *
- *   If a context function RETURNS, the assembly's finish label calls
- *   _exit(0): a coroutine body leaves via cogo_ctx_jump, never by return.
+ *   cogo_ctx_destroy(h): release a context that will never be resumed
+ *   again (finished or cancelled). POSIX: no-op (the caller frees the
+ *   stack it malloc'd). Windows: DeleteFiber - legal only from a
+ *   different fiber than h.
  */
 #ifndef COGO_CTX_H
 #define COGO_CTX_H
@@ -34,8 +52,10 @@
 extern "C" {
 #endif
 
-/* Layout is ABI: passed/returned in register pairs
- * (rdi:rsi args, rax:rdx return on x86_64 SysV; x0:x1 on arm64 AAPCS). */
+/* Layout is ABI on the POSIX backend: passed/returned in register pairs
+ * (rdi:rsi args, rax:rdx return on x86_64 SysV; x0:x1 on arm64 AAPCS).
+ * On the Windows backend it is a plain C struct carried through the
+ * per-thread bridge slots (see context.c). */
 typedef struct cogo_transfer { void *fctx; void *data; } cogo_transfer;
 
 typedef void *cogo_fctx;
@@ -44,6 +64,8 @@ cogo_fctx cogo_ctx_make(void *stack_top, size_t stack_size,
                         void (*fn)(cogo_transfer));
 
 cogo_transfer cogo_ctx_jump(cogo_fctx to, void *data, void *tsan_fiber);
+
+void cogo_ctx_destroy(cogo_fctx h);
 
 /*
  * ThreadSanitizer fiber integration.  A bare fcontext jump swaps stacks
