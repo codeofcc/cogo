@@ -1,0 +1,809 @@
+/* cogo/chan.c - channels: rendezvous (capacity 0) and buffered (capacity N).
+ *
+ * The two shapes are genuinely different machines (see sync.h), but they
+ * share one wait-node protocol: waiting callers park a node on their OWN
+ * stack (cogo sync invariant 1 - the resumed waiter always unlinks itself,
+ * tolerant of an earlier unlink by a matcher or by close), and the node
+ * EMBEDS element storage so a matcher can move bytes between two parked
+ * nodes under the channel lock (both parties are parked, so the copy is
+ * private to the lock).
+ *
+ * Rendezvous (capacity 0):
+ *   push finds a parked popper  -> copy pusher bytes into the popper node,
+ *   mark it granted, requeue it. Bytes never touch a buffer; the channel
+ *   is a meeting point (libgo capacity-0 behaviour).
+ *   pop finds a parked pusher   -> copy the pusher node's bytes to out.
+ *
+ * Buffered (capacity N):
+ *   A ring FIFO. The ring is authoritative for ORDER; parked waiters are
+ *   handed elements so FIFO order is preserved exactly:
+ *     push into ring  -> hand the OLDEST buffered element to the oldest
+ *                        parked popper (queued before this element
+ *                        existed). Net count unchanged.
+ *     pop from ring   -> pull the OLDEST parked pusher's element into the
+ *                        freed slot. Net count unchanged.
+ *   A granted parked pusher's bytes are already in the ring (a popper
+ *   moved them); a granted parked popper's bytes are in its own node.
+ *
+ * Wakeup discipline: matching/close requeue waiters with the internal
+ * cogo_wakeup_now() (guaranteed delivery - a grant must not be lost in
+ * the pre-suspend window), never the public one-shot cogo_wakeup().
+ * Resume calls happen with the channel lock RELEASED - same discipline
+ * as sync.c handoff: never call into the scheduler under an impl lock.
+ * OS-thread waiters sleep on the channel's pthread condvar, are woken by
+ * broadcast, and re-check their node's flags on wake.
+ *
+ * Cancellation: cogo_task_canceled() is checked only on paths that did
+ * NOT complete. A granted push means the bytes were delivered (rendezvous:
+ * consumed by the popper; buffered: resident in the ring) - reported
+ * COGO_OK even if the task is dying, because the element is channel state
+ * now, not the caller's. Same for a granted pop: bytes are in the
+ * caller's buffer. closed_wake always means "not performed, your element
+ * never left you" and returns COGO_ECLOSED.
+ */
+
+#include "cogo/sync.h"
+#include "internal.h"
+
+#include <pthread.h>
+#include <string.h>
+#include <stdlib.h>
+
+/* One wait node, stack-allocated by the waiter. Element storage is
+ * always COGO_CHAN_MAX_ELEM bytes: the node is ~300 bytes, cheap even on
+ * the 1 MB coroutine stacks, and elem_size stays out of the type. */
+typedef struct chan_wait {
+    cogo_suspend_token tok;        /* CW_CORO only                           */
+    struct chan_wait *next;
+    int               kind;        /* CW_CORO (suspend/wakeup) or CW_OS      */
+    int               granted;     /* element transferred; op completed      */
+    int               closed_wake; /* woken by close; op NOT performed       */
+    uint8_t           elem[COGO_CHAN_MAX_ELEM];
+} chan_wait;
+
+enum { CW_CORO = 1, CW_OS = 2 };
+
+struct cogo_chan {
+    char                name[24];
+    size_t              elem_size;
+    size_t              capacity;      /* 0 = rendezvous                   */
+    cogo_chan_ownership own;
+    cogo_elem_destroy   elem_destroy;
+    void               *destroy_ctx;
+    int                 closed;
+
+    /* Buffered ring; lives at the tail of the same allocation. */
+    uint8_t            *ring;          /* NULL for rendezvous              */
+    size_t              head;          /* next pop index (element units)   */
+    size_t              count;         /* elements buffered now            */
+
+    /* Parked waiters, FIFO. Elements are embedded in the nodes. */
+    chan_wait          *pushq, *pushq_tail;
+    chan_wait          *popq,  *popq_tail;
+
+    /* OS-thread blocking path. */
+    pthread_mutex_t     mu;
+    pthread_cond_t      cv_os;
+};
+
+/* ------------------------------------------------------------------ */
+/* FIFO list helpers                                                   */
+/* ------------------------------------------------------------------ */
+
+static void cw_push(chan_wait **head, chan_wait **tail, chan_wait *w)
+{
+    w->next = NULL;
+    if (*tail) {
+        (*tail)->next = w;
+    } else {
+        *head = w;
+    }
+    *tail = w;
+}
+
+static chan_wait *cw_pop(chan_wait **head, chan_wait **tail)
+{
+    chan_wait *w = *head;
+    if (w) {
+        *head = w->next;
+        if (!*head) {
+            *tail = NULL;
+        }
+        w->next = NULL;
+    }
+    return w;
+}
+
+/* Returns 1 if the node was still queued. */
+static int cw_unlink(chan_wait **head, chan_wait **tail, chan_wait *w)
+{
+    chan_wait *prev = NULL, *cur = *head;
+    while (cur && cur != w) {
+        prev = cur;
+        cur = cur->next;
+    }
+    if (!cur) {
+        return 0;
+    }
+    if (prev) {
+        prev->next = w->next;
+    } else {
+        *head = w->next;
+    }
+    if (*tail == w) {
+        *tail = prev;
+    }
+    w->next = NULL;
+    return 1;
+}
+
+/* Resume information, extracted UNDER the channel lock as plain values.
+ * The wait node lives on the waiter's stack - after we release the lock
+ * that thread may wake (spuriously), unlink itself, return, and reuse
+ * the stack, so touching the node outside the lock is a UAF race
+ * (TSan-verified). We therefore never dereference a node after unlock:
+ * kind + a token copy is all chan_resume needs. */
+typedef struct chan_resume_ref {
+    int               is_coro;
+    cogo_suspend_token tok;          /* valid iff is_coro */
+} chan_resume_ref;
+
+/* Requeue a matched/closed waiter from extracted ref values. Call with
+ * the channel lock RELEASED (same discipline as sync.c handoff: never
+ * call into the scheduler under an impl lock). */
+static void chan_resume(cogo_chan *ch, const chan_resume_ref *r)
+{
+    if (r->is_coro) {
+        cogo_wakeup_now(r->tok);
+    } else {
+        pthread_cond_broadcast(&ch->cv_os);
+    }
+}
+
+/* Extract resume info from a node WHILE HOLDING the lock. */
+static inline chan_resume_ref ref_of(const chan_wait *w)
+{
+    chan_resume_ref r;
+    r.is_coro = (w->kind == CW_CORO);
+    if (r.is_coro) {
+        r.tok = w->tok;
+    } else {
+        memset(&r.tok, 0, sizeof(r.tok));
+    }
+    return r;
+}
+
+/* Ring slots (element units). */
+static inline uint8_t *ring_push_slot(cogo_chan *ch)
+{
+    return ch->ring + ((ch->head + ch->count) % ch->capacity) * ch->elem_size;
+}
+
+static inline uint8_t *ring_head_slot(cogo_chan *ch)
+{
+    return ch->ring + ch->head * ch->elem_size;
+}
+
+static inline void ring_advance(cogo_chan *ch)
+{
+    ch->head = (ch->head + 1) % ch->capacity;
+    ch->count--;
+}
+
+/* ------------------------------------------------------------------ */
+/* create / close / destroy                                            */
+/* ------------------------------------------------------------------ */
+
+COGO_EXPORT cogo_chan *cogo_chan_create(const char *name, size_t elem_size,
+                                        size_t capacity,
+                                        cogo_chan_ownership own,
+                                        cogo_elem_destroy elem_destroy,
+                                        void *destroy_ctx)
+{
+    if (!elem_size || elem_size > COGO_CHAN_MAX_ELEM) {
+        cogo_set_last_error("chan: elem_size must be 1..COGO_CHAN_MAX_ELEM");
+        return NULL;
+    }
+    if (own == COGO_OWN_SHARE && !elem_destroy) {
+        cogo_set_last_error("chan: OWN_SHARE requires elem_destroy");
+        return NULL;
+    }
+    cogo_chan *ch = calloc(1, sizeof(*ch) + capacity * elem_size);
+    if (!ch) {
+        cogo_set_last_error("chan: out of memory");
+        return NULL;
+    }
+    if (name) {
+        strncpy(ch->name, name, sizeof(ch->name) - 1);
+    }
+    ch->elem_size    = elem_size;
+    ch->capacity     = capacity;
+    ch->own          = own;
+    ch->elem_destroy = elem_destroy;
+    ch->destroy_ctx  = destroy_ctx;
+    ch->ring         = capacity ? (uint8_t *)(ch + 1) : NULL;
+    pthread_mutex_init(&ch->mu, NULL);
+    pthread_cond_init(&ch->cv_os, NULL);
+    return ch;
+}
+
+COGO_EXPORT cogo_result cogo_chan_close(cogo_chan *ch)
+{
+    if (!ch) {
+        return COGO_EINVAL;
+    }
+    /* Coro waiters to requeue after unlock; collected UNDER the lock
+     * (nodes must not be touched after we release it). */
+    chan_resume_ref *refs = NULL;
+    size_t nrefs = 0, cap_refs = 0;
+
+    pthread_mutex_lock(&ch->mu);
+    if (ch->closed) {
+        pthread_mutex_unlock(&ch->mu);
+        return COGO_OK;                      /* idempotent                */
+    }
+    ch->closed = 1;
+
+    /* Parked pushers: push never completed - element stays theirs. */
+    chan_wait *w;
+    while ((w = cw_pop(&ch->pushq, &ch->pushq_tail)) != NULL) {
+        w->closed_wake = 1;
+        if (nrefs == cap_refs) {
+            size_t nc = cap_refs ? cap_refs * 2 : 8;
+            chan_resume_ref *nr = realloc(refs, nc * sizeof(*nr));
+            if (nr) {
+                refs = nr;
+                cap_refs = nc;
+            }
+        }
+        if (nrefs < cap_refs) {
+            refs[nrefs++] = ref_of(w);
+        } else {
+            /* realloc failed (essentially never): requeue under the lock.
+             * ch->mu -> g_lock is a safe one-way order (the scheduler
+             * never takes ch->mu while holding g_lock). */
+            chan_resume_ref r = ref_of(w);
+            if (r.is_coro) {
+                cogo_wakeup_now(r.tok);
+            }
+        }
+    }
+    /* Parked poppers: nothing will arrive. */
+    while ((w = cw_pop(&ch->popq, &ch->popq_tail)) != NULL) {
+        w->closed_wake = 1;
+        if (nrefs == cap_refs) {
+            size_t nc = cap_refs ? cap_refs * 2 : 8;
+            chan_resume_ref *nr = realloc(refs, nc * sizeof(*nr));
+            if (nr) {
+                refs = nr;
+                cap_refs = nc;
+            }
+        }
+        if (nrefs < cap_refs) {
+            refs[nrefs++] = ref_of(w);
+        } else {
+            chan_resume_ref r = ref_of(w);
+            if (r.is_coro) {
+                cogo_wakeup_now(r.tok);
+            }
+        }
+    }
+
+    /* Buffered leftovers: destroyed iff the channel owns them. */
+    if (ch->count && (ch->own == COGO_OWN_TAKE || ch->own == COGO_OWN_SHARE)
+        && ch->elem_destroy) {
+        for (size_t i = 0; i < ch->count; i++) {
+            ch->elem_destroy(ch->ring + ((ch->head + i) % ch->capacity)
+                                    * ch->elem_size, ch->destroy_ctx);
+        }
+    }
+    ch->count = 0;
+
+    pthread_mutex_unlock(&ch->mu);
+    for (size_t i = 0; i < nrefs; i++) {
+        if (refs[i].is_coro) {
+            cogo_wakeup_now(refs[i].tok);
+        }
+    }
+    free(refs);
+    pthread_cond_broadcast(&ch->cv_os);      /* one broadcast wakes all OS*/
+    return COGO_OK;
+}
+
+COGO_EXPORT cogo_result cogo_chan_destroy(cogo_chan *ch)
+{
+    if (!ch) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&ch->mu);
+    int open = !ch->closed;
+    pthread_mutex_unlock(&ch->mu);
+    if (open) {
+        /* A waiter could be parked right now; refuse so that no
+         * coroutine ever waits on a channel that stops existing. */
+        return COGO_EBADSTATE;
+    }
+    pthread_mutex_destroy(&ch->mu);
+    pthread_cond_destroy(&ch->cv_os);
+    free(ch);
+    return COGO_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* push                                                                */
+/* ------------------------------------------------------------------ */
+
+/* Fast path shared by push / try_push. CALLER HOLDS ch->mu.
+ * Returns PF_DONE (*res valid; if a waiter was requeued, *ref holds its
+ * extracted resume info - requeue it via chan_resume after unlock)
+ * or PF_WAIT (caller parks / returns EAGAIN). ref->is_coro == -1 means
+ * "no waiter was requeued". */
+enum { PF_WAIT = 0, PF_DONE = 1 };
+
+static int chan_push_fast(cogo_chan *ch, const void *elem, cogo_result *res,
+                          chan_resume_ref *ref)
+{
+    ref->is_coro = -1;
+    if (ch->closed) {
+        *res = COGO_ECLOSED;                 /* element stays the caller's*/
+        return PF_DONE;
+    }
+    if (ch->capacity == 0) {
+        /* Rendezvous: complete only with a parked popper. */
+        chan_wait *pw = cw_pop(&ch->popq, &ch->popq_tail);
+        if (!pw) {
+            *res = COGO_EAGAIN;
+            return PF_WAIT;
+        }
+        memcpy(pw->elem, elem, ch->elem_size);
+        pw->granted = 1;
+        *ref = ref_of(pw);
+        *res = COGO_OK;
+        return PF_DONE;
+    }
+    if (ch->count < ch->capacity) {
+        memcpy(ring_push_slot(ch), elem, ch->elem_size);
+        ch->count++;
+        /* Hand the oldest buffered element to the oldest parked popper
+         * (queued before this element existed) - FIFO preserved. */
+        chan_wait *pw = cw_pop(&ch->popq, &ch->popq_tail);
+        if (pw) {
+            memcpy(pw->elem, ring_head_slot(ch), ch->elem_size);
+            pw->granted = 1;
+            ring_advance(ch);
+            *ref = ref_of(pw);
+        }
+        *res = COGO_OK;
+        return PF_DONE;
+    }
+    *res = COGO_EAGAIN;                      /* full; caller parks/EAGAIN */
+    return PF_WAIT;
+}
+
+/* Coroutine slow path: park with an embedded copy of the element.
+ * A matcher (popper) moves those bytes under the channel lock.
+ * The loop re-runs the fast path IN THE SAME LOCK SECTION as the
+ * enqueue: unlocking between "fast path said wait" and "node queued"
+ * would let a popper arrive, find no pusher, and park too - both sides
+ * asleep forever. (Same reason chan_push_os re-checks under the lock.) */
+static cogo_result chan_push_park(cogo_chan *ch, const void *elem)
+{
+    for (;;) {
+        cogo_suspend_token tok = cogo_self_token();
+        pthread_mutex_lock(&ch->mu);
+
+        chan_wait w;
+        w.tok = tok;
+        w.kind = CW_CORO;
+        w.granted = 0;
+        w.closed_wake = 0;
+        memcpy(w.elem, elem, ch->elem_size);
+
+        cogo_result res;
+        chan_resume_ref ref;
+        int r = chan_push_fast(ch, elem, &res, &ref);
+        if (r == PF_WAIT) {
+            cw_push(&ch->pushq, &ch->pushq_tail, &w);
+        }
+        pthread_mutex_unlock(&ch->mu);
+        if (ref.is_coro >= 0) {
+            chan_resume(ch, &ref);
+        }
+        if (r == PF_DONE) {
+            return res;
+        }
+
+        cogo_suspend();                      /* publish-before-suspend    */
+
+        /* Resumed: unlink ourselves (matcher/close may already have). */
+        pthread_mutex_lock(&ch->mu);
+        cw_unlink(&ch->pushq, &ch->pushq_tail, &w);
+        int granted = w.granted;
+        int closedw = w.closed_wake;
+        pthread_mutex_unlock(&ch->mu);
+
+        if (granted) {
+            /* Bytes were moved by the matcher (into its out buffer / the
+             * ring); the push completed regardless of cancellation. */
+            return COGO_OK;
+        }
+        if (closedw) {
+            return COGO_ECLOSED;
+        }
+        if (cogo_task_canceled()) {
+            return COGO_ECANCELED;
+        }
+        /* Spurious wake (cancel-requeue race): rerun the whole race. */
+    }
+}
+
+/* OS-thread slow path: re-check fast path under the lock (state may have
+ * moved since the caller unlocked), then wait on the condvar. */
+static cogo_result chan_push_os(cogo_chan *ch, const void *elem)
+{
+    chan_wait w;
+    memset(&w.tok, 0, sizeof(w.tok));
+    w.kind = CW_OS;
+    w.granted = 0;
+    w.closed_wake = 0;
+    memcpy(w.elem, elem, ch->elem_size);
+
+    pthread_mutex_lock(&ch->mu);
+    cogo_result res;
+    chan_resume_ref ref;
+    int r = chan_push_fast(ch, elem, &res, &ref);
+    if (r == PF_WAIT) {
+        cw_push(&ch->pushq, &ch->pushq_tail, &w);
+        while (!w.granted && !w.closed_wake) {
+            pthread_cond_wait(&ch->cv_os, &ch->mu);
+        }
+        cw_unlink(&ch->pushq, &ch->pushq_tail, &w);
+    }
+    pthread_mutex_unlock(&ch->mu);
+    if (r == PF_DONE && ref.is_coro >= 0) {
+        chan_resume(ch, &ref);
+        return res;
+    }
+    if (r == PF_DONE) {
+        return res;
+    }
+    return w.granted ? COGO_OK : COGO_ECLOSED;
+}
+
+COGO_EXPORT cogo_result cogo_chan_push(cogo_chan *ch, const void *elem)
+{
+    if (!ch || !elem) {
+        return COGO_EINVAL;
+    }
+    int is_coro = cogo_in_coroutine();
+    cogo_result res;
+    chan_resume_ref ref;
+
+    pthread_mutex_lock(&ch->mu);
+    int r = chan_push_fast(ch, elem, &res, &ref);
+    pthread_mutex_unlock(&ch->mu);
+    if (ref.is_coro >= 0) {
+        chan_resume(ch, &ref);
+    }
+    if (r == PF_DONE) {
+        return res;
+    }
+    return is_coro ? chan_push_park(ch, elem) : chan_push_os(ch, elem);
+}
+
+COGO_EXPORT cogo_result cogo_chan_try_push(cogo_chan *ch, const void *elem)
+{
+    if (!ch || !elem) {
+        return COGO_EINVAL;
+    }
+    cogo_result res;
+    chan_resume_ref ref;
+
+    pthread_mutex_lock(&ch->mu);
+    int r = chan_push_fast(ch, elem, &res, &ref);
+    pthread_mutex_unlock(&ch->mu);
+    if (ref.is_coro >= 0) {
+        chan_resume(ch, &ref);
+    }
+    if (r == PF_DONE) {
+        return res;
+    }
+    return COGO_EAGAIN;                      /* never park in try path    */
+}
+
+COGO_EXPORT cogo_result cogo_chan_push_until(cogo_chan *ch, const void *elem,
+                                             cogo_us deadline_us)
+{
+    (void)ch; (void)elem; (void)deadline_us;
+    return COGO_EUNSUPPORTED;                /* v1: timers land later     */
+}
+
+COGO_EXPORT cogo_result cogo_chan_push_for(cogo_chan *ch, const void *elem,
+                                           cogo_us duration_us)
+{
+    (void)ch; (void)elem; (void)duration_us;
+    return COGO_EUNSUPPORTED;
+}
+
+/* ------------------------------------------------------------------ */
+/* pop                                                                 */
+/* ------------------------------------------------------------------ */
+
+/* Fast path shared by pop / try_pop. CALLER HOLDS ch->mu.
+ * Same ref contract as chan_push_fast. */
+static int chan_pop_fast(cogo_chan *ch, void *out, cogo_result *res,
+                         chan_resume_ref *ref)
+{
+    ref->is_coro = -1;
+    if (ch->capacity == 0) {
+        /* Rendezvous: complete only with a parked pusher, and only while
+         * open (close wakes pushers with closed_wake; never match them). */
+        if (!ch->closed) {
+            chan_wait *pw = cw_pop(&ch->pushq, &ch->pushq_tail);
+            if (pw) {
+                memcpy(out, pw->elem, ch->elem_size);
+                pw->granted = 1;
+                *ref = ref_of(pw);
+                *res = COGO_OK;
+                return PF_DONE;
+            }
+        }
+        *res = ch->closed ? COGO_ECLOSED : COGO_EAGAIN;
+        return ch->closed ? PF_DONE : PF_WAIT;
+    }
+    if (ch->count > 0) {
+        memcpy(out, ring_head_slot(ch), ch->elem_size);
+        ring_advance(ch);
+        /* Pull the oldest parked pusher's element into the freed slot. */
+        chan_wait *pw = cw_pop(&ch->pushq, &ch->pushq_tail);
+        if (pw) {
+            memcpy(ring_push_slot(ch), pw->elem, ch->elem_size);
+            ch->count++;
+            pw->granted = 1;
+            *ref = ref_of(pw);
+        }
+        *res = COGO_OK;
+        return PF_DONE;
+    }
+    *res = ch->closed ? COGO_ECLOSED : COGO_EAGAIN;
+    return ch->closed ? PF_DONE : PF_WAIT;
+}
+
+static cogo_result chan_pop_park(cogo_chan *ch, void *out)
+{
+    for (;;) {
+        cogo_suspend_token tok = cogo_self_token();
+        pthread_mutex_lock(&ch->mu);
+
+        chan_wait w;
+        w.tok = tok;
+        w.kind = CW_CORO;
+        w.granted = 0;
+        w.closed_wake = 0;
+
+        /* Fast path + enqueue in the SAME lock section (see
+         * chan_push_park): prevents the both-park-forever race.
+         * Fast-path data goes straight to the caller's buffer; the node's
+         * embedded elem is only for bytes matched while we are parked. */
+        cogo_result res;
+        chan_resume_ref ref;
+        int r = chan_pop_fast(ch, out, &res, &ref);
+        if (r == PF_WAIT) {
+            cw_push(&ch->popq, &ch->popq_tail, &w);
+        }
+        pthread_mutex_unlock(&ch->mu);
+        if (ref.is_coro >= 0) {
+            chan_resume(ch, &ref);
+        }
+        if (r == PF_DONE) {
+            if (w.granted) {
+                memcpy(out, w.elem, ch->elem_size);
+            }
+            return res;
+        }
+
+        cogo_suspend();
+
+        pthread_mutex_lock(&ch->mu);
+        cw_unlink(&ch->popq, &ch->popq_tail, &w);
+        int granted = w.granted;
+        int closedw = w.closed_wake;
+        pthread_mutex_unlock(&ch->mu);
+
+        if (granted) {
+            /* The pusher copied its bytes into our node while we were
+             * parked (both sides under the channel lock). */
+            memcpy(out, w.elem, ch->elem_size);
+            return COGO_OK;
+        }
+        if (closedw) {
+            return COGO_ECLOSED;
+        }
+        if (cogo_task_canceled()) {
+            return COGO_ECANCELED;
+        }
+    }
+}
+
+static cogo_result chan_pop_os(cogo_chan *ch, void *out)
+{
+    chan_wait w;
+    memset(&w.tok, 0, sizeof(w.tok));
+    w.kind = CW_OS;
+    w.granted = 0;
+    w.closed_wake = 0;
+
+    pthread_mutex_lock(&ch->mu);
+    cogo_result res;
+    chan_resume_ref ref;
+    int r = chan_pop_fast(ch, out, &res, &ref);
+    if (r == PF_WAIT) {
+        cw_push(&ch->popq, &ch->popq_tail, &w);
+        while (!w.granted && !w.closed_wake) {
+            pthread_cond_wait(&ch->cv_os, &ch->mu);
+        }
+        cw_unlink(&ch->popq, &ch->popq_tail, &w);
+    }
+    pthread_mutex_unlock(&ch->mu);
+    if (ref.is_coro >= 0) {
+        chan_resume(ch, &ref);
+    }
+    if (r == PF_DONE) {
+        return res;                          /* out filled by fast path   */
+    }
+    if (w.granted) {
+        /* Matcher copied the bytes into our node while parked. */
+        memcpy(out, w.elem, ch->elem_size);
+        return COGO_OK;
+    }
+    return COGO_ECLOSED;
+}
+
+COGO_EXPORT cogo_result cogo_chan_pop(cogo_chan *ch, void *out)
+{
+    if (!ch || !out) {
+        return COGO_EINVAL;
+    }
+    int is_coro = cogo_in_coroutine();
+    cogo_result res;
+    chan_resume_ref ref;
+
+    pthread_mutex_lock(&ch->mu);
+    int r = chan_pop_fast(ch, out, &res, &ref);
+    pthread_mutex_unlock(&ch->mu);
+    if (ref.is_coro >= 0) {
+        chan_resume(ch, &ref);
+    }
+    if (r == PF_DONE) {
+        return res;
+    }
+    return is_coro ? chan_pop_park(ch, out) : chan_pop_os(ch, out);
+}
+
+COGO_EXPORT cogo_result cogo_chan_try_pop(cogo_chan *ch, void *out)
+{
+    if (!ch || !out) {
+        return COGO_EINVAL;
+    }
+    cogo_result res;
+    chan_resume_ref ref;
+
+    pthread_mutex_lock(&ch->mu);
+    int r = chan_pop_fast(ch, out, &res, &ref);
+    pthread_mutex_unlock(&ch->mu);
+    if (ref.is_coro >= 0) {
+        chan_resume(ch, &ref);
+    }
+    if (r == PF_DONE) {
+        return res;
+    }
+    return COGO_EAGAIN;                      /* never park in try path    */
+}
+
+COGO_EXPORT cogo_result cogo_chan_pop_until(cogo_chan *ch, void *out,
+                                            cogo_us deadline_us)
+{
+    (void)ch; (void)out; (void)deadline_us;
+    return COGO_EUNSUPPORTED;
+}
+
+COGO_EXPORT cogo_result cogo_chan_pop_for(cogo_chan *ch, void *out,
+                                          cogo_us duration_us)
+{
+    (void)ch; (void)out; (void)duration_us;
+    return COGO_EUNSUPPORTED;
+}
+
+/* ------------------------------------------------------------------ */
+/* drain + diagnostics                                                 */
+/* ------------------------------------------------------------------ */
+
+COGO_EXPORT int cogo_chan_drain(cogo_chan *ch, void *out_elems, size_t max,
+                                size_t elem_stride)
+{
+    if (!ch || !out_elems || !max) {
+        return COGO_EINVAL;
+    }
+    if (ch->capacity == 0) {
+        return 0;                            /* nothing is ever buffered  */
+    }
+    if (elem_stride < ch->elem_size) {
+        return COGO_EINVAL;
+    }
+    size_t n = 0;
+
+    pthread_mutex_lock(&ch->mu);
+    while (n < max && ch->count > 0) {
+        memcpy((uint8_t *)out_elems + n * elem_stride, ring_head_slot(ch),
+               ch->elem_size);
+        ring_advance(ch);
+        n++;
+    }
+    /* Freed slots: hand parked pushers' elements straight into the ring. */
+    chan_wait *w;
+    while (ch->count < ch->capacity
+           && (w = cw_pop(&ch->pushq, &ch->pushq_tail)) != NULL) {
+        memcpy(ring_push_slot(ch), w->elem, ch->elem_size);
+        ch->count++;
+        w->granted = 1;
+        /* Requeue under the lock: ch->mu -> g_lock is a safe one-way
+         * order (the scheduler never takes ch->mu holding g_lock). */
+        chan_resume_ref r = ref_of(w);
+        if (r.is_coro) {
+            cogo_wakeup_now(r.tok);
+        }
+    }
+    pthread_mutex_unlock(&ch->mu);
+    return (int)n;
+}
+
+COGO_EXPORT size_t cogo_chan_capacity(const cogo_chan *ch)
+{
+    return ch ? ch->capacity : 0;
+}
+
+COGO_EXPORT size_t cogo_chan_size(cogo_chan *ch)
+{
+    if (!ch) {
+        return 0;
+    }
+    pthread_mutex_lock(&ch->mu);
+    size_t n = ch->count;
+    pthread_mutex_unlock(&ch->mu);
+    return n;
+}
+
+COGO_EXPORT int cogo_chan_is_closed(cogo_chan *ch)
+{
+    if (!ch) {
+        return 0;
+    }
+    pthread_mutex_lock(&ch->mu);
+    int c = ch->closed;
+    pthread_mutex_unlock(&ch->mu);
+    return c;
+}
+
+COGO_EXPORT const char *cogo_chan_name(const cogo_chan *ch)
+{
+    return ch ? ch->name : NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* pointer-payload convenience                                         */
+/* ------------------------------------------------------------------ */
+
+COGO_EXPORT cogo_result cogo_chan_push_ptr(cogo_chan *ch, void *ptr)
+{
+    return cogo_chan_push(ch, &ptr);
+}
+
+COGO_EXPORT cogo_result cogo_chan_pop_ptr(cogo_chan *ch, void **out)
+{
+    return cogo_chan_pop(ch, out);
+}
+
+COGO_EXPORT cogo_result cogo_chan_try_pop_ptr(cogo_chan *ch, void **out)
+{
+    return cogo_chan_try_pop(ch, out);
+}

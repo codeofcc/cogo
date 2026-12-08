@@ -156,3 +156,50 @@
 - tls_task/tls_sched/tls_err 仍在 TLS（scheduler.c 注释标 TODO）——与 back 同源隐患
   （编译器无关），迁移待做。
 - 下一 milestone：chan → spsc → sleep/timer → hook 表。
+
+## 2026-12-08 — milestone 3 part 2: chan（rendezvous + buffered + close/drain）✅ 双端全绿
+
+### 交付
+- `src/cogo/chan.c`（~740 行）：`cogo_chan_create/destroy/push/pop/try_push/try_pop/drain/
+  close/is_closed/size + ptr 变体`，契约在 sync.h（~line 196 起）。双形态：cap 0 = 纯会合
+  （字节不落 ring）；cap N = ring FIFO 为顺序权威，push 入环后把最旧缓冲元素交给最旧 parked
+  popper 保 FIFO 精确。`COGO_CHAN_MAX_ELEM=256`。
+- 等待节点协议：节点放调用者**自身栈**（恢复者总是自摘、容忍已被提前摘）、节点**内嵌 elem
+  存储** → matcher 在 ch->mu 下于两个 parked 节点间搬字节；协程慢路径「快查 + 入队」同一锁
+  区间（防 both-park-forever）；OS 慢路径锁内二次快查。
+- `tests/smoke_chan.c`（~850 行，11 节）：create 校验 / buffered FIFO / rendezvous + try
+  EAGAIN / buffered-full parked handoff / close 语义（parked pusher+close、parked popper+close、
+  幂等、close 后 push/pop ECLOSED）/ drain（环形排空 + parked pusher 经腾槽交付 + 保序）/
+  OS+coro 双形态 / ptr API / cancel parked / rendezvous pipeline 100 元素 / stress（4 coro
+  pusher + 4 coro popper + 2 OS 线程，2 槽环，恰好一次）。
+- 双端验证：x86 ×5 全绿 + **TSan 零告警**；板上（aarch64 静态）×10 全绿。
+
+### 核心 race：chan_resume 锁外解引用 waiter 栈节点（TSan 定谳）
+- 症状：OS pusher→coro popper 形态 TSan 报 use-after-free。
+- 根因：chan_resume 在 **ch->mu 释放后**读 waiter 节点的 kind 字段——节点在对方协程**栈**上，
+  该线程可虚假唤醒/unlink/整帧返回复用栈内存 = UAF。libgo 同条件实验（repro_yield 板上
+  clang21/g++9.2 双版 5/5 SIGSEGV）证明此模式编译器无关。
+- 修复 = **ref 协议**：`chan_resume_ref{int is_coro; cogo_suspend_token tok;}`，
+  `ref_of(const chan_wait*)` **仅锁内**调用提取纯值；`chan_resume(ch, const chan_resume_ref*)`
+  锁外只碰值（is_coro→cogo_wakeup_now(tok)，OS→pthread_cond_broadcast）。铁律：**锁释放后
+  绝不解引用 wait 节点**。8 个调用点统一 `if (ref.is_coro >= 0) chan_resume(ch, &ref)`。
+- close/drain 的锁内 cogo_wakeup_now（fallback/腾槽拉入）是保证投递语义，合法依据 =
+  ch->mu→g_lock 单向锁序（scheduler 持 g_lock 不取 ch->mu）。
+
+### 次生 bug：pop fast 路径不填调用者 out（sum=1274）
+- chan_pop_fast 把 ring 元素拷进 w.elem 就返回 PF_DONE，`out` 从未填（granted=0 跳过
+  memcpy）。修复：fast 路径**直写 out**；节点内嵌 elem 只服务 parked 期间被 matcher 写入的
+  字节（unlock 后 w.granted 才 memcpy）。push 侧数据源本来就是调用者 elem，无此问题。
+- 教训：fast 函数契约 = 「出参 ref 必须起始 is_coro=-1」要配对「PF_DONE 的数据已写 out」。
+
+### 测试卫生（两课）
+1. **堆污染跨测试殃及**：parked waiter 未 return 前 close+destroy → UAF 破坏后续测试的堆
+   （shape A sum=1380 假阳性）。repro_chan_os2.c（seen[] 重复值检测）独立 8/8 干净才定位到。
+   规则：**任何 close+destroy 前必须 POLL 等 parked waiter 的 done 计数归位**。
+2. **全局 chan 指针 + 慢速 TSan = 协程跨场景串台**：TSan 10-50x 减速下协程迟到，push 到
+   下一个测试重建的 chan 上（"invalid mutex"）。修复：**协程经 ctx 参数持有自己的 chan
+   引用**，不读全局指针。park 确认窗口 msleep 30→200ms。
+- TSan 配方（正典）：`clang -std=c11 -O1 -g -fsanitize=thread -pthread -Iinclude -Isrc -o
+  build/smoke_chan_tsan tests/smoke_chan.c src/cogo/context.c src/cogo/scheduler.c
+  src/cogo/sync.c src/cogo/chan.c src/cogo/asm/{make,jump}_x86_64_sysv_elf_gas.S`；
+  全量测试 TSan 约 6 分钟，`tests/repro_chan_os.c`（63 行最小复现）作快速回归载体（秒级）。
