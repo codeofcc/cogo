@@ -87,3 +87,17 @@
 - 结论：**真实形态（多协程 ping-pong / IO 阻塞 / 多 worker 争用）下影响 = 0～噪声**；
   极端 self-yield 小核形态 +16%。正确性收益（多 worker 不崩）远大于代价。
 - 若要消除：yield 改 bridge 式栈传参（libgo 形态，0 load）——protocol 改造，暂不做。
+
+## 2026-12-08 — 并发形态 A/B（bench_conc：8 协程×10 万 yield，共享 4 worker，高迁移率）
+
+| 形态 | TLS 版 | task->back 版 |
+|---|---|---|
+| x86 w4 并发迁移 | 327.5 ns/yield（中位，n=5） | **302.5 ns/yield（快 ~8%）** |
+| 板 w4 并发迁移 | **SIGSEGV（并发不可用）** | 717.5 ns/yield |
+
+- 并发下没有"mutex 放大差距"：back 写者 = task 持有者（单写者），back 与 handle/state
+  同 cache line，迁移时搭 task line 弹跳便车，无独立新争用（也无 false sharing）。
+  TLS 版反而 settle 写 handle（task line）+ yield 读写 TLS（私有 line）两份数据。
+- 板上并发 TLS 版直接段错误——"TLS 更快"无从测起。
+- cogo 内部锁（queue/registry mutex）在 w≥2 时主导成本（板上 w2 self-yield ~1.5µs），
+  与 back 访问路径无关，两版同一套锁。
