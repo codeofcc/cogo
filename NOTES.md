@@ -302,3 +302,53 @@
 7. **soak/长 schedule 循环的 deadline 基数要给足**：板上 schedule 1000 条 >1ms、TSan 下
    更慢——基数 1ms 起的条目会在 cancel 执行前 fire（板上 4 fails、TSan 3 fails 同根因）；
    基数 2s + POLL 8s 两端全绿。
+
+## M5b — TSan fiber 接入（2026-12-08 定版）
+
+### 根因：switch 与 jump 之间隔了插桩函数边界
+TSan 的 fiber 模型要求 `__tsan_switch_to_fiber(f, flags)` **紧贴**真实上下文切换。
+首版把 switch 放在 `cogo_ctx_jump` 的**调用者**里 → switch 后、jump 前还要穿过
+`cogo_ctx_jump` 自身的 `__tsan_func_entry`（编译器在新函数入口插入、以"已切到新
+fiber"的身份跑在**旧栈**上）→ TSan 栈界检查 SEGV（timer/spsc/sync 套件 exit 66、
+nested bug）。**修复 = switch 挪进 `cogo_ctx_jump` 内部、紧贴裸 asm `jump_fcontext`**
+（裸 asm 无插桩，边界干净）。scheduler.c 四个 jump 点统一走三参
+`cogo_ctx_jump(to, data, fiber)`；worker 用 `__tsan_get_current_fiber`（隐式 fiber），
+task 用 `__tsan_create_fiber`；TLS 构建退化为老两参内联。
+
+### llvm-21 TSan 自身缺陷（非 cogo 问题，已实证）
+`experiments/diag_uc|fc|fc2|fc3`（ucontext/fcontext：单线程、pthread、mutex+malloc
+混合）全 PASS；`diag_fc4`（纯 API 调用、4 workers 迁移）DEADLYSIGNAL——
+**TSan runtime 不支持 fiber 跨线程迁移**，最小 40 行复现。对策：TSan 构建在
+`cogo_scheduler_start` 内强制单 worker（多线程场景用普通构建覆盖，板上/全形态
+回归都在普通构建做）。
+
+### 修复后全量（TSan x86，TSAN_OPTIONS=detect_deadlocks=0）
+sched / sync / chan / spsc / timer / stress_cancel 全绿；sched 0 warning
+（spawn_thread UAF + 测试侧 token race 修复后，旧 exit=66/7 warns 消失）。
+
+### 顺带修复的真 bug
+1. `cogo_spawn_thread` heap-use-after-free：detach 线程 free(a) vs 主线程读
+   `a->id` → id/param 先读进局部变量再 free。
+2. smoke_sched 测试侧 s_tok4/s_tok6/s_tok7 非 atomic 跨线程读写 → 拆
+   `_Atomic uint64_t` 对（16B struct atomic 需要 libatomic，不引入）。
+3. smoke_sync 的 wg-cancel 节在 TSan 单 worker 下活锁（cancel+requeue 握手依赖
+   waiter 下次 resume 观察标志，单 worker 轮转可饿过 3s poll）→ TSan 下 SKIP
+   并注明覆盖来源（普通构建全绿 + experiments/diag_wg.c 单 worker 复现正确）。
+
+### 勿"简化"清单（新增）
+8. **TSan fiber switch 必须在 `cogo_ctx_jump` 内部紧贴裸 asm**——挪回调用者侧
+   （哪怕逻辑等价）就会重现 func_entry-on-old-stack SEGV。
+9. **`cogo_ctx_jump` 签名三参**（to, data, fiber）是 TSan 约束：switch 需要在
+   jump 前拿到 fiber 指针，不能退回两参内联。
+10. **TSan 构建强制单 worker 是 llvm-21 runtime 缺陷的对策**，不是 cogo 的限制；
+    升级带修复的 runtime 后可撤（先跑 experiments/diag_fc4 验证）。
+
+### 附：smoke_sync mixed 偶发卡死 = 测试协议竞态（已修）
+板上 run1（exit=124, FAIL line 211 mixed）+ x86 diag_mixed 2000 轮 ~2% 卡死。
+gdb 下不复现；插桩 sync.c 后抓到现场：**OS 线程抢先拿锁**（协程尚未被
+dispatch）→ OS 置 stage=2 → 协程后跑置 stage=1 **覆盖** → 协程
+`while(stage<2)` 永挂。**cogo_mutex 本身无恙**（handoff/cv 唤醒链全程正确）。
+修复 = os_side 等 stage>=1（协程持锁）才启动；mix_task 里永假的
+`while(stage<1)` 删除。修后：diag_mixed 2000 轮 ALL OK、smoke_sync x86
++ TSan 全绿。**教训：混合 OS/协程测试必须先确立"谁先持锁"，否则 stage
+握手会被抢跑打乱**。

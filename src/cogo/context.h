@@ -43,7 +43,41 @@ typedef void *cogo_fctx;
 cogo_fctx cogo_ctx_make(void *stack_top, size_t stack_size,
                         void (*fn)(cogo_transfer));
 
-cogo_transfer cogo_ctx_jump(cogo_fctx to, void *data);
+cogo_transfer cogo_ctx_jump(cogo_fctx to, void *data, void *tsan_fiber);
+
+/*
+ * ThreadSanitizer fiber integration.  A bare fcontext jump swaps stacks
+ * behind TSan's back: its shadow-stack unwinder walks frame pointers, and
+ * across a jump that chain runs from the coroutine stack onto - or past -
+ * the OS-thread stack it knows nothing about, dying inside StackDepot::Put
+ * ("nested bug in the same thread") as soon as any interceptor snapshots a
+ * stack in coroutine context (malloc / atomic tracking).  Announcing each
+ * switch lets TSan attribute post-jump frames to the destination fiber
+ * instead of trying to walk there.
+ *
+ * The handle MUST come from cogo_tsan_fiber_new() - a raw stack pointer
+ * crashes TSan's trace part switching.  With no -fsanitize=thread these
+ * are no-ops and the scheduler-side calls compile away (zero cost).
+ */
+#if defined(__SANITIZE_THREAD__)
+#  define COGO_TSAN 1
+#elif defined(__clang__) && defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define COGO_TSAN 1
+#  endif
+#endif
+
+#if defined(COGO_TSAN)
+void *cogo_tsan_fiber_new(void);
+void  cogo_tsan_fiber_free(void *fiber);
+void *cogo_tsan_fiber_current(void);
+void  cogo_tsan_switch(void *fiber);
+#else
+#  define cogo_tsan_fiber_new()     ((void *)0)
+#  define cogo_tsan_fiber_free(f)   ((void)(f))
+#  define cogo_tsan_fiber_current() ((void *)0)
+#  define cogo_tsan_switch(f)       ((void)(f))
+#endif
 
 #ifdef __cplusplus
 }

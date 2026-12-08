@@ -77,6 +77,15 @@ struct cogo_task {
     cogo_id        id;
     uint64_t       epoch;         /* bumped on DONE and cancel-of-wait    */
 
+#if defined(COGO_TSAN)
+    void          *tsan_fiber;    /* TSan fiber handle (context.h);       */
+                                  /* created with the task, destroyed     */
+                                  /* with it. NULL outside -fsanitize=thread */
+#define COGO_TSAN_FIBER_OF(t) ((t)->tsan_fiber)
+#else
+#define COGO_TSAN_FIBER_OF(t) ((void *)0)
+#endif
+
     _Atomic uint64_t yield_count;
     _Atomic int    canceled;
 

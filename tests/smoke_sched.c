@@ -140,7 +140,9 @@ static void test_yield_pingpong(void)
 /* ---------------------------------------------------------------- */
 
 static atomic_int s_then_ran, s_after_then, s_w4_resumed;
-static cogo_suspend_token s_tok4;     /* published BEFORE suspend */
+static _Atomic uint64_t s_tok4_id, s_tok4_epoch; /* published BEFORE suspend */
+#define S_TOK4() ((cogo_suspend_token){atomic_load(&s_tok4_id), \
+                                       atomic_load(&s_tok4_epoch)})
 static cogo_suspend_token s_tok4_ret; /* what suspend() returned */
 
 static cogo_result w4_task(void *ctx)
@@ -148,8 +150,8 @@ static cogo_result w4_task(void *ctx)
     (void)ctx;
     /* protocol step 1: publish where the notifier finds it. A live,
      * never-canceled task's epoch is 0 (it moves only on cancel/DONE). */
-    s_tok4.task_id = cogo_current_task_id();
-    s_tok4.epoch = 0;
+    atomic_store(&s_tok4_id, cogo_current_task_id());
+    atomic_store(&s_tok4_epoch, 0);
     s_tok4_ret = cogo_suspend(); /* protocol step 2 */
     /* `then` must have run before we continue */
     atomic_store(&s_after_then, atomic_load(&s_then_ran));
@@ -166,10 +168,10 @@ static cogo_result w4_then(void *ctx) { atomic_store(&s_then_ran, *(int *)ctx);
 static void *w4_thread(void *arg)
 {
     (void)arg;
-    CHECK(POLL_UNTIL(s_tok4.task_id != 0, 2000), "waker saw token");
+    CHECK(POLL_UNTIL(atomic_load(&s_tok4_id) != 0, 2000), "waker saw token");
     int magic = 7;
     atomic_store(&s_w4_resumed,
-                 cogo_wakeup(s_tok4, w4_then, &magic));
+                 cogo_wakeup(S_TOK4(), w4_then, &magic));
     return NULL;
 }
 
@@ -179,7 +181,8 @@ static void test_suspend_wake_thread(void)
     atomic_store(&s_then_ran, 0);
     atomic_store(&s_after_then, 0);
     atomic_store(&s_w4_resumed, 0);
-    memset(&s_tok4, 0, sizeof s_tok4);
+    atomic_store(&s_tok4_id, 0);
+    atomic_store(&s_tok4_epoch, 0);
     memset(&s_tok4_ret, 0, sizeof s_tok4_ret);
 
     cogo_go(w4_task, NULL);
@@ -190,12 +193,13 @@ static void test_suspend_wake_thread(void)
     CHECK(POLL_UNTIL(atomic_load(&s_after_then) != 0, 2000),
           "woken coroutine resumed");
     CHECK(atomic_load(&s_w4_resumed) == 1, "wakeup returned 1");
-    CHECK(s_tok4_ret.task_id == s_tok4.task_id && s_tok4_ret.epoch == 0,
+    cogo_suspend_token tok4 = S_TOK4();
+    CHECK(s_tok4_ret.task_id == tok4.task_id && s_tok4_ret.epoch == 0,
           "suspend() returned the published token");
     CHECK(atomic_load(&s_then_ran) == 7, "then() ran with its ctx");
     CHECK(atomic_load(&s_after_then) == 7, "then ran BEFORE coroutine body");
     /* second wakeup on the already-running token must fail */
-    CHECK(cogo_wakeup(s_tok4, NULL, NULL) == 0,
+    CHECK(cogo_wakeup(S_TOK4(), NULL, NULL) == 0,
           "second wakeup returns 0");
 }
 
@@ -246,15 +250,17 @@ static void test_suspend_wake_coroutine(void)
 /* ---------------------------------------------------------------- */
 
 #define RACE_ROUNDS 5000
-static cogo_suspend_token s_tok6;
+static _Atomic uint64_t s_tok6_id, s_tok6_epoch;
+#define S_TOK6() ((cogo_suspend_token){atomic_load(&s_tok6_id), \
+                                       atomic_load(&s_tok6_epoch)})
 static atomic_llong s_race_round, s_race_woken;
 
 static cogo_result race_task(void *ctx)
 {
     (void)ctx;
     for (int i = 0; i < RACE_ROUNDS; i++) {
-        s_tok6.task_id = cogo_current_task_id();
-        s_tok6.epoch = 0; /* live, never canceled: epoch stays 0 */
+        atomic_store(&s_tok6_id, cogo_current_task_id());
+        atomic_store(&s_tok6_epoch, 0); /* live, never canceled: epoch stays 0 */
         cogo_suspend();
         atomic_fetch_add(&s_race_round, 1);
     }
@@ -268,7 +274,7 @@ static void *race_waker(void *arg)
     (void)arg;
     long long seen = 0;
     while (atomic_load(&s_race_round) < RACE_ROUNDS) {
-        cogo_suspend_token t = s_tok6; /* id/epoch stable while alive;
+        cogo_suspend_token t = S_TOK6(); /* id/epoch stable while alive;
                                           a torn read just fails once */
         if (t.task_id != 0) {
             if (cogo_wakeup(t, NULL, NULL)) {
@@ -301,13 +307,15 @@ static void test_wakeup_race(void)
 /* ---------------------------------------------------------------- */
 
 static atomic_int s_parked_observed, s_parked_canceled;
-static cogo_suspend_token s_tok7;
+static _Atomic uint64_t s_tok7_id, s_tok7_epoch;
+#define S_TOK7() ((cogo_suspend_token){atomic_load(&s_tok7_id), \
+                                       atomic_load(&s_tok7_epoch)})
 
 static cogo_result parked_task(void *ctx)
 {
     (void)ctx;
-    s_tok7.task_id = cogo_current_task_id();
-    s_tok7.epoch = 0;
+    atomic_store(&s_tok7_id, cogo_current_task_id());
+    atomic_store(&s_tok7_epoch, 0);
     cogo_suspend();
     atomic_store(&s_parked_observed, 1);
     atomic_store(&s_parked_canceled, cogo_task_canceled());
@@ -320,11 +328,12 @@ static void test_cancel_parked(void)
 {
     atomic_store(&s_parked_observed, 0);
     atomic_store(&s_parked_canceled, 0);
-    memset(&s_tok7, 0, sizeof s_tok7);
+    atomic_store(&s_tok7_id, 0);
+    atomic_store(&s_tok7_epoch, 0);
 
     cogo_id id = cogo_go(parked_task, NULL);
     msleep(20); /* let it park for real */
-    CHECK(cogo_token_is_valid(s_tok7), "token valid while parked");
+    CHECK(cogo_token_is_valid(S_TOK7()), "token valid while parked");
     CHECK(cogo_task_cancel(id) == COGO_OK, "cancel PARKED returns OK");
     CHECK(POLL_UNTIL(atomic_load(&s_parked_observed), 2000),
           "canceled parked task resumed");

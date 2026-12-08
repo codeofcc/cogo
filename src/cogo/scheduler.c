@@ -50,6 +50,17 @@ static size_t g_reg_count = 0;                    /* g_lock */
  * tls_err are still TLS-based; same hazard class, migrate eventually. */
 static COGO_THREAD_LOCAL cogo_task      *tls_task = NULL;
 static COGO_THREAD_LOCAL cogo_scheduler *tls_sched = NULL;
+#if defined(COGO_TSAN)
+/* This worker's own TSan fiber handle.  Adopted on thread entry via
+ * cogo_tsan_fiber_current() (the OS thread's implicit fiber): lock/alloc
+ * metadata for the worker's own execution stays in one fiber this way.
+ * Lives in TLS because every jump-back runs on the worker that owns it
+ * (same-thread read, never crosses jumps). */
+static COGO_THREAD_LOCAL void *tls_worker_fiber = NULL;
+#else
+/* Keeps the 4 cogo_ctx_jump call sites uniform; TSan jumps through it. */
+#define tls_worker_fiber ((void *)0)
+#endif
 
 static COGO_THREAD_LOCAL char tls_err[160];
 
@@ -231,7 +242,7 @@ static void task_tramp(cogo_transfer t)
     }
 
     /* one-way exit; the worker that receives this frees us */
-    cogo_ctx_jump(self->back, self);
+    cogo_ctx_jump(self->back, self, tls_worker_fiber);
     /* unreachable */
 }
 
@@ -242,6 +253,14 @@ static void task_tramp(cogo_transfer t)
 static void *worker_main(void *arg)
 {
     cogo_scheduler *s = arg;
+#if defined(COGO_TSAN)
+    /* Adopt THIS OS stack's implicit fiber as the jump-back target.
+     * Lock/alloc metadata for the worker's own execution is recorded in
+     * that fiber by TSan already, so returning to it stays consistent;
+     * creating a fresh fiber here instead would fork the worker's
+     * metadata across two fibers. */
+    tls_worker_fiber = cogo_tsan_fiber_current();
+#endif
 
     for (;;) {
         pthread_mutex_lock(&cogo_g_lock);
@@ -277,7 +296,7 @@ static void *worker_main(void *arg)
             then_fn(then_ctx);
         }
 
-        cogo_transfer t = cogo_ctx_jump(h, T);
+        cogo_transfer t = cogo_ctx_jump(h, T, COGO_TSAN_FIBER_OF(T));
 
         /* back from the task: parked, yielded, or finished */
         pthread_mutex_lock(&cogo_g_lock);
@@ -285,6 +304,9 @@ static void *worker_main(void *arg)
         tls_sched = NULL;
 
         if (T->state == COGO_TASK_DONE) {
+#if defined(COGO_TSAN)
+            cogo_tsan_fiber_free(T->tsan_fiber);
+#endif
             free(T->stack);
             free(T);
         } else {
@@ -302,6 +324,8 @@ static void *worker_main(void *arg)
         }
         pthread_mutex_unlock(&cogo_g_lock);
     }
+    /* tls_worker_fiber is the implicit fiber of this OS thread - TSan
+     * owns its lifetime; nothing to free here. */
     return NULL;
 }
 
@@ -363,6 +387,21 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
     if (max_threads == 0) {
         max_threads = min_threads;
     }
+#if defined(COGO_TSAN)
+    /*
+     * TSan build: force a single worker.  llvm-21's TSan fiber runtime
+     * SEGVs when a created fiber migrates between OS threads (pure-API
+     * repro: experiments/diag_fc4.c - create_fiber on main, switch from
+     * worker A, resume from worker B -> DEADLYSIGNAL inside TSan itself).
+     * Single-worker form (diag_fc2/fc3) is clean, so under TSan we run
+     * one worker and accept losing migration-coverage there; the plain
+     * builds keep the real pool.  Revisit when the runtime is fixed.
+     */
+    if (min_threads > 1) {
+        min_threads = 1;
+    }
+    max_threads = min_threads;
+#endif
     if (min_threads < 1 || max_threads < min_threads) {
         pthread_mutex_unlock(&cogo_g_lock);
         set_errf("scheduler_start: bad thread bounds (%d, %d)", min_threads,
@@ -527,13 +566,19 @@ static cogo_task *task_alloc_locked(cogo_scheduler *s, cogo_task_fn fn,
     t->state = COGO_TASK_READY;
     t->handle = cogo_ctx_make((char *)t->stack + stack_size, stack_size,
                               task_tramp);
-    if (t->handle) {
-    }
     if (!t->handle) {
         free(t->stack);
         free(t);
         return NULL;
     }
+#if defined(COGO_TSAN)
+    t->tsan_fiber = cogo_tsan_fiber_new();
+    if (!t->tsan_fiber) {
+        free(t->stack);
+        free(t);
+        return NULL;
+    }
+#endif
     return t;
 }
 
@@ -637,6 +682,7 @@ cogo_id cogo_spawn_thread(cogo_task_fn fn, void *ctx)
     a->fn = fn;
     a->ctx = ctx;
     a->id = atomic_fetch_add(&g_id_counter, 1) + 1;
+    cogo_id id = a->id; /* read BEFORE create: the detached thread frees a */
 
     pthread_t th;
     pthread_attr_t attr;
@@ -650,7 +696,7 @@ cogo_id cogo_spawn_thread(cogo_task_fn fn, void *ctx)
         return 0;
     }
     atomic_fetch_add(&g_stat_created, 1);
-    return a->id;
+    return id;
 }
 
 void cogo_task_stats(uint64_t *created, uint64_t *done, uint64_t *canceled)
@@ -765,6 +811,9 @@ cogo_result cogo_task_cancel(cogo_id task_id)
     pthread_mutex_unlock(&cogo_g_lock);
 
     if (to_free) {
+#if defined(COGO_TSAN)
+        cogo_tsan_fiber_free(to_free->tsan_fiber);
+#endif
         free(to_free->stack);
         free(to_free);
     }
@@ -794,7 +843,7 @@ cogo_result cogo_yield(void)
     pthread_mutex_unlock(&cogo_g_lock);
     atomic_fetch_add(&self->yield_count, 1);
 
-    cogo_transfer t = cogo_ctx_jump(self->back, self);
+    cogo_transfer t = cogo_ctx_jump(self->back, self, tls_worker_fiber);
     self->back = t.fctx;
     return COGO_OK;
 }
@@ -814,7 +863,7 @@ cogo_suspend_token cogo_suspend(void)
     pthread_mutex_unlock(&cogo_g_lock);
     atomic_fetch_add(&self->yield_count, 1);
 
-    cogo_transfer t = cogo_ctx_jump(self->back, self);
+    cogo_transfer t = cogo_ctx_jump(self->back, self, tls_worker_fiber);
     self->back = t.fctx;
     return tok;
 }
