@@ -848,7 +848,11 @@ int cogo_wakeup(cogo_suspend_token token, cogo_task_fn then, void *then_ctx)
             }
             break;
         default:
-            /* READY (already resumed / never started), RUNNING, DONE */
+            /* READY (already queued - it will run and reconcile its own
+             * state), RUNNING (body executing on some worker; the public
+             * one-shot contract says an unread wakeup is dropped), DONE
+             * (dead; reg cleanup owns it). Internal emitters that need a
+             * guaranteed delivery use cogo_wakeup_now() instead. */
             break;
         }
     }
@@ -887,6 +891,50 @@ int cogo_token_is_valid(cogo_suspend_token token)
     return valid;
 }
 
+/* Internal guaranteed-delivery wake, used by the sync primitives.
+ *
+ * Differs from the public cogo_wakeup in the pre-suspend window: a
+ * notification that arrives while the target is RUNNING (body executing
+ * on some worker, not yet suspended) leaves wake_flag set, so the
+ * worker settle path requeues the task instead of parking it. Without
+ * this, a mutex handoff that lands between a waiter's enqueue and its
+ * suspend would drop the grant: the waiter would then queue a second
+ * node behind a lock recorded as its own and sleep forever. */
+int cogo_wakeup_now(cogo_suspend_token token)
+{
+    if (token.task_id == 0) {
+        return 0;
+    }
+    int resumed = 0;
+    pthread_mutex_lock(&cogo_g_lock);
+    cogo_task *T = reg_find_locked(token.task_id);
+    if (T && T->epoch == token.epoch) {
+        switch (T->state) {
+        case COGO_TASK_PARKED:
+            T->state = COGO_TASK_READY;
+            T->wake_flag = 1;
+            queue_push_locked(T->sched, T);
+            cogo_sched_signal(T->sched);
+            resumed = 1;
+            break;
+        case COGO_TASK_SUSPENDING:
+        case COGO_TASK_RUNNING:
+            /* settle (SUSPENDING) or the next jump back (RUNNING) sees
+             * wake_flag and requeues; RUNNING also covers the window
+             * before the target first suspends. */
+            T->wake_flag = 1;
+            resumed = 1;
+            break;
+        default:
+            /* READY: already in the run queue, nothing to deliver.
+             * DONE: dead; reg cleanup owns it. */
+            break;
+        }
+    }
+    pthread_mutex_unlock(&cogo_g_lock);
+    return resumed;
+}
+
 /* ------------------------------------------------------------------ */
 /* misc public                                                         */
 /* ------------------------------------------------------------------ */
@@ -909,6 +957,23 @@ cogo_us cogo_now_us(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (cogo_us)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+int cogo_in_coroutine(void)
+{
+    return tls_task != NULL;
+}
+
+cogo_suspend_token cogo_self_token(void)
+{
+    cogo_suspend_token t = {0, 0};
+    pthread_mutex_lock(&cogo_g_lock);
+    if (tls_task) {
+        t.task_id = tls_task->id;
+        t.epoch = tls_task->epoch;
+    }
+    pthread_mutex_unlock(&cogo_g_lock);
+    return t;
 }
 
 int cogo_version(void)

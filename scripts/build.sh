@@ -11,7 +11,7 @@ MODE="${1:-x86}"
 BENCH="${2:-}"
 mkdir -p build
 
-CORE_SRC="src/cogo/context.c src/cogo/scheduler.c"
+CORE_SRC="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c"
 
 if [ "$MODE" = "x86" ]; then
     CC=clang
@@ -24,6 +24,11 @@ if [ "$MODE" = "x86" ]; then
     echo "built: build/smoke_sched"
     $CC "${COMMON[@]}" -o build/stress_cancel tests/stress_cancel.c $CORE_SRC
     echo "built: build/stress_cancel"
+    $CC "${COMMON[@]}" -o build/smoke_sync tests/smoke_sync.c $CORE_SRC
+    echo "built: build/smoke_sync"
+    $CC "${COMMON[@]}" -o build/diag_gdb tests/diag_gdb.c $CORE_SRC
+    $CC "${COMMON[@]}" -o build/diag_noyield tests/diag_noyield.c $CORE_SRC
+    echo "built: diag_gdb + diag_noyield (W>=4; gdb/ptrace-free sync diagnostics)"
     if [ "$BENCH" = "bench" ]; then
         $CC "${COMMON[@]}" -o build/bench_switch tests/bench_switch.c $CORE_SRC
         echo "built: build/bench_switch"

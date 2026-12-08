@@ -101,3 +101,58 @@
 - 板上并发 TLS 版直接段错误——"TLS 更快"无从测起。
 - cogo 内部锁（queue/registry mutex）在 w≥2 时主导成本（板上 w2 self-yield ~1.5µs），
   与 back 访问路径无关，两版同一套锁。
+
+## 2026-12-08 — milestone 3: sync 原语层（mutex/cond/waitgroup/once）✅ 双端全绿
+
+### 交付
+- `src/cogo/sync.c`（~1,070 行）+ `include/cogo/sync.h` 契约：cogo_mutex（含 try_lock/is_locked/
+  init/destroy）、cogo_cond（notify_one/all + 谓词自旋靠调用方）、cogo_waitgroup（add/done/count/
+  wait）、cogo_once（run）。全部 [ANY] 双路径：协程 park（suspend/wakeup + token），OS 线程直接
+  pthread 阻塞。deadline 变体一律 EUNSUPPORTED。
+- blob 懒初始化：64B blob 放不下 pthread 原语 → impl 惰性堆分配，slot 原子 uint64 三态
+  （0=空 / SLOT_BUSY=初始化中 / 其他=impl 指针）。zero-blob 静态初始化开箱即用。
+- 三条设计不变量（勿"简化"）：
+  1. 等待节点放等待协程自身栈上——cancel() requeue parked 协程使其必然 RESUME，被恢复 waiter
+     总是自摘节点（单写者移除），容忍已被摘除；
+  2. publish-before-suspend：节点先入队（持 cogo_self_token() 的 {task_id,epoch}）再
+     cogo_suspend()，通知者不可能漏；
+  3. unlock handoff：peek FIFO 头 → 标 node->granted → requeue owner。
+- 新内部 helper：`cogo_in_coroutine()`、`cogo_self_token()`、`cogo_wakeup_now()`（见下）。
+
+### 核心竞态：handoff 预投递丢失（W=4 死锁，板上形态同源）
+- **现象**：diag_mutex W=1 过、W=4 挂死 `counter=30 (want 100) is_locked=1`（7/8 复现率）。
+- **根因**：unlock handoff = 持 g_lock 记 owner=target、摘 granted node、requeue、释放锁、调
+  cogo_wakeup。若 target 刚被 worker pop（RUNNING，还没执行到 suspend 置 SUSPENDING），wakeup
+  走 default 分支**被吞** → 授予已记 target 名下但 target 看不到 → target 重排队等**自己**释放
+  → 死锁。插桩证据：`pop=3, wk_default=1`（wakeup 在 pop 之后、suspend 之前到达）。
+- **修复 = 两半**：
+  1. 新内部函数 **cogo_wakeup_now()**（scheduler.c）：对 RUNNING/SUSPENDING 置 wake_flag=1，
+     worker settle 路径必 requeue；PARKED 直接入队；READY/DONE 无操作。公开 **cogo_wakeup 保持
+     one-shot 老语义**（RUNNING/READY 吞掉返 0）——smoke_sched "exactly once" 测试锁定该语义，
+     两种投递严格分层（sync 通知点全部用 wakeup_now，用户 API 不变）。
+  2. cogo_mutex_lock 快路径加 owner==self 检查：handoff 预授予窗口（unlock 已把锁记在本协程
+     头上而本协程还 RUNNING）直接 COGO_OK，不重排队。非递归 mutex 只能经此窗口观察到
+     owner==self，非重入语义破坏。
+- **诊断配方（固化）**：容器 gdb/ptrace 全禁 → 进程内原子计数插桩（cogo_dbg[32] + dump，TEMP
+  提交前删净）是唯一可靠手段；fprintf 节奏打印会改变时序掩盖竞态（Heisenbug，5/50 轮均不触发
+  实证）；先二分（diag_noyield：不持锁 yield 也卡死 → 排除"持锁 yield"）再插桩，一轮锁定。
+- 修复②次生 bug（本轮真修）：cond_wait 恢复路径无条件 `nwait--`，notify 已减过 → 双减残留；
+  改为仅 swait_unlink 成功时减。once BUSY 分支在 g_lock 区间内调 cogo_self_token()（其内部又
+  lock g_lock，非递归 → 同线程死锁）；token 提到 g_lock 外先取。
+
+### 测试
+- `tests/smoke_sync.c` 599 行 14 节：zero-blob 免初始化 / try_lock / 外者 unlock EPERM /
+  6 协程争用 FIFO handoff / OS 线程+协程混用 / handoff-to-canceled 归还 / cond 生产者消费者 +
+  虚假唤醒谓词环 / notify 计数 / waitgroup 全 API + 负 delta EINVAL / wg wait canceled /
+  once 跨协程+OS 线程恰一次 / once 自死锁检测(EINTERNAL) / deadline EUNSUPPORTED /
+  init-destroy 生命周期 / 公平性 / stats+shutdown。
+- **x86**：smoke_sync 14/14 ×10 轮稳；smoke_sched ×10 稳（wakeup 分层后 exactly-once 回归过）；
+  smoke_ctx、stress_cancel 绿；diag_gdb W=4 ×10 绿。
+- **板上（aarch64 静态）**：smoke_sync 14/14 全绿（747ms）；diag_gdb W=4 ×10 全绿。
+- `tests/diag_gdb.c`（卡死 2s 自 dump）与 `tests/diag_noyield.c`（二分：锁外 yield）保留入仓并
+  进 build.sh；diag_mutex/hang/verbose 三个中间版删除。
+
+### 遗留
+- tls_task/tls_sched/tls_err 仍在 TLS（scheduler.c 注释标 TODO）——与 back 同源隐患
+  （编译器无关），迁移待做。
+- 下一 milestone：chan → spsc → sleep/timer → hook 表。

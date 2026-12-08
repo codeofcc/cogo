@@ -109,6 +109,16 @@ struct cogo_scheduler {
 extern pthread_mutex_t cogo_g_lock;
 void cogo_sched_signal(cogo_scheduler *s);   /* g_lock held */
 
+/* internal helpers for the sync layer (src/cogo/sync.c) */
+int cogo_in_coroutine(void);              /* nonzero iff running as a coroutine */
+cogo_suspend_token cogo_self_token(void); /* g_lock-guarded snapshot of {id,epoch} */
+
+/* guaranteed-delivery wake for sync primitives: unlike the public
+ * cogo_wakeup, a notification landing while the target is still RUNNING
+ * (pre-suspend window) leaves wake_flag set so the worker settle path
+ * requeues it - a handoff must never be dropped. */
+int cogo_wakeup_now(cogo_suspend_token token);
+
 void cogo_fault_report(cogo_id id, cogo_result code, const char *name);
 void cogo_set_last_error(const char *msg);
 
