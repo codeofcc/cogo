@@ -1,0 +1,1026 @@
+/*
+ * cogo/scheduler.c - coroutines, scheduler threads, suspend/wakeup.
+ *
+ * v0.1 scope and deliberate limits (see NOTES.md):
+ *   - one global lock; per-scheduler condvars
+ *   - fixed thread pool at min_threads (max > min accepted, growth is v0.2)
+ *   - suspend_until/for and sleep_* arrive with the timer module
+ *   - created schedulers are never freed (the public API has no destroy)
+ */
+#include "internal.h"
+
+#include <stdatomic.h>
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ------------------------------------------------------------------ */
+/* globals                                                             */
+/* ------------------------------------------------------------------ */
+
+pthread_mutex_t cogo_g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+enum { LIB_UNINIT = 0, LIB_READY, LIB_SHUTDOWN };
+static int g_lib_state = LIB_UNINIT;              /* g_lock */
+static int g_any_started = 0;                     /* g_lock */
+static cogo_options g_options;                    /* g_lock */
+static int g_options_set = 0;                     /* g_lock */
+
+static cogo_scheduler g_default_sched;            /* static, never freed */
+
+static _Atomic uint64_t g_id_counter = 0;         /* ids start at 1 */
+static _Atomic uint64_t g_stat_created = 0, g_stat_done = 0, g_stat_canceled = 0;
+
+/* id -> task registry: chained hash, g_lock held. A task unregisters when
+ * its TCB is about to be freed; wakeup() only ever dereferences a task it
+ * found here, under g_lock, so a freed task can never be reached. */
+static cogo_task **g_reg_buckets;                 /* g_lock */
+static size_t g_reg_cap = 0;                      /* g_lock */
+static size_t g_reg_count = 0;                    /* g_lock */
+
+/* per-thread coroutine state. tls_back is the resume context of the worker
+ * currently carrying this coroutine; it is seeded by the trampoline from
+ * the bootstrap transfer (never read before written - the libgo fork trap)
+ * and refreshed from every subsequent transfer. */
+static COGO_THREAD_LOCAL cogo_task      *tls_task = NULL;
+static COGO_THREAD_LOCAL cogo_scheduler *tls_sched = NULL;
+
+static COGO_THREAD_LOCAL char tls_err[160];
+
+void cogo_set_last_error(const char *msg)
+{
+    snprintf(tls_err, sizeof tls_err, "%s", msg);
+}
+
+static void set_errf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tls_err, sizeof tls_err, fmt, ap);
+    va_end(ap);
+}
+
+static void lazy_init_locked(void)
+{
+    if (g_lib_state == LIB_UNINIT) {
+        cogo_options_init(&g_options);
+        g_lib_state = LIB_READY;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* registry                                                            */
+/* ------------------------------------------------------------------ */
+
+static size_t reg_hash(cogo_id id, size_t cap)
+{
+    return (size_t)((id * 2654435761u) & (cap - 1));
+}
+
+static void reg_grow_locked(void)
+{
+    size_t new_cap = g_reg_cap ? g_reg_cap * 4 : 256;
+    cogo_task **nb = calloc(new_cap, sizeof *nb);
+    if (!nb) {
+        return; /* keep the old table; chaining just gets longer */
+    }
+    for (size_t i = 0; i < g_reg_cap; i++) {
+        cogo_task *t = g_reg_buckets[i];
+        while (t) {
+            cogo_task *next = t->reg_next;
+            size_t h = reg_hash(t->id, new_cap);
+            t->reg_next = nb[h];
+            nb[h] = t;
+            t = next;
+        }
+    }
+    free(g_reg_buckets);
+    g_reg_buckets = nb;
+    g_reg_cap = new_cap;
+}
+
+static void reg_insert_locked(cogo_task *t)
+{
+    if (g_reg_count + 1 > g_reg_cap * 2) {
+        reg_grow_locked();
+    }
+    size_t h = reg_hash(t->id, g_reg_cap);
+    t->reg_next = g_reg_buckets[h];
+    g_reg_buckets[h] = t;
+    g_reg_count++;
+}
+
+static cogo_task *reg_find_locked(cogo_id id)
+{
+    if (!g_reg_cap) {
+        return NULL;
+    }
+    cogo_task *t = g_reg_buckets[reg_hash(id, g_reg_cap)];
+    while (t && t->id != id) {
+        t = t->reg_next;
+    }
+    return t;
+}
+
+static void reg_remove_locked(cogo_task *t)
+{
+    if (!g_reg_cap) {
+        return;
+    }
+    cogo_task **pp = &g_reg_buckets[reg_hash(t->id, g_reg_cap)];
+    while (*pp && *pp != t) {
+        pp = &(*pp)->reg_next;
+    }
+    if (*pp) {
+        *pp = t->reg_next;
+        g_reg_count--;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* run queue (g_lock held)                                             */
+/* ------------------------------------------------------------------ */
+
+void cogo_sched_signal(cogo_scheduler *s)
+{
+    pthread_cond_signal(&s->cv);
+}
+
+static void queue_push_locked(cogo_scheduler *s, cogo_task *t)
+{
+    t->qnext = NULL;
+    if (s->qtail) {
+        s->qtail->qnext = t;
+    } else {
+        s->qhead = t;
+    }
+    s->qtail = t;
+}
+
+static cogo_task *queue_pop_locked(cogo_scheduler *s)
+{
+    cogo_task *t = s->qhead;
+    if (!t) {
+        return NULL;
+    }
+    s->qhead = t->qnext;
+    if (!s->qhead) {
+        s->qtail = NULL;
+    }
+    t->qnext = NULL;
+    return t;
+}
+
+/* ------------------------------------------------------------------ */
+/* faults                                                              */
+/* ------------------------------------------------------------------ */
+
+void cogo_fault_report(cogo_id id, cogo_result code, const char *name)
+{
+    cogo_options o;
+    pthread_mutex_lock(&cogo_g_lock);
+    o = g_options;
+    pthread_mutex_unlock(&cogo_g_lock);
+
+    switch (o.fault_policy) {
+    case COGO_FAULT_LOG:
+        fprintf(o.debug_output ? o.debug_output : stderr,
+                "cogo: task %llu%s%s fault: %s\n",
+                (unsigned long long)id, name ? " (" : "", name ? name : "",
+                cogo_strerror(code));
+        break;
+    case COGO_FAULT_HOOK:
+        if (o.fault_hook) {
+            o.fault_hook(id, code, NULL, o.fault_hook_ctx);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* task trampoline                                                     */
+/* ------------------------------------------------------------------ */
+
+static void task_tramp(cogo_transfer t)
+{
+    cogo_task *self = t.data;
+
+    self->back = t.fctx;    /* seeded from the bridge transfer */
+    tls_task = self;
+    tls_sched = self->sched;
+
+    cogo_result r = self->fn(self->ctx);
+
+    pthread_mutex_lock(&cogo_g_lock);
+    self->state = COGO_TASK_DONE;
+    self->epoch++;
+    reg_remove_locked(self);
+    self->sched->live--;
+    pthread_mutex_unlock(&cogo_g_lock);
+
+    if (r != COGO_OK) {
+        cogo_fault_report(self->id, r, self->name);
+    }
+
+    /* one-way exit; the worker that receives this frees us */
+    cogo_ctx_jump(self->back, self);
+    /* unreachable */
+}
+
+/* ------------------------------------------------------------------ */
+/* worker threads                                                      */
+/* ------------------------------------------------------------------ */
+
+static void *worker_main(void *arg)
+{
+    cogo_scheduler *s = arg;
+
+    for (;;) {
+        pthread_mutex_lock(&cogo_g_lock);
+        while (!s->qhead && s->state != COGO_SCHED_STOPPED) {
+            pthread_cond_wait(&s->cv, &cogo_g_lock);
+        }
+        if (s->state == COGO_SCHED_STOPPED && !s->qhead) {
+            pthread_mutex_unlock(&cogo_g_lock);
+            break; /* stopped and drained */
+        }
+        cogo_task *T = queue_pop_locked(s);
+        if (!T) {
+            pthread_mutex_unlock(&cogo_g_lock);
+            continue;
+        }
+        T->state = COGO_TASK_RUNNING;
+        T->started = 1;
+
+        cogo_task_fn then_fn = T->then_fn;
+        void *then_ctx = T->then_ctx;
+        T->then_fn = NULL;
+        T->then_ctx = NULL;
+
+        tls_task = T;
+        tls_sched = T->sched;
+        cogo_fctx h = T->handle;
+
+        pthread_mutex_unlock(&cogo_g_lock);
+
+        /* `then` runs on the resuming thread, before the coroutine
+         * continues; it must not suspend (public contract). */
+        if (then_fn) {
+            then_fn(then_ctx);
+        }
+
+        cogo_transfer t = cogo_ctx_jump(h, T);
+
+        /* back from the task: parked, yielded, or finished */
+        pthread_mutex_lock(&cogo_g_lock);
+        tls_task = NULL;
+        tls_sched = NULL;
+
+        if (T->state == COGO_TASK_DONE) {
+            free(T->stack);
+            free(T);
+        } else {
+            T->handle = t.fctx; /* the only place a handle is written */
+            /* a canceled task must resume so its waiter can observe it */
+            if (T->requeue_hint || T->wake_flag || T->canceled) {
+                T->requeue_hint = 0;
+                T->wake_flag = 0;
+                T->state = COGO_TASK_READY;
+                queue_push_locked(s, T);
+                cogo_sched_signal(s);
+            } else {
+                T->state = COGO_TASK_PARKED;
+            }
+        }
+        pthread_mutex_unlock(&cogo_g_lock);
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* lifecycle                                                           */
+/* ------------------------------------------------------------------ */
+
+static int cores_online(void)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+}
+
+cogo_scheduler *cogo_default_scheduler(void)
+{
+    pthread_mutex_lock(&cogo_g_lock);
+    lazy_init_locked();
+    g_default_sched.is_default = 1;
+    pthread_mutex_unlock(&cogo_g_lock);
+    return &g_default_sched;
+}
+
+cogo_scheduler *cogo_scheduler_create(void)
+{
+    cogo_scheduler *s = calloc(1, sizeof *s);
+    if (!s) {
+        set_errf("scheduler_create: out of memory");
+        return NULL;
+    }
+    pthread_cond_init(&s->cv, NULL);
+    pthread_mutex_lock(&cogo_g_lock);
+    lazy_init_locked();
+    pthread_mutex_unlock(&cogo_g_lock);
+    return s;
+}
+
+cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
+                                 int max_threads)
+{
+    if (!s) {
+        set_errf("scheduler_start: NULL scheduler");
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&cogo_g_lock);
+    lazy_init_locked();
+    if (g_lib_state == LIB_SHUTDOWN) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("scheduler_start: library is shut down");
+        return COGO_EBADSTATE;
+    }
+    if (s->state != COGO_SCHED_CREATED) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("scheduler_start: scheduler already started or stopped");
+        return COGO_EBADSTATE;
+    }
+    if (min_threads == 0) {
+        min_threads = cores_online();
+    }
+    if (max_threads == 0) {
+        max_threads = min_threads;
+    }
+    if (min_threads < 1 || max_threads < min_threads) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("scheduler_start: bad thread bounds (%d, %d)", min_threads,
+                 max_threads);
+        return COGO_EINVAL;
+    }
+    if (min_threads > COGO_MAX_THREADS) {
+        min_threads = COGO_MAX_THREADS;
+    }
+    s->threads = calloc((size_t)min_threads, sizeof *s->threads);
+    if (!s->threads) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("scheduler_start: out of memory");
+        return COGO_ENOMEM;
+    }
+
+    int spawned = 0;
+    for (; spawned < min_threads; spawned++) {
+        if (pthread_create(&s->threads[spawned], NULL, worker_main, s) != 0) {
+            break;
+        }
+    }
+    if (spawned < min_threads) {
+        /* roll back: wake and join what we spawned, leave state CREATED so
+         * the caller may retry with a smaller bound */
+        s->nthreads = spawned;
+        pthread_cond_broadcast(&s->cv);
+        pthread_t *threads = s->threads;
+        s->threads = NULL;
+        pthread_mutex_unlock(&cogo_g_lock);
+        for (int i = 0; i < spawned; i++) {
+            pthread_join(threads[i], NULL);
+        }
+        free(threads);
+        set_errf("scheduler_start: pthread_create failed at %d", spawned);
+        return COGO_ERROR;
+    }
+
+    s->nthreads = min_threads;
+    s->max_threads = max_threads;
+    s->state = COGO_SCHED_RUNNING;
+    g_any_started = 1;
+    pthread_mutex_unlock(&cogo_g_lock);
+    return COGO_OK;
+}
+
+cogo_result cogo_start(int min_threads, int max_threads, int *cores_out)
+{
+    cogo_scheduler *s = cogo_default_scheduler();
+    if (cores_out) {
+        *cores_out = cores_online();
+    }
+    return cogo_scheduler_start(s, min_threads, max_threads);
+}
+
+cogo_result cogo_scheduler_stop(cogo_scheduler *s)
+{
+    if (!s) {
+        set_errf("scheduler_stop: NULL scheduler");
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&cogo_g_lock);
+    if (s->state == COGO_SCHED_STOPPED) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("scheduler_stop: already stopped");
+        return COGO_EBADSTATE;
+    }
+    s->state = COGO_SCHED_STOPPED;
+    pthread_cond_broadcast(&s->cv);
+    int n = s->nthreads;
+    pthread_t *threads = s->threads;
+    s->threads = NULL;
+    s->nthreads = 0;
+    pthread_mutex_unlock(&cogo_g_lock);
+
+    /* join outside the lock; workers drain remaining queued tasks and
+     * exit when the queue is empty (a coroutine parked forever keeps its
+     * worker - documented libgo caveat, unchanged here). */
+    for (int i = 0; i < n; i++) {
+        pthread_join(threads[i], NULL);
+    }
+    free(threads);
+    return COGO_OK;
+}
+
+int cogo_scheduler_is_running(cogo_scheduler *s)
+{
+    if (!s) {
+        s = &g_default_sched; /* NULL = the default scheduler */
+    }
+    pthread_mutex_lock(&cogo_g_lock);
+    int r = (s->state == COGO_SCHED_RUNNING);
+    pthread_mutex_unlock(&cogo_g_lock);
+    return r;
+}
+
+uint64_t cogo_scheduler_task_count(cogo_scheduler *s)
+{
+    if (!s) {
+        s = &g_default_sched; /* NULL = the default scheduler */
+    }
+    pthread_mutex_lock(&cogo_g_lock);
+    uint64_t n = s->live;
+    pthread_mutex_unlock(&cogo_g_lock);
+    return n;
+}
+
+int cogo_is_coroutine(void)
+{
+    return tls_task != NULL;
+}
+
+cogo_scheduler *cogo_current_scheduler(void)
+{
+    return tls_task ? tls_sched : NULL;
+}
+
+cogo_id cogo_current_task_id(void)
+{
+    return tls_task ? tls_task->id : 0;
+}
+
+uint64_t cogo_current_yield_count(void)
+{
+    return tls_task ? atomic_load(&tls_task->yield_count) : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* go / spawn_thread                                                   */
+/* ------------------------------------------------------------------ */
+
+static cogo_task *task_alloc_locked(cogo_scheduler *s, cogo_task_fn fn,
+                                    void *ctx, uint32_t stack_size,
+                                    const char *name)
+{
+    cogo_task *t = calloc(1, sizeof *t);
+    if (!t) {
+        return NULL;
+    }
+    if (stack_size == 0) {
+        stack_size = g_options.stack_size;
+    }
+    if (stack_size < 4096) {
+        free(t);
+        return NULL;
+    }
+    if (g_options.stack_malloc_fn) {
+        t->stack = g_options.stack_malloc_fn(stack_size);
+    } else {
+        t->stack = malloc(stack_size);
+    }
+    if (!t->stack) {
+        free(t);
+        return NULL;
+    }
+    t->stack_size = stack_size;
+    t->fn = fn;
+    t->ctx = ctx;
+    t->name = name;
+    t->sched = s;
+    t->id = atomic_fetch_add(&g_id_counter, 1) + 1;
+    t->state = COGO_TASK_READY;
+    t->handle = cogo_ctx_make((char *)t->stack + stack_size, stack_size,
+                              task_tramp);
+    if (t->handle) {
+    }
+    if (!t->handle) {
+        free(t->stack);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
+                       cogo_task_fn fn, void *ctx)
+{
+    if (!fn) {
+        set_errf("go: NULL function");
+        return 0;
+    }
+    uint32_t stack_size = 0;
+    const char *name = NULL;
+    if (opts) {
+        stack_size = opts->stack_size;
+        name = opts->name;
+        if (opts->scheduler) {
+            s = opts->scheduler;
+        }
+    }
+
+    pthread_mutex_lock(&cogo_g_lock);
+    lazy_init_locked();
+    if (g_lib_state == LIB_SHUTDOWN) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("go: library is shut down");
+        return 0;
+    }
+    if (!s) {
+        s = &g_default_sched;
+    }
+    if (s->state == COGO_SCHED_STOPPED) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("go: scheduler is stopped");
+        return 0;
+    }
+    cogo_task *t = task_alloc_locked(s, fn, ctx, stack_size, name);
+    if (!t) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("go: cannot allocate task (size %u)", stack_size);
+        return 0;
+    }
+    reg_insert_locked(t);
+    s->live++;
+    atomic_fetch_add(&g_stat_created, 1);
+    queue_push_locked(s, t);
+    if (s->state == COGO_SCHED_RUNNING) {
+        cogo_sched_signal(s);
+    }
+    cogo_id id = t->id;
+    pthread_mutex_unlock(&cogo_g_lock);
+    return id;
+}
+
+cogo_id cogo_go(cogo_task_fn fn, void *ctx)
+{
+    /* scheduler of the current coroutine, else the default scheduler */
+    return go_impl(tls_task ? tls_task->sched : NULL, NULL, fn, ctx);
+}
+
+cogo_id cogo_go_with(const cogo_go_opts *opts, cogo_task_fn fn, void *ctx)
+{
+    cogo_scheduler *s = NULL;
+    if (opts && opts->scheduler) {
+        s = opts->scheduler;
+    } else if (tls_task) {
+        s = tls_task->sched;
+    }
+    return go_impl(s, opts, fn, ctx);
+}
+
+typedef struct {
+    cogo_task_fn fn;
+    void *ctx;
+    cogo_id id;
+} thread_arg;
+
+static void *thread_main(void *p)
+{
+    thread_arg a = *(thread_arg *)p;
+    free(p);
+
+    cogo_result r = a.fn(a.ctx);
+    atomic_fetch_add(&g_stat_done, 1);
+    if (r != COGO_OK) {
+        cogo_fault_report(a.id, r, NULL);
+    }
+    return NULL;
+}
+
+cogo_id cogo_spawn_thread(cogo_task_fn fn, void *ctx)
+{
+    if (!fn) {
+        set_errf("spawn_thread: NULL function");
+        return 0;
+    }
+    thread_arg *a = malloc(sizeof *a);
+    if (!a) {
+        set_errf("spawn_thread: out of memory");
+        return 0;
+    }
+    a->fn = fn;
+    a->ctx = ctx;
+    a->id = atomic_fetch_add(&g_id_counter, 1) + 1;
+
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, thread_main, a);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        free(a);
+        set_errf("spawn_thread: pthread_create failed (%d)", rc);
+        return 0;
+    }
+    atomic_fetch_add(&g_stat_created, 1);
+    return a->id;
+}
+
+void cogo_task_stats(uint64_t *created, uint64_t *done, uint64_t *canceled)
+{
+    if (created) {
+        *created = atomic_load(&g_stat_created);
+    }
+    if (done) {
+        *done = atomic_load(&g_stat_done);
+    }
+    if (canceled) {
+        *canceled = atomic_load(&g_stat_canceled);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* cancel                                                              */
+/* ------------------------------------------------------------------ */
+
+cogo_result cogo_task_cancel(cogo_id task_id)
+{
+    if (task_id == 0) {
+        set_errf("task_cancel: bad id");
+        return COGO_ENOENT;
+    }
+    cogo_result r;
+    cogo_task *to_free = NULL;
+
+    pthread_mutex_lock(&cogo_g_lock);
+    cogo_task *T = reg_find_locked(task_id);
+    if (!T) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("task_cancel: no task %llu", (unsigned long long)task_id);
+        return COGO_ENOENT;
+    }
+    switch (T->state) {
+    case COGO_TASK_READY: {
+        if (T->wake_flag) {
+            /* held by a waker that is running `then` right now; it will
+             * be queued after and must run to observe the cancel */
+            T->canceled = 1;
+            T->epoch++;
+            atomic_fetch_add(&g_stat_canceled, 1);
+            r = COGO_OK;
+            break;
+        }
+        if (T->started) {
+            /* a YIELDED task sitting in the queue: it has a live stack
+             * parked mid-coroutine. Freeing it here would silently kill
+             * the coroutine before it can observe the cancel (the
+             * contract says cancellation wakes the coroutine). Leave it
+             * queued: the resume lands, cogo_task_canceled() turns 1,
+             * the body unwinds cooperatively. */
+            T->canceled = 1;
+            T->epoch++;
+            atomic_fetch_add(&g_stat_canceled, 1);
+            r = COGO_OK;
+            break;
+        }
+        /* queued, never started: it never runs again */
+        cogo_scheduler *s = T->sched;
+        cogo_task **pp = &s->qhead;
+        while (*pp && *pp != T) {
+            pp = &(*pp)->qnext;
+        }
+        if (*pp) {
+            *pp = T->qnext;
+            if (s->qtail == T) {
+                cogo_task *q = s->qhead;
+                s->qtail = NULL;
+                while (q) {
+                    s->qtail = q;
+                    q = q->qnext;
+                }
+            }
+        }
+        T->state = COGO_TASK_DONE;
+        T->epoch++;
+        T->canceled = 1;
+        reg_remove_locked(T);
+        s->live--;
+        atomic_fetch_add(&g_stat_canceled, 1);
+        to_free = T;
+        r = COGO_OK;
+        break;
+    }
+    case COGO_TASK_SUSPENDING:
+    case COGO_TASK_PARKED:
+        T->canceled = 1;
+        T->epoch++;
+        if (T->state == COGO_TASK_PARKED) {
+            T->state = COGO_TASK_READY;
+            queue_push_locked(T->sched, T);
+            cogo_sched_signal(T->sched);
+        }
+        /* SUSPENDING: the worker finishing the park requeues canceled
+         * tasks (worker checks T->canceled), so this always resumes. */
+        atomic_fetch_add(&g_stat_canceled, 1);
+        r = COGO_OK;
+        break;
+    case COGO_TASK_RUNNING:
+        T->canceled = 1;
+        atomic_fetch_add(&g_stat_canceled, 1);
+        r = COGO_OK; /* runs to completion; poll cogo_task_canceled() */
+        break;
+    default: /* DONE */
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("task_cancel: task %llu already finished",
+                 (unsigned long long)task_id);
+        return COGO_ENOENT;
+    }
+    pthread_mutex_unlock(&cogo_g_lock);
+
+    if (to_free) {
+        free(to_free->stack);
+        free(to_free);
+    }
+    return r;
+}
+
+int cogo_task_canceled(void)
+{
+    cogo_task *self = tls_task;
+    return self ? atomic_load_explicit(&self->canceled, memory_order_relaxed)
+                : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* yield / suspend / wakeup                                            */
+/* ------------------------------------------------------------------ */
+
+cogo_result cogo_yield(void)
+{
+    cogo_task *self = tls_task;
+    if (!self) {
+        return COGO_OK; /* no-op outside a coroutine */
+    }
+    pthread_mutex_lock(&cogo_g_lock);
+    self->state = COGO_TASK_SUSPENDING;
+    self->requeue_hint = 1;
+    pthread_mutex_unlock(&cogo_g_lock);
+    atomic_fetch_add(&self->yield_count, 1);
+
+    cogo_transfer t = cogo_ctx_jump(self->back, self);
+    self->back = t.fctx;
+    return COGO_OK;
+}
+
+cogo_suspend_token cogo_suspend(void)
+{
+    cogo_suspend_token tok = {0, 0};
+    cogo_task *self = tls_task;
+    if (!self) {
+        set_errf("suspend outside a coroutine");
+        return tok;
+    }
+    pthread_mutex_lock(&cogo_g_lock);
+    tok.task_id = self->id;
+    tok.epoch = self->epoch;
+    self->state = COGO_TASK_SUSPENDING;
+    pthread_mutex_unlock(&cogo_g_lock);
+    atomic_fetch_add(&self->yield_count, 1);
+
+    cogo_transfer t = cogo_ctx_jump(self->back, self);
+    self->back = t.fctx;
+    return tok;
+}
+
+int cogo_wakeup(cogo_suspend_token token, cogo_task_fn then, void *then_ctx)
+{
+    if (token.task_id == 0) {
+        return 0;
+    }
+    int resumed = 0, held = 0;
+    pthread_mutex_lock(&cogo_g_lock);
+    cogo_task *T = reg_find_locked(token.task_id);
+    if (T && T->epoch == token.epoch) {
+        switch (T->state) {
+        case COGO_TASK_PARKED:
+            /* hold the task out of the run queue while `then` runs on
+             * this (waking) thread, so the handoff lands strictly
+             * before the coroutine body continues */
+            T->state = COGO_TASK_READY;
+            T->wake_flag = 1;
+            held = 1;
+            resumed = 1;
+            break;
+        case COGO_TASK_SUSPENDING:
+            /* not fully parked yet: the worker finishing the park sees
+             * wake_flag and requeues instead of parking. One-shot: a
+             * second wakeup on the SAME suspension must return 0. */
+            if (!T->wake_flag) {
+                T->wake_flag = 1;
+                resumed = 1;
+            }
+            break;
+        default:
+            /* READY (already resumed / never started), RUNNING, DONE */
+            break;
+        }
+    }
+    pthread_mutex_unlock(&cogo_g_lock);
+
+    if (!resumed) {
+        return 0;
+    }
+    /* `then` runs on the resuming (waking) thread, before the coroutine
+     * continues; it must not suspend (public contract). */
+    if (then) {
+        then(then_ctx);
+    }
+    if (held) {
+        pthread_mutex_lock(&cogo_g_lock);
+        T->wake_flag = 0;
+        if (T->state == COGO_TASK_READY) {
+            /* still queued-for-run (cancel of a held task only marks it) */
+            queue_push_locked(T->sched, T);
+            cogo_sched_signal(T->sched);
+        }
+        pthread_mutex_unlock(&cogo_g_lock);
+    }
+    return 1;
+}
+
+int cogo_token_is_valid(cogo_suspend_token token)
+{
+    if (token.task_id == 0) {
+        return 0;
+    }
+    pthread_mutex_lock(&cogo_g_lock);
+    cogo_task *T = reg_find_locked(token.task_id);
+    int valid = (T && T->epoch == token.epoch);
+    pthread_mutex_unlock(&cogo_g_lock);
+    return valid;
+}
+
+/* ------------------------------------------------------------------ */
+/* misc public                                                         */
+/* ------------------------------------------------------------------ */
+
+cogo_result cogo_set_task_name(const char *name)
+{
+    cogo_task *self = tls_task;
+    if (!self) {
+        set_errf("set_task_name outside a coroutine");
+        return COGO_EPERM;
+    }
+    pthread_mutex_lock(&cogo_g_lock);
+    self->name = name;
+    pthread_mutex_unlock(&cogo_g_lock);
+    return COGO_OK;
+}
+
+cogo_us cogo_now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (cogo_us)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+int cogo_version(void)
+{
+    return COGO_VERSION;
+}
+
+cogo_result cogo_init(const cogo_options *opt)
+{
+    pthread_mutex_lock(&cogo_g_lock);
+    if (g_lib_state == LIB_SHUTDOWN) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("init: library is shut down");
+        return COGO_EBADSTATE;
+    }
+    if (opt) {
+        g_options = *opt;
+        g_options_set = 1;
+    } else if (!g_options_set) {
+        cogo_options_init(&g_options);
+    }
+    g_lib_state = LIB_READY;
+    pthread_mutex_unlock(&cogo_g_lock);
+    return COGO_OK;
+}
+
+cogo_result cogo_shutdown(void)
+{
+    cogo_scheduler *d = &g_default_sched;
+    pthread_mutex_lock(&cogo_g_lock);
+    if (g_lib_state == LIB_SHUTDOWN) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("shutdown: already shut down");
+        return COGO_EBADSTATE;
+    }
+    int needs_stop = (d->state != COGO_SCHED_STOPPED);
+    g_lib_state = LIB_SHUTDOWN;
+    pthread_mutex_unlock(&cogo_g_lock);
+
+    if (needs_stop) {
+        cogo_scheduler_stop(d);
+    }
+    return COGO_OK;
+}
+
+void cogo_options_init(cogo_options *opt)
+{
+    if (!opt) {
+        return;
+    }
+    memset(opt, 0, sizeof *opt);
+    opt->stack_size = COGO_OPT_DEFAULT_STACK_SIZE;
+    opt->cycle_timeout_us = COGO_OPT_DEFAULT_CYCLE_TIMEOUT_US;
+    opt->dispatcher_thread_cycle_us = COGO_OPT_DEFAULT_DISPATCHER_US;
+    opt->load_balance_rate = COGO_OPT_DEFAULT_LOAD_RATE;
+    opt->epoll_event_size = COGO_OPT_DEFAULT_EPOLL_EVENTS;
+    opt->fault_policy = COGO_FAULT_LOG;
+}
+
+cogo_result cogo_set_options(const cogo_options *opt)
+{
+    if (!opt) {
+        set_errf("set_options: NULL options");
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&cogo_g_lock);
+    if (g_lib_state == LIB_SHUTDOWN || g_any_started) {
+        pthread_mutex_unlock(&cogo_g_lock);
+        set_errf("set_options: too late (started or shut down)");
+        return COGO_EBADSTATE;
+    }
+    g_options = *opt;
+    g_options_set = 1;
+    if (g_lib_state == LIB_UNINIT) {
+        g_lib_state = LIB_READY;
+    }
+    pthread_mutex_unlock(&cogo_g_lock);
+    return COGO_OK;
+}
+
+cogo_result cogo_get_options(cogo_options *out)
+{
+    if (!out) {
+        set_errf("get_options: NULL out");
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&cogo_g_lock);
+    lazy_init_locked();
+    *out = g_options;
+    pthread_mutex_unlock(&cogo_g_lock);
+    return COGO_OK;
+}
+
+const char *cogo_strerror(cogo_result r)
+{
+    switch (r) {
+    case COGO_OK: return "ok";
+    case COGO_ERROR: return "internal error";
+    case COGO_EINVAL: return "invalid argument";
+    case COGO_EAGAIN: return "resource temporarily unavailable";
+    case COGO_EBUSY: return "resource busy";
+    case COGO_ECLOSED: return "closed";
+    case COGO_ETIMEDOUT: return "timed out";
+    case COGO_ECANCELED: return "canceled";
+    case COGO_ENOENT: return "no such task or handle";
+    case COGO_EPERM: return "operation not permitted in this context";
+    case COGO_ENOMEM: return "out of memory";
+    case COGO_EBADSTATE: return "object in a state that forbids this call";
+    case COGO_EUNSUPPORTED: return "not supported in this build";
+    case COGO_EINTERNAL: return "internal invariant broken (bug)";
+    default: return "unknown result code";
+    }
+}
+
+const char *cogo_last_error(void)
+{
+    return tls_err[0] ? tls_err : "no error";
+}

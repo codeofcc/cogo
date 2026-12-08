@@ -1,0 +1,103 @@
+/*
+ * cogo/internal.h - INTERNAL structures shared by library source files.
+ * Not installed, not part of any ABI.
+ *
+ * Locking model (v0.1): ONE global mutex g_lock guards every scheduler's
+ * run queue, every task's state, and the id registry. Each scheduler has
+ * its own condvar that its workers idle on. This is deliberately simple;
+ * the upgrade path (per-scheduler locks, lock-free queues) does not change
+ * any structure layout or the public API.
+ *
+ * Task state machine (all transitions under g_lock):
+ *
+ *   go()            worker pop        suspend()/yield()      wakeup()/cancel()
+ *   ----> READY ---------> RUNNING -----------------> SUSPENDING
+ *            ^  |                            (jump out; handle INVALID)
+ *            |  | body returns                     |
+ *            |  v                                  v  worker witnesses the
+ *            | DONE <-----------------  park: handle = t.fctx
+ *            |     (epoch++, free on     wake_flag? -> READY (requeued)
+ *            |      worker)              else    -> PARKED
+ *            |                                                     |
+ *            +---- cancel(READY): unlink, free                     |
+ *                  cancel(PARKED/SUSPENDING): canceled=1,          |
+ *                  epoch++, requeue (resumes seeing canceled) <----+
+ *
+ * handle is valid (safe to jump to) iff state is READY or PARKED.
+ * It is written exactly once per suspension, by the worker that received
+ * the jump-out - never by the suspending task itself.
+ */
+#ifndef COGO_INTERNAL_H
+#define COGO_INTERNAL_H
+
+#include <pthread.h>
+
+#include "context.h"
+#include "cogo/cogo.h"
+
+#define COGO_MAX_THREADS 256
+
+enum cogo_task_state {
+    COGO_TASK_READY = 1,     /* in the run queue; handle valid            */
+    COGO_TASK_RUNNING = 2,   /* executing on some worker; handle stale    */
+    COGO_TASK_SUSPENDING = 3,/* inside suspend()/yield(), jumping out     */
+    COGO_TASK_PARKED = 4,    /* parked on a wait; handle valid            */
+    COGO_TASK_DONE = 5       /* body returned; waiting for worker to free */
+};
+
+typedef struct cogo_task cogo_task;
+struct cogo_task {
+    /* queue + registry links, g_lock held */
+    struct cogo_task *qnext;
+    struct cogo_task *reg_next;
+
+    cogo_task_fn   fn;
+    void          *ctx;
+    void          *stack;
+    uint32_t       stack_size;
+    cogo_fctx      handle;        /* see state machine comment            */
+    cogo_fctx      back;          /* ctx of the last resuming worker;     */
+                                   /* yield/suspend/exit jump here. Lives  */
+                                   /* in the task, NOT in TLS: some        */
+                                   /* static toolchains miscompute TLS     */
+                                   /* across context switches (arm64+clang)*/
+    cogo_scheduler *sched;
+    cogo_id        id;
+    uint64_t       epoch;         /* bumped on DONE and cancel-of-wait    */
+
+    _Atomic uint64_t yield_count;
+    _Atomic int    canceled;
+
+    int            state;         /* cogo_task_state, g_lock held         */
+    int            requeue_hint;  /* yield: park handler requeues us      */
+    int            wake_flag;     /* wakeup landed during SUSPENDING      */
+    int            started;       /* jumped into at least once (g_lock)   */
+
+    /* pending wakeup handover (cogo_wakeup's `then`), g_lock held */
+    cogo_task_fn   then_fn;
+    void          *then_ctx;
+
+    const char    *name;          /* not copied; must outlive the task    */
+};
+
+enum cogo_sched_state { COGO_SCHED_CREATED = 0, COGO_SCHED_RUNNING, COGO_SCHED_STOPPED };
+
+struct cogo_scheduler {
+    cogo_task    *qhead, *qtail;  /* FIFO run queue, g_lock held          */
+    pthread_cond_t cv;            /* workers idle here; signaled on push  */
+    pthread_t    *threads;
+    int           nthreads;
+    int           max_threads;    /* growth beyond nthreads: v0.2         */
+    int           state;          /* cogo_sched_state, g_lock held        */
+    uint64_t      live;           /* live coroutine count, g_lock held    */
+    int           is_default;
+};
+
+/* g_lock ordering: nothing else may be held while taking it. */
+extern pthread_mutex_t cogo_g_lock;
+void cogo_sched_signal(cogo_scheduler *s);   /* g_lock held */
+
+void cogo_fault_report(cogo_id id, cogo_result code, const char *name);
+void cogo_set_last_error(const char *msg);
+
+#endif /* COGO_INTERNAL_H */
