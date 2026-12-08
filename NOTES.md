@@ -203,3 +203,31 @@
   build/smoke_chan_tsan tests/smoke_chan.c src/cogo/context.c src/cogo/scheduler.c
   src/cogo/sync.c src/cogo/chan.c src/cogo/asm/{make,jump}_x86_64_sysv_elf_gas.S`；
   全量测试 TSan 约 6 分钟，`tests/repro_chan_os.c`（63 行最小复现）作快速回归载体（秒级）。
+
+## 2026-12-08 — milestone 4: spsc（无锁单生产者单消费者环）✅ 双端全绿
+
+### 交付
+- `src/cogo/spsc.c`（~230 行）：Lamport 环 + 协程友好 read。契约在 sync.h:313-345
+  （SDL audio callback 场景：try_write/try_read 永不阻塞/永不分配/永不碰锁；
+  read 空=协程 park、OS 线程退化 EAGAIN；notify 唤醒）。
+- 内存序：tail/head 各自 release 发布、对方 acquire 读；waiter 用 exchange/CAS（seq_cst，
+  park 路径非性能瓶颈）。capacity 上取 2 次幂，槽内联（flexible array），elem_size 任意。
+- `tests/smoke_spsc.c`（10 节）：create 校验 / try 快路径 FIFO+满拒+空拒 / 2^k 环绕
+  （近满爬过 1000 轮边界）/ 1P1C OS 线程 200 万元素 soak（seq 校验）/ 协程消费者
+  park→notify 唤醒 / 突发生产者 vs park 消费者（pre-suspend 窗口压力）/ 协程生产者
+  try_write+yield 背压 / 24 字节异型 elem / 无 waiter notify 空转 / park 期间 destroy 拒绝
+  （EBADSTATE，对齐 chan_destroy）。
+- 双端验证：x86 ×5 + TSan 零告警；板上 aarch64 静态 ×8 全绿。
+
+### 设计要点（勿"简化"）
+1. **waiter 传值协议**（chan ref-协议的无锁版）：token 16 字节塞不进单原子 → heap box。
+   消费者在栈上建值 → 拷进 box → CAS(0→box) 发布 → **此后绝不碰 box**（tok 已在栈）。
+   notify exchange 拿 box → 读 tok（by value 传 wakeup_now）→ free。所有权随指针原子转移：
+   exchange/CAS 谁摘走谁 free，无 double-free。唯一 writer = CAS 前的拷贝，唯一 reader = notify。
+2. **登记后二查**：CAS 成功后再 try_read 一次——"ring empty"与"registered"之间落地的 notify
+   （exchange 拿到 0）不会丢；窗口闭环 = notify 要么在 CAS 前（二查看见数据）、要么在 CAS 后
+   （exchange 拿 box → cogo_wakeup_now 必达：RUNNING/SUSPENDING 置 wake_flag settle 兜底、
+   PARKED 直接入队）。这就是 notify 必须用 cogo_wakeup_now 不能用公开 one-shot wakeup 的原因。
+3. **destroy 对齐 chan_destroy**：waiter 非零 → COGO_EBADSTATE 拒绝（防协程等在将消失的
+   内存上）；测试卫生 = 先 notify 放行 + POLL done + drain 再 destroy。
+4. read 的 OS 线程分支退化为 EAGAIN（契约要求 OS 调用者用 try_read；退而不崩比报错可用）。
