@@ -231,3 +231,74 @@
 3. **destroy 对齐 chan_destroy**：waiter 非零 → COGO_EBADSTATE 拒绝（防协程等在将消失的
    内存上）；测试卫生 = 先 notify 放行 + POLL done + drain 再 destroy。
 4. read 的 OS 线程分支退化为 EAGAIN（契约要求 OS 调用者用 try_read；退而不崩比报错可用）。
+
+## 2026-12-08 — milestone 5: sleep/timer/deadline/pacer ✅ 双端全绿
+
+### 交付
+- `src/cogo/timer.c`（~750 行）：**一台机器双面孔**（timer.h 契约）——PUBLIC 条目把回调
+  当协程跑（cogo_go），WAKE 条目唤醒挂起协程（cogo_wakeup_now）。驱动 = 每个 timer set
+  一条专用线程停在 pthread_cond_timedwait（最近 deadline）。
+- **cond 用 CLOCK_MONOTONIC**（pthread_condattr_setclock）：deadline 全是 monotonic us
+  （cogo_now_us），墙钟跳变不得让 timer 早发/晚发。
+- 惰性结构：cogo_default_timer() / cogo_scheduler_timer(s) 首次调用时创建（创建竞态由
+  进程级 once-mutex 双检保护；s->timer_set 只从 NULL→值）。v0.1 alone_thread(0) 只记录
+  不改变行为（并入 scheduler 工作循环随 reactor 里程碑落地，专用线程永远正确只是不总最优）。
+- `cogo_timer_set_stop`：置 stopping + broadcast + join；线程退出时清空堆（free 残余条目）。
+  stop 后 timer_at 返回 {0,0}。
+- `suspend_until` = **publish-before-suspend**（sync 不变量 2）：WAKE 条目（带 self token）
+  先入堆再 suspend，deadline 永不失约。醒来后 cancel(tid)：1=条目还在=被外部唤醒→OK；
+  0=条目已 pop=deadline 触发→ETIMEDOUT。pop+wakeup 与 cancel 互斥（dispatch 全程持
+  ts->mu，ts->mu→g_lock 单向锁序，同 chan 的 ch->mu→g_lock 形态），cancel 返回值可信。
+  与外部 wakeup 撞到同一微秒会报 ETIMEDOUT（deadline 确实到了，语义仍真）。
+- `sleep_us/ms`：协程走 suspend_for（ETIMEDOUT=睡到点=成功）；OS 线程走 CLOCK_MONOTONIC
+  nanosleep（EINTR 重算剩余）。ms<=0 = yield（[ANY+] 契约）。
+- `cogo_deadline`：mutex 保护 {at_us, canceled}；expired = canceled || (at!=NO_DEADLINE &&
+  now>=at)；reset 过后置 ETIMEDOUT；cancel 二次 ENOENT；free 自动从 fd 表摘除。
+  fd_set_deadline 是 4096 项登记表（hook 里程碑让 hooked recv/poll 认领）。
+- `cogo_pacer`：tick 睡到 due（suspend_until），醒后 commit——**slip 重定基不补发**
+  （behind>0 时 next_due=now+interval，不追帧）；ETIMEDOUT=到点=OK，其他唤醒=ECANCELED；
+  disabled（interval=0）= 立即返回。set_interval 只改字段（已承诺的 next_due 不重写，
+  契约原文）。advance/rebase 纯簿记不睡（[ANY]）。
+- `tests/smoke_timer.c`（12 节）：now_us 单调 / timer_after 协程回调 / 乱序调度按 deadline
+  序触发 / cancel 前后语义 / reschedule 双向（提前+stale）/ past 立即触发 + pending 计数 /
+  stop 拒新（私有 timer set 上测，不毒化 default）/ sleep 协程+OS 双路 / suspend_until
+  超时路+wakeup 路（late_waker 线程按 {id,epoch} token 唤醒）/ deadline 全 API + fd 挂接 /
+  pacer 节奏（4×25ms tick）+ slip 重定基 + misc / 1000-timer soak（100 条中段 cancel）。
+- 双端验证：x86 ×3 全绿 + TSan 零告警；板上 aarch64 静态 ×8 全绿。
+
+### 本里程碑的 scheduler 修复（wake_flag 残留假唤醒，重要）
+- **症状**：pacer tick2 的 suspend_until 立即返回 OK（cancel=1=条目没 fire），pacer 把
+  "外部唤醒"判成 ECANCELED。tick1 的 timer dispatch 走 cogo_wakeup_now 的 PARKED 分支：
+  READY+**wake_flag=1**+入队——而 public cogo_wakeup 同分支有 held 协议（then 后清 flag
+  再入队），wakeup_now 漏了清理。残留 flag 被协程**下一次** suspend 的 settle 消费：
+  worker 看 flag=1 → requeue → suspend 立即弹回 = 丢一次睡眠。
+- **为何 chan/sync 测试当年全绿**：mutex/cond/chan 的 waiter 醒来会**重查条件**，假唤醒
+  只损失一轮循环（效率），不损正确性；suspend_until 把假唤醒当"外部唤醒"读，才撞出正确性问题。
+- **修复**：wakeup_now 的 PARKED 分支**不置 flag**（全 parked 后入队即唤醒；flag 只服务
+  SUSPENDING/RUNNING 两个未完成挂起的窗口，由 worker settle 消费并清零）。
+  全量回归：x86 5 套（ctx/sched/sync/chan/spsc/stress_cancel）+ TSan 全绿。
+
+### 设计要点（勿"简化"）
+1. **dispatch 全程持 ts->mu**（pop+wakeup_now+cogo_go 都在锁内；PUBLIC 的 cogo_go 拿
+   g_lock 是 ts->mu→g_lock 单向序）——cancel 的 1/0 才能作为"deadline 是否触发"的权威。
+2. **cancel 是线性扫堆**（O(n)）+ canceled 惰性删除（dispatch 时 pop+free）：条目少、
+   实现小；pending 计数即刻 --，语义=未触发未取消。
+3. **POLL 轮询 cogo_timer_pending 会与 dispatch 抢 ts->mu**：测试里 pending 轮询每 1ms
+   拿一次锁，drain 速度被 poll 步速钳制——大 soak 的断言窗口要给足（8s），或者未来把
+   pending 做成原子读。
+4. timer 条目的 union 按 kind 分支写入（PUBLIC 写 fn/ctx、WAKE 写 tok）——先写 fn 再写
+   tok 会用 {0,0} 覆盖 fn 指针（写测试时踩过，编译器不报）。
+5. 测试要拿真实 token（{id,epoch}）只有 internal 的 cogo_self_token()（公开面只有
+   current_task_id，无 epoch）——smoke_timer 用相对路径 include internal.h，兼容
+   -Isrc（x86）与 -Isrc/cogo（arm64）两种旗标。
+6. **TSan + timer 必须带 `TSAN_OPTIONS=detect_deadlocks=0`**（其余套件不带）：默认配置下
+   smoke_timer 在"协程睡过一觉后的第一个 atomic"处 SEGV（exit 66）。gdb 现场栈 =
+   `StackDepot::Put ← CurrentStackId ← DD::MutexInit ← DDMutexInit ← MetaMap::GetSync
+   ← __tsan_atomic32_store ← body ← task_tramp ← make_fcontext`，bp=0——TSan 死锁检测器
+   给 atomic 建 SyncVar 时抓栈，回溯穿过 fcontext jump 边界读到未映射帧（40 行最小程序
+   复现；8MB 协程栈仍崩，排除栈溢出；suspend_until 单次/不睡路径都不崩，只有
+   "pacer tick 真睡+返回"组合触发）。关 DD 只损失死锁检测，数据竞争检测完整；警告 0
+   （warns=0）时 exit 66 即此坑，不是数据竞争。
+7. **soak/长 schedule 循环的 deadline 基数要给足**：板上 schedule 1000 条 >1ms、TSan 下
+   更慢——基数 1ms 起的条目会在 cancel 执行前 fire（板上 4 fails、TSan 3 fails 同根因）；
+   基数 2s + POLL 8s 两端全绿。

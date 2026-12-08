@@ -911,8 +911,15 @@ int cogo_wakeup_now(cogo_suspend_token token)
     if (T && T->epoch == token.epoch) {
         switch (T->state) {
         case COGO_TASK_PARKED:
+            /* Fully parked: queuing it IS the wakeup. Do NOT set
+             * wake_flag here - unlike cogo_wakeup's held path (which
+             * clears the flag after `then`), this branch returns at
+             * once, so the flag would survive into the coroutine's
+             * NEXT suspend and the worker settle would bounce it
+             * straight back out (a lost sleep: suspend_until then
+             * misreads the fake wake as an external wakeup). The flag
+             * is only for the SUSPENDING/RUNNING windows below. */
             T->state = COGO_TASK_READY;
-            T->wake_flag = 1;
             queue_push_locked(T->sched, T);
             cogo_sched_signal(T->sched);
             resumed = 1;

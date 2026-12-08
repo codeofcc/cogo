@@ -1,0 +1,751 @@
+/* cogo/timer.c - timer sets, deadlines, pacers, and the suspension
+ * plumbing built on them (sleep_*, suspend_until/for).
+ *
+ * One machine serves both faces the header promises:
+ *   - PUBLIC entries run a callback AS A COROUTINE (cogo_timer_at/after);
+ *   - WAKE entries wake a suspended coroutine (cogo_wakeup_now) - these are
+ *     how suspend_until/for, sleep_*, and the pacer get their deadline.
+ *
+ * Driver: each timer set owns one dedicated thread parked in
+ * pthread_cond_timedwait on the nearest deadline. v0.1 note: timer.h
+ * describes alone_thread(0) as "run from a scheduler thread"; this
+ * implementation always uses the dedicated thread (the alone=1 shape),
+ * because folding dispatch into the scheduler worker loop is a scheduler
+ * change that lands with the reactor milestone. The flag is recorded and
+ * validated, dispatch behaviour is identical, and the dedicated thread is
+ * always correct - just not always optimal.
+ *
+ * Lock ordering: ts->mu -> cogo_g_lock, one-way (dispatch calls
+ * cogo_go / cogo_wakeup_now which take g_lock; nothing under g_lock ever
+ * touches a timer set). Same shape as ch->mu -> g_lock in chan.c.
+ *
+ * The cond is set to CLOCK_MONOTONIC: deadlines are monotonic microseconds
+ * (cogo_now_us), and a wall-clock step must not fire every timer early or
+ * never.
+ */
+#define _POSIX_C_SOURCE 200809L /* pthread_condattr_setclock */
+
+#include "cogo/timer.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "internal.h"
+
+/* ---------------------------------------------------------------- */
+/* timer set: min-heap of entries + dedicated dispatch thread        */
+/* ---------------------------------------------------------------- */
+
+enum { TENTRY_PUBLIC = 0, TENTRY_WAKE = 1 };
+
+typedef struct tentry {
+    cogo_us at_us;
+    uint64_t id;
+    int kind;
+    int canceled; /* lazy delete: skipped at dispatch, freed there */
+    union {
+        struct {
+            cogo_timer_fn fn;
+            void *ctx;
+        } pub;
+        cogo_suspend_token tok; /* WAKE: who to resume */
+    } u;
+} tentry;
+
+struct cogo_timer_set {
+    pthread_mutex_t mu;
+    pthread_cond_t cv; /* CLOCK_MONOTONIC */
+    pthread_t thread;
+    int thread_alive;
+    int stopping;
+    int alone; /* recorded; see v0.1 note at the top */
+
+    uint64_t next_id; /* monotonic, never reused -> epoch stays 0 */
+    size_t pending;   /* scheduled, not yet fired, not canceled */
+
+    tentry **heap; /* min-heap by at_us */
+    size_t heap_len, heap_cap;
+};
+
+static void heap_swap(tentry **h, size_t a, size_t b)
+{
+    tentry *t = h[a];
+    h[a] = h[b];
+    h[b] = t;
+}
+
+static void heap_sift_up(tentry **h, size_t i)
+{
+    while (i > 0) {
+        size_t p = (i - 1) / 2;
+        if (h[i]->at_us >= h[p]->at_us) {
+            break;
+        }
+        heap_swap(h, i, p);
+        i = p;
+    }
+}
+
+static void heap_sift_down(tentry **h, size_t n, size_t i)
+{
+    for (;;) {
+        size_t l = 2 * i + 1, r = 2 * i + 2, m = i;
+        if (l < n && h[l]->at_us < h[m]->at_us) {
+            m = l;
+        }
+        if (r < n && h[r]->at_us < h[m]->at_us) {
+            m = r;
+        }
+        if (m == i) {
+            break;
+        }
+        heap_swap(h, i, m);
+        i = m;
+    }
+}
+
+static void ts_free_all_locked(cogo_timer_set *ts)
+{
+    for (size_t i = 0; i < ts->heap_len; i++) {
+        free(ts->heap[i]);
+    }
+    ts->heap_len = 0;
+    ts->pending = 0;
+}
+
+/* Absolute CLOCK_MONOTONIC timespec from monotonic microseconds. */
+static void abs_timespec_us(cogo_us us, struct timespec *out)
+{
+    out->tv_sec = (time_t)(us / 1000000);
+    out->tv_nsec = (long)((us % 1000000) * 1000);
+}
+
+static void *timer_thread(void *arg)
+{
+    cogo_timer_set *ts = (cogo_timer_set *)arg;
+    pthread_mutex_lock(&ts->mu);
+    for (;;) {
+        if (ts->stopping) {
+            break;
+        }
+        if (ts->heap_len == 0) {
+            pthread_cond_wait(&ts->cv, &ts->mu);
+            continue;
+        }
+
+        struct timespec deadline;
+        abs_timespec_us(ts->heap[0]->at_us, &deadline);
+        int r = pthread_cond_timedwait(&ts->cv, &ts->mu, &deadline);
+        if (ts->stopping) {
+            break;
+        }
+        if (r != ETIMEDOUT && r != 0) {
+            continue; /* spurious: re-read the heap top */
+        }
+
+        /* Dispatch everything due. Stays under ts->mu on purpose: the
+         * pop + wake must be atomic with respect to cancel() so that
+         * suspend_until can trust cancel()'s 1/0 as "timer fired or
+         * not". ts->mu -> g_lock is a one-way order (see top). */
+        cogo_us now = cogo_now_us();
+        while (ts->heap_len > 0 && ts->heap[0]->at_us <= now) {
+            tentry *e = ts->heap[0];
+            ts->heap[0] = ts->heap[ts->heap_len - 1];
+            ts->heap_len--;
+            heap_sift_down(ts->heap, ts->heap_len, 0);
+
+            if (e->canceled) {
+                free(e);
+                continue;
+            }
+            ts->pending--;
+            if (e->kind == TENTRY_PUBLIC) {
+                pthread_mutex_unlock(&ts->mu);
+                cogo_go(e->u.pub.fn, e->u.pub.ctx); /* runs as a coroutine */
+                free(e);
+                pthread_mutex_lock(&ts->mu);
+            } else {
+                cogo_wakeup_now(e->u.tok); /* guaranteed delivery */
+                free(e);
+            }
+            now = cogo_now_us();
+        }
+    }
+    ts_free_all_locked(ts);
+    pthread_mutex_unlock(&ts->mu);
+    return NULL;
+}
+
+static void condattr_monotonic(pthread_cond_t *cv)
+{
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(cv, &ca);
+    pthread_condattr_destroy(&ca);
+}
+
+static cogo_timer_set *ts_create_locked(void)
+{
+    cogo_timer_set *ts = calloc(1, sizeof(*ts));
+    if (!ts) {
+        return NULL;
+    }
+    pthread_mutex_init(&ts->mu, NULL);
+    condattr_monotonic(&ts->cv);
+    return ts;
+}
+
+static int ts_spawn_thread_locked(cogo_timer_set *ts)
+{
+    if (ts->thread_alive) {
+        return 0;
+    }
+    if (pthread_create(&ts->thread, NULL, timer_thread, ts) != 0) {
+        return -1;
+    }
+    ts->thread_alive = 1;
+    return 0;
+}
+
+COGO_EXPORT cogo_timer_set *cogo_scheduler_timer(cogo_scheduler *s)
+{
+    if (!s) {
+        return NULL;
+    }
+    /* s->timer_set goes NULL -> value exactly once; guard the race with
+     * a process-wide mutex (creation is rare, the fast path is a read). */
+    static pthread_mutex_t once_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&once_mu);
+    if (!s->timer_set) {
+        cogo_timer_set *ts = ts_create_locked();
+        if (ts && ts_spawn_thread_locked(ts) == 0) {
+            s->timer_set = ts;
+        } else {
+            free(ts);
+        }
+    }
+    pthread_mutex_unlock(&once_mu);
+    return (cogo_timer_set *)s->timer_set;
+}
+
+COGO_EXPORT cogo_timer_set *cogo_default_timer(void)
+{
+    return cogo_scheduler_timer(cogo_default_scheduler());
+}
+
+COGO_EXPORT cogo_result cogo_timer_set_alone_thread(cogo_timer_set *ts, int alone)
+{
+    if (!ts || (alone != 0 && alone != 1)) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&ts->mu);
+    ts->alone = alone; /* recorded; dispatch shape is the dedicated
+                        * thread either way in v0.1 - see top comment */
+    pthread_mutex_unlock(&ts->mu);
+    return COGO_OK;
+}
+
+COGO_EXPORT cogo_result cogo_timer_set_stop(cogo_timer_set *ts)
+{
+    if (!ts) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&ts->mu);
+    int alive = ts->thread_alive;
+    ts->stopping = 1;
+    pthread_cond_broadcast(&ts->cv);
+    pthread_mutex_unlock(&ts->mu);
+
+    if (alive) {
+        pthread_join(ts->thread, NULL);
+        ts->thread_alive = 0;
+    }
+    /* The thread frees the heap entries on its way out; nothing left. */
+    return COGO_OK;
+}
+
+/* ---------------------------------------------------------------- */
+/* scheduling                                                        */
+/* ---------------------------------------------------------------- */
+
+static cogo_timer_id timer_add(cogo_timer_set *ts, cogo_us at_us, int kind,
+                               cogo_timer_fn fn, void *ctx,
+                               cogo_suspend_token tok)
+{
+    cogo_timer_id bad = {0, 0};
+    tentry *e = calloc(1, sizeof(*e));
+    if (!e) {
+        cogo_set_last_error("timer: out of memory");
+        return bad;
+    }
+    e->at_us = at_us;
+    e->kind = kind;
+    if (kind == TENTRY_PUBLIC) {
+        e->u.pub.fn = fn;
+        e->u.pub.ctx = ctx;
+    } else {
+        e->u.tok = tok;
+    }
+
+    pthread_mutex_lock(&ts->mu);
+    if (ts->stopping) {
+        pthread_mutex_unlock(&ts->mu);
+        free(e);
+        cogo_set_last_error("timer set is stopped");
+        return bad;
+    }
+    if (ts_spawn_thread_locked(ts) != 0) {
+        pthread_mutex_unlock(&ts->mu);
+        free(e);
+        cogo_set_last_error("timer: cannot start dispatch thread");
+        return bad;
+    }
+    e->id = ++ts->next_id;
+    if (ts->heap_len == ts->heap_cap) {
+        size_t nc = ts->heap_cap ? ts->heap_cap * 2 : 64;
+        tentry **nh = realloc(ts->heap, nc * sizeof(*nh));
+        if (!nh) {
+            pthread_mutex_unlock(&ts->mu);
+            free(e);
+            cogo_set_last_error("timer: out of memory");
+            return bad;
+        }
+        ts->heap = nh;
+        ts->heap_cap = nc;
+    }
+    int was_top = ts->heap_len == 0 || at_us < ts->heap[0]->at_us;
+    ts->heap[ts->heap_len++] = e;
+    heap_sift_up(ts->heap, ts->heap_len - 1);
+    ts->pending++;
+    if (was_top) {
+        pthread_cond_broadcast(&ts->cv); /* wake the driver to the new top */
+    }
+    uint64_t id = e->id;
+    pthread_mutex_unlock(&ts->mu);
+
+    cogo_timer_id out = {id, 0};
+    return out;
+}
+
+COGO_EXPORT cogo_timer_id cogo_timer_at(cogo_timer_set *ts, cogo_us at_us,
+                                        cogo_timer_fn fn, void *ctx)
+{
+    if (!ts || !fn) {
+        cogo_set_last_error("timer_at: bad arguments");
+        return (cogo_timer_id){0, 0};
+    }
+    return timer_add(ts, at_us, TENTRY_PUBLIC, fn, ctx, (cogo_suspend_token){0, 0});
+}
+
+COGO_EXPORT cogo_timer_id cogo_timer_after(cogo_timer_set *ts, cogo_us delay_us,
+                                           cogo_timer_fn fn, void *ctx)
+{
+    if (!ts || !fn) {
+        cogo_set_last_error("timer_after: bad arguments");
+        return (cogo_timer_id){0, 0};
+    }
+    cogo_us now = cogo_now_us();
+    cogo_us at = ((uint64_t)delay_us > UINT64_MAX - (uint64_t)now) ? (cogo_us)UINT64_MAX : now + delay_us;
+    return timer_add(ts, at, TENTRY_PUBLIC, fn, ctx, (cogo_suspend_token){0, 0});
+}
+
+COGO_EXPORT cogo_timer_id cogo_timer_after_ms(cogo_timer_set *ts, cogo_ms delay_ms,
+                                              cogo_timer_fn fn, void *ctx)
+{
+    if (delay_ms < 0) {
+        cogo_set_last_error("timer_after_ms: negative delay");
+        return (cogo_timer_id){0, 0};
+    }
+    return cogo_timer_after(ts, (cogo_us)delay_ms * 1000, fn, ctx);
+}
+
+COGO_EXPORT int cogo_timer_cancel(cogo_timer_set *ts, cogo_timer_id id)
+{
+    if (!ts || id.id == 0) {
+        return 0;
+    }
+    pthread_mutex_lock(&ts->mu);
+    for (size_t i = 0; i < ts->heap_len; i++) {
+        if (ts->heap[i]->id == id.id && !ts->heap[i]->canceled) {
+            ts->heap[i]->canceled = 1;
+            ts->pending--;
+            pthread_mutex_unlock(&ts->mu);
+            return 1; /* cancelled before it started running */
+        }
+    }
+    pthread_mutex_unlock(&ts->mu);
+    return 0; /* already fired (or fired-and-freed), stale id */
+}
+
+COGO_EXPORT int cogo_timer_reschedule(cogo_timer_set *ts, cogo_timer_id id,
+                                      cogo_us new_at_us)
+{
+    if (!ts || id.id == 0) {
+        return 0;
+    }
+    pthread_mutex_lock(&ts->mu);
+    for (size_t i = 0; i < ts->heap_len; i++) {
+        tentry *e = ts->heap[i];
+        if (e->id == id.id && !e->canceled) {
+            int was_top = (i == 0);
+            e->at_us = new_at_us;
+            heap_sift_up(ts->heap, i);
+            /* find where it went if it moved up; otherwise sift down */
+            size_t j = 0;
+            while (j < ts->heap_len && ts->heap[j] != e) {
+                j++;
+            }
+            heap_sift_down(ts->heap, ts->heap_len, j);
+            if (ts->heap[0] == e || was_top) {
+                pthread_cond_broadcast(&ts->cv);
+            }
+            pthread_mutex_unlock(&ts->mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&ts->mu);
+    return 0;
+}
+
+COGO_EXPORT size_t cogo_timer_pending(cogo_timer_set *ts)
+{
+    if (!ts) {
+        return 0;
+    }
+    pthread_mutex_lock(&ts->mu);
+    size_t n = ts->pending;
+    pthread_mutex_unlock(&ts->mu);
+    return n;
+}
+
+/* ---------------------------------------------------------------- */
+/* suspension plumbing: suspend_until/for, sleep_*                   */
+/* ---------------------------------------------------------------- */
+
+cogo_result cogo_suspend_until(cogo_us deadline_us, cogo_suspend_token *out)
+{
+    if (!cogo_in_coroutine()) {
+        cogo_set_last_error("suspend_until outside a coroutine");
+        return COGO_EPERM;
+    }
+    cogo_timer_set *ts = cogo_default_timer();
+    if (!ts) {
+        return COGO_ENOMEM;
+    }
+    if (deadline_us == COGO_NO_DEADLINE) {
+        cogo_suspend_token t = cogo_suspend();
+        if (out) {
+            *out = t;
+        }
+        return COGO_OK;
+    }
+
+    /* Publish-before-suspend (sync invariant 2): the WAKE entry carries
+     * our token into the shared heap BEFORE we suspend, so the deadline
+     * can never miss us. */
+    cogo_suspend_token self = cogo_self_token();
+    cogo_timer_id tid = timer_add(ts, deadline_us, TENTRY_WAKE, NULL, NULL, self);
+    if (tid.id == 0) {
+        return COGO_ERROR;
+    }
+
+    cogo_suspend_token t = cogo_suspend();
+    if (out) {
+        *out = t;
+    }
+
+    /* 1 = the entry was still in the heap = the deadline did NOT fire;
+     * we were woken by someone else. 0 = it fired (or was mid-dispatch),
+     * which is what woke us: the deadline arrived with no wakeup. A
+     * wakeup racing the dispatch to the exact microsecond is reported
+     * as ETIMEDOUT - the deadline did arrive, so the answer is true. */
+    int fired_away = cogo_timer_cancel(ts, tid);
+    return fired_away ? COGO_OK : COGO_ETIMEDOUT;
+}
+
+cogo_result cogo_suspend_for(cogo_us duration_us, cogo_suspend_token *out)
+{
+    if (duration_us == 0) {
+        if (out) {
+            *out = (cogo_suspend_token){0, 0};
+        }
+        return cogo_yield();
+    }
+    cogo_us now = cogo_now_us();
+    cogo_us at = ((uint64_t)duration_us > UINT64_MAX - (uint64_t)now) ? (cogo_us)UINT64_MAX : now + duration_us;
+    return cogo_suspend_until(at, out);
+}
+
+static cogo_result sleep_plain(cogo_us us)
+{
+    cogo_us now = cogo_now_us();
+    cogo_us target = ((uint64_t)us > UINT64_MAX - (uint64_t)now) ? (cogo_us)UINT64_MAX : now + us;
+    for (;;) {
+        cogo_us rest = target - cogo_now_us();
+        if ((int64_t)rest <= 0) {
+            return COGO_OK;
+        }
+        struct timespec req;
+        abs_timespec_us(rest, &req);
+        if (nanosleep(&req, NULL) == 0) {
+            return COGO_OK;
+        }
+        if (errno != EINTR) {
+            return COGO_ERROR;
+        }
+        /* EINTR: recompute the remainder and sleep again */
+    }
+}
+
+COGO_EXPORT cogo_result cogo_sleep_us(cogo_us us)
+{
+    if (cogo_in_coroutine()) {
+        cogo_result r = cogo_suspend_for(us, NULL);
+        /* Reaching the deadline is success for a sleep. */
+        return (r == COGO_ETIMEDOUT) ? COGO_OK : r;
+    }
+    return sleep_plain(us);
+}
+
+COGO_EXPORT cogo_result cogo_sleep_ms(cogo_ms ms)
+{
+    if (ms <= 0) {
+        return cogo_yield();
+    }
+    return cogo_sleep_us((cogo_us)ms * 1000);
+}
+
+/* ---------------------------------------------------------------- */
+/* deadlines                                                         */
+/* ---------------------------------------------------------------- */
+
+/* fd -> deadline registry, consumed by the libc hook layer. v0.1 only
+ * records the association; the hook milestone makes hooked recv/poll
+ * honour it. 4096 fds covers every descriptor layout this library is
+ * aimed at; beyond that the call is EINVAL. */
+#define COGO_FD_TABLE_MAX 4096
+
+static pthread_mutex_t s_fd_mu = PTHREAD_MUTEX_INITIALIZER;
+static cogo_deadline *s_fd_dl[COGO_FD_TABLE_MAX];
+
+struct cogo_deadline {
+    pthread_mutex_t mu;
+    cogo_us at_us; /* COGO_NO_DEADLINE = cancellation-only */
+    int canceled;
+};
+
+COGO_EXPORT cogo_deadline *cogo_deadline_new(cogo_us at_us)
+{
+    cogo_deadline *dl = calloc(1, sizeof(*dl));
+    if (!dl) {
+        return NULL;
+    }
+    pthread_mutex_init(&dl->mu, NULL);
+    dl->at_us = at_us;
+    return dl;
+}
+
+static int dl_expired_locked(cogo_deadline *dl, cogo_us now)
+{
+    if (dl->canceled) {
+        return 1;
+    }
+    return dl->at_us != COGO_NO_DEADLINE && now >= dl->at_us;
+}
+
+COGO_EXPORT cogo_result cogo_deadline_free(cogo_deadline *dl)
+{
+    if (!dl) {
+        return COGO_EINVAL;
+    }
+    /* Detach from any fds first, so a hooked fd never dereferences a
+     * freed deadline. */
+    pthread_mutex_lock(&s_fd_mu);
+    for (int fd = 0; fd < COGO_FD_TABLE_MAX; fd++) {
+        if (s_fd_dl[fd] == dl) {
+            s_fd_dl[fd] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&s_fd_mu);
+    pthread_mutex_destroy(&dl->mu);
+    free(dl);
+    return COGO_OK;
+}
+
+COGO_EXPORT cogo_result cogo_deadline_reset(cogo_deadline *dl, cogo_us at_us)
+{
+    if (!dl) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&dl->mu);
+    int expired = dl_expired_locked(dl, cogo_now_us());
+    if (!expired) {
+        dl->at_us = at_us;
+    }
+    pthread_mutex_unlock(&dl->mu);
+    return expired ? COGO_ETIMEDOUT : COGO_OK;
+}
+
+COGO_EXPORT cogo_result cogo_deadline_cancel(cogo_deadline *dl)
+{
+    if (!dl) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&dl->mu);
+    int was = dl->canceled;
+    dl->canceled = 1;
+    pthread_mutex_unlock(&dl->mu);
+    /* Waiters attached through the hook layer are woken there; the v0.1
+     * object only records the state (see top of the deadline section). */
+    return was ? COGO_ENOENT : COGO_OK;
+}
+
+COGO_EXPORT int cogo_deadline_expired(cogo_deadline *dl)
+{
+    if (!dl) {
+        return 1;
+    }
+    pthread_mutex_lock(&dl->mu);
+    int e = dl_expired_locked(dl, cogo_now_us());
+    pthread_mutex_unlock(&dl->mu);
+    return e;
+}
+
+COGO_EXPORT cogo_result cogo_fd_set_deadline(int fd, cogo_deadline *dl)
+{
+    if (fd < 0 || fd >= COGO_FD_TABLE_MAX) {
+        return COGO_EINVAL;
+    }
+    pthread_mutex_lock(&s_fd_mu);
+    s_fd_dl[fd] = dl; /* NULL detaches */
+    pthread_mutex_unlock(&s_fd_mu);
+    return COGO_OK;
+}
+
+/* ---------------------------------------------------------------- */
+/* pacing                                                            */
+/* ---------------------------------------------------------------- */
+
+struct cogo_pacer {
+    cogo_us interval_us; /* 0 = disabled */
+    cogo_us next_due;    /* COGO_NO_DEADLINE when not scheduled */
+};
+
+COGO_EXPORT cogo_pacer *cogo_pacer_new(cogo_us interval_us)
+{
+    cogo_pacer *p = calloc(1, sizeof(*p));
+    if (!p) {
+        return NULL;
+    }
+    p->interval_us = (interval_us > 0) ? interval_us : 0;
+    p->next_due = p->interval_us ? cogo_now_us() + p->interval_us
+                                 : COGO_NO_DEADLINE;
+    return p;
+}
+
+COGO_EXPORT cogo_result cogo_pacer_destroy(cogo_pacer *p)
+{
+    if (!p) {
+        return COGO_EINVAL;
+    }
+    free(p);
+    return COGO_OK;
+}
+
+COGO_EXPORT cogo_result cogo_pacer_set_interval(cogo_pacer *p, cogo_us interval_us)
+{
+    if (!p) {
+        return COGO_EINVAL;
+    }
+    /* Takes effect on the next tick; the committed next_due is not
+     * rewritten here (contract). */
+    p->interval_us = (interval_us > 0) ? interval_us : 0;
+    if (p->interval_us == 0) {
+        p->next_due = COGO_NO_DEADLINE;
+    } else if (p->next_due == COGO_NO_DEADLINE) {
+        p->next_due = cogo_now_us() + p->interval_us;
+    }
+    return COGO_OK;
+}
+
+COGO_EXPORT cogo_us cogo_pacer_due_us(cogo_pacer *p)
+{
+    return p ? p->next_due : COGO_NO_DEADLINE;
+}
+
+/* The bookkeeping tick and sleep share: advance the schedule by one
+ * interval, rebasing instead of bursting when we slipped. */
+static cogo_us pacer_commit(cogo_pacer *p, cogo_us now, cogo_us due)
+{
+    cogo_us behind = (now > due) ? now - due : 0;
+    p->next_due = behind ? now + p->interval_us
+                         : ((uint64_t)due > UINT64_MAX - (uint64_t)p->interval_us
+                                ? (cogo_us)UINT64_MAX
+                                : due + p->interval_us);
+    return behind;
+}
+
+COGO_EXPORT cogo_result cogo_pacer_tick(cogo_pacer *p, cogo_us *behind_us_out)
+{
+    if (!p) {
+        return COGO_EINVAL;
+    }
+    if (p->interval_us == 0 || p->next_due == COGO_NO_DEADLINE) {
+        if (behind_us_out) {
+            *behind_us_out = 0;
+        }
+        return COGO_OK; /* pacing disabled: every tick is immediate */
+    }
+
+    cogo_us due = p->next_due;
+    cogo_us now = cogo_now_us();
+    if (now < due) {
+        cogo_result r = cogo_suspend_until(due, NULL);
+        /* ETIMEDOUT = we reached the tick (normal). Any other wake is
+         * not the schedule: report it as cancellation per contract. */
+        if (r == COGO_ETIMEDOUT) {
+            r = COGO_OK;
+        } else if (r == COGO_OK) {
+            r = COGO_ECANCELED;
+        }
+        if (r != COGO_OK) {
+            return r;
+        }
+        now = cogo_now_us();
+    }
+    cogo_us behind = pacer_commit(p, now, due);
+    if (behind_us_out) {
+        *behind_us_out = behind;
+    }
+    return COGO_OK;
+}
+
+COGO_EXPORT cogo_result cogo_pacer_advance(cogo_pacer *p)
+{
+    if (!p) {
+        return COGO_EINVAL;
+    }
+    if (p->interval_us == 0 || p->next_due == COGO_NO_DEADLINE) {
+        return COGO_OK;
+    }
+    cogo_us due = p->next_due;
+    cogo_us now = cogo_now_us();
+    pacer_commit(p, now, due);
+    return COGO_OK;
+}
+
+COGO_EXPORT cogo_result cogo_pacer_rebase(cogo_pacer *p)
+{
+    if (!p) {
+        return COGO_EINVAL;
+    }
+    if (p->interval_us) {
+        p->next_due = cogo_now_us();
+    }
+    return COGO_OK;
+}

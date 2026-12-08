@@ -30,6 +30,8 @@ if [ "$MODE" = "x86" ]; then
     echo "built: build/smoke_chan"
     $CC "${COMMON[@]}" -o build/smoke_spsc tests/smoke_spsc.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c
     echo "built: build/smoke_spsc"
+    $CC "${COMMON[@]}" -o build/smoke_timer tests/smoke_timer.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c
+    echo "built: build/smoke_timer"
     $CC "${COMMON[@]}" -o build/diag_gdb tests/diag_gdb.c $CORE_SRC
     $CC "${COMMON[@]}" -o build/diag_noyield tests/diag_noyield.c $CORE_SRC
     echo "built: diag_gdb + diag_noyield (W>=4; gdb/ptrace-free sync diagnostics)"
@@ -94,6 +96,14 @@ elif [ "$MODE" = "arm64" ]; then
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
         -o build/smoke_spsc_arm64 tests/smoke_spsc.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c
     echo "built: build/smoke_spsc_arm64"
+    clang --target=aarch64-none-linux-gnu \
+        --sysroot="$TC/aarch64-none-linux-gnu/libc" \
+        --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
+        -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
+        src/cogo/asm/make_arm64_aapcs_elf_gas.S \
+        src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
+        -o build/smoke_timer_arm64 tests/smoke_timer.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c
+    echo "built: build/smoke_timer_arm64"
 else
     echo "usage: $0 [x86|arm64] [bench]" >&2
     exit 1

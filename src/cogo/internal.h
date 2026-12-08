@@ -103,6 +103,7 @@ struct cogo_scheduler {
     int           state;          /* cogo_sched_state, g_lock held        */
     uint64_t      live;           /* live coroutine count, g_lock held    */
     int           is_default;
+    void         *timer_set;      /* lazy, owned by timer.c (opaque)      */
 };
 
 /* g_lock ordering: nothing else may be held while taking it. */
