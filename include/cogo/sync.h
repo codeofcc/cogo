@@ -1,0 +1,349 @@
+/*
+ * cogo/sync.h - mutex, condition variable, waitgroup, channel, once
+ *
+ * All of these suspend COROUTINES, not OS threads. A coroutine parked on a
+ * cogo_mutex does not occupy its scheduler thread. That is the entire point
+ * of this library; a mutex that blocked the thread would make the scheduler
+ * threads the bottleneck.
+ *
+ * These are NOT pthread_mutex_t. Do not try to share a lock between a
+ * cogo_mutex and a std::mutex/pthread_mutex_t: cogo_mutex only ever parks
+ * coroutines.
+ */
+#ifndef COGO_SYNC_H
+#define COGO_SYNC_H
+
+#include "config.h"
+#include "cogo.h"
+
+COGO_EXTERN_C_BEGIN
+
+/* ==========================================================================
+ * Inlineable objects
+ * --------------------------------------------------------------------------
+ * Mutex / condition variable / waitgroup / once are fixed-size opaque blobs
+ * with static initializers, because the common shape in real callers is
+ * "a global" or "a member of a player object" and neither wants a separate
+ * allocation or a separate destroy call.
+ *
+ * The blob size is an ABI-pinned capacity, not a guess: a build that needs a
+ * bigger implementation must bump COGO_VERSION_MAJOR, because a caller that
+ * compiled against a smaller blob would silently overflow.
+ * Each is asserted >= its real size in tests/abi_check.c.
+ * ========================================================================== */
+
+typedef struct cogo_mutex   { uint64_t _cogo_storage[8]; } cogo_mutex;    /* 64 B */
+typedef struct cogo_cond    { uint64_t _cogo_storage[8]; } cogo_cond;     /* 64 B */
+typedef struct cogo_waitgroup { uint64_t _cogo_storage[6]; } cogo_waitgroup; /* 48 B */
+typedef struct cogo_once    { uint64_t _cogo_storage[1]; } cogo_once;      /*  8 B */
+
+COGO_STATIC_ASSERT(sizeof(cogo_mutex) == 64, "cogo_mutex blob size is ABI");
+COGO_STATIC_ASSERT(sizeof(cogo_cond) == 64, "cogo_cond blob size is ABI");
+COGO_STATIC_ASSERT(sizeof(cogo_waitgroup) == 48, "cogo_waitgroup blob size is ABI");
+COGO_STATIC_ASSERT(sizeof(cogo_once) == 8, "cogo_once blob size is ABI");
+
+#define COGO_MUTEX_INIT     { { 0 } }
+#define COGO_COND_INIT      { { 0 } }
+#define COGO_WAITGROUP_INIT { { 0 } }
+#define COGO_ONCE_INIT      { { 0 } }
+
+/* [ANY] Optional explicit init. Zero-initialized storage already works
+ * (that is what COGO_MUTEX_INIT and file-scope statics give you), so these
+ * exist mainly so a caller can check for failure and so a non-zero-initialized
+ * object can be reset. Calling them on a mutex that is currently held or on a
+ * condvar with waiters returns COGO_EBADSTATE. */
+COGO_EXPORT cogo_result cogo_mutex_init(cogo_mutex *m);
+COGO_EXPORT cogo_result cogo_cond_init(cogo_cond *c);
+COGO_EXPORT cogo_result cogo_waitgroup_init(cogo_waitgroup *wg);
+COGO_EXPORT cogo_result cogo_once_init(cogo_once *o);
+
+/* [ANY] Release any resources attached after init (only needed if you used
+ * cogo_mutex_set_name / debugging features). Safe to call on a zero blob.
+ * Contract: the object must not be held and must have no waiters. */
+COGO_EXPORT cogo_result cogo_mutex_destroy(cogo_mutex *m);
+COGO_EXPORT cogo_result cogo_cond_destroy(cogo_cond *c);
+COGO_EXPORT cogo_result cogo_waitgroup_destroy(cogo_waitgroup *wg);
+
+/* ==========================================================================
+ * cogo_mutex
+ * ==========================================================================
+ * Fair-ish: a woken waiter is handed the lock directly (handoff), rather
+ * than being put back into a race against new arrivals. libgo's mutex had
+ * the same property via its rutex requeue path. */
+
+/* [ANY] Lock.
+ * Inside a coroutine: parks the coroutine, the OS thread runs others.
+ * From a plain OS thread: blocks that thread. Both are supported, because
+ * real code has both - vpc's SDL audio callback is a plain OS thread and it
+ * must be able to take the same lock a coroutine holds. */
+COGO_EXPORT cogo_result cogo_mutex_lock(cogo_mutex *m);
+
+/* [ANY] 1 = acquired now, 0 = held by someone else. Never blocks. */
+COGO_EXPORT cogo_result cogo_mutex_try_lock(cogo_mutex *m);
+
+/* [ANY] Lock with a deadline (from cogo_now_us) or a duration.
+ * COGO_ETIMEDOUT on failure; on timeout the mutex is NOT acquired. */
+COGO_EXPORT cogo_result cogo_mutex_lock_until(cogo_mutex *m, cogo_us deadline_us);
+COGO_EXPORT cogo_result cogo_mutex_lock_for(cogo_mutex *m, cogo_us duration_us);
+
+/* [ANY] Release. Must be called by the thread/coroutine that holds it.
+ * Not doing so is COGO_EPERM, detected: the blob records the holder. */
+COGO_EXPORT cogo_result cogo_mutex_unlock(cogo_mutex *m);
+
+/* [ANY] 1 if currently held. Informational only - the answer is stale the
+ * instant it returns. Do not use it to decide whether to skip a lock. */
+COGO_EXPORT int cogo_mutex_is_locked(const cogo_mutex *m);
+
+/* Convenience, mirrors libgo's std::unique_lock<co_mutex> pattern without
+ * needing a wrapper object:
+ *     cogo_mutex_lock(m);
+ *     ... critical section ...
+ *     cogo_mutex_unlock(m);
+ * There is no scoped guard in C. The recommended shape is a single entry and
+ * a single exit from the critical section; if you need multiple exits, use
+ * a goto unlock label, and tests/lint_raii.sh counts the exits so this is
+ * reviewable. */
+
+/* ==========================================================================
+ * cogo_cond
+ * ==========================================================================
+ * Deliberately pthread-style: you must already hold the mutex. That is not
+ * ceremony - it is what prevents the lost wakeup, and it is the exact shape
+ * vpc's WaitGroup needed (its comment already says libgo's cv semantics
+ * surprised it and it had to notify under the lock). */
+
+/* [ANY] Wait until notified. Re-check your predicate in a loop:
+ *
+ *     cogo_mutex_lock(&m);
+ *     while (!ready) cogo_cond_wait(&cv, &m);   // spurious wakeups are legal
+ *     cogo_mutex_unlock(&m);
+ *
+ * Returns COGO_OK on notification, COGO_ECANCELED if the coroutine was
+ * canceled while parked (predicate loop must handle this and bail out). */
+COGO_EXPORT cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m);
+
+/* [ANY] Predicate form, so the loop above is one call and cannot be written
+ * wrong. Evaluates `pred(pred_ctx)` while holding `m`.
+ * Returns COGO_OK when pred is true, COGO_ETIMEDOUT on deadline,
+ * COGO_ECANCELED on cancellation. */
+typedef int (*cogo_predicate)(void *pred_ctx);
+COGO_EXPORT cogo_result cogo_cond_wait_for(cogo_cond *c, cogo_mutex *m,
+                                           cogo_predicate pred, void *pred_ctx);
+COGO_EXPORT cogo_result cogo_cond_wait_until(cogo_cond *c, cogo_mutex *m,
+                                             cogo_us deadline_us,
+                                             cogo_predicate pred, void *pred_ctx);
+COGO_EXPORT cogo_result cogo_cond_wait_for_ms(cogo_cond *c, cogo_mutex *m,
+                                              cogo_ms timeout_ms,
+                                              cogo_predicate pred, void *pred_ctx);
+
+/* [ANY] Wake one / wake all waiters. Returns number woken (0 = nobody was
+ * waiting). Calling these WITHOUT the mutex is legal but is the classic lost
+ * wakeup risk: prefer notifying while holding the same mutex the waiter
+ * holds, which is what vpc had to learn the hard way. */
+COGO_EXPORT int cogo_cond_notify_one(cogo_cond *c);
+COGO_EXPORT int cogo_cond_notify_all(cogo_cond *c);
+
+/* Number parked right now. Diagnostic only. */
+COGO_EXPORT int cogo_cond_waiter_count(cogo_cond *c);
+
+/* ==========================================================================
+ * cogo_waitgroup
+ * ==========================================================================
+ * Counts outstanding tasks and lets a submitter wait for them. This is the
+ * thing that makes the "ctx points to a local of the submitter" lifetime
+ * rule above safe to use.
+ *
+ * vpc has its own WaitGroup class; when it moves onto cogo's, its
+ * ad-hoc adaptive spin (64 rounds of _mm_pause) becomes cogo_waitgroup_wait
+ * and its hand-written "counter went negative" panic becomes COGO_EINVAL. */
+
+/* [ANY] Add delta. A counter that would go negative is a caller bug:
+ * returns COGO_EINVAL and leaves the counter UNCHANGED (libgo's C++ version
+ * threw after already corrupting it, and its own comment records that a
+ * concurrent rollback made it worse - so this version validates first).
+ * When the count reaches 0 exactly, all waiters are woken. */
+COGO_EXPORT cogo_result cogo_waitgroup_add(cogo_waitgroup *wg, int delta);
+COGO_EXPORT cogo_result cogo_waitgroup_done(cogo_waitgroup *wg);   /* add(-1) */
+COGO_EXPORT int      cogo_waitgroup_count(cogo_waitgroup *wg);     /* [ANY] */
+
+/* [ANY] Block until the count is 0. Parks a coroutine or blocks the thread.
+ * COGO_ECANCELED if the calling coroutine is canceled. */
+COGO_EXPORT cogo_result cogo_waitgroup_wait(cogo_waitgroup *wg);
+COGO_EXPORT cogo_result cogo_waitgroup_wait_ms(cogo_waitgroup *wg, cogo_ms timeout_ms);
+
+/* [ANY] Increment the count and submit `fn(ctx)` as a coroutine, arranged so
+ * that done() happens on every exit path of the task - the equivalent of
+ * vpc's `struct Guard { ~Guard(){ _wg->Done(); } }` inside WaitGroup::Go.
+ *
+ * This is the single most-used pattern in the codebase this library came
+ * from (play/video/audio/decoder each call Go three times), so it gets a
+ * first-class entry point instead of being hand-rolled per caller.
+ *
+ * If the task cannot be created, the counter is rolled back before returning
+ * and the failure is COGO_ENOMEM/COGO_EBADSTATE via cogo_last_error(). */
+COGO_EXPORT cogo_result cogo_waitgroup_go(cogo_waitgroup *wg,
+                                          cogo_task_fn fn, void *ctx);
+COGO_EXPORT cogo_result cogo_waitgroup_go_with(cogo_waitgroup *wg,
+                                               const cogo_go_opts *opts,
+                                               cogo_task_fn fn, void *ctx);
+
+/* ==========================================================================
+ * cogo_once
+ * ========================================================================== */
+
+/* [ANY] Run `init(init_ctx)` exactly once, no matter how many coroutines or
+ * threads race here. Later calls return immediately.
+ * COGO_EINTERNAL if init itself tried to take a lock that leads back to this
+ * once (self-deadlock) - detected, not hung. */
+COGO_EXPORT cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx);
+
+/* ==========================================================================
+ * cogo_chan - channel
+ * --------------------------------------------------------------------------
+ * Two shapes, chosen at create time, and they are genuinely different
+ * machines internally:
+ *
+ *   capacity 0  -> RENDEZVOUS. No buffer at all. A push only completes when
+ *                  a pop takes the value, and the bytes are copied straight
+ *                  from the pusher's object to the popper's object while both
+ *                  are parked. This is libgo's capacity-0 behaviour
+ *                  (ChannelImpl dispatches on `if (cap_)` and the zero path
+ *                  uses pushQ_/popQ_ pointer handoff), and it is what vpc's
+ *                  `const co_chan<std::shared_ptr<IMessage>> _audioChan`
+ *                  actually is - a rendezvous point, not a queue.
+ *
+ *   capacity N  -> BUFFERED. A real FIFO of N elements. Push blocks when
+ *                  full, pop blocks when empty.
+ *
+ * Elements are fixed-size values of `elem_size` bytes, copied. There is no
+ * shared_ptr here: for pointer payloads, ownership is declared explicitly
+ * with the COGO_OWN_* flags below.
+ * ========================================================================== */
+
+typedef struct cogo_chan cogo_chan;
+
+/* Ownership of pointer payloads (elem_size == sizeof(void*)).
+ * COGO_OWN_NONE   : channel never touches the pointee. Caller's job. This is
+ *                   the default and the safe default.
+ * COGO_OWN_TAKE   : on a SUCCESSFUL push, ownership transfers to the channel;
+ *                   the channel gives it to the popper. On close, elements
+ *                   still buffered are destroyed with elem_destroy.
+ * COGO_OWN_SHARE  : elements are refcounted objects; close decrements each one.
+ *                   elem_destroy is mandatory.
+ * What "close" does with in-flight elements is spelled out per function. */
+typedef enum cogo_chan_ownership {
+    COGO_OWN_NONE  = 0,
+    COGO_OWN_TAKE  = 1,
+    COGO_OWN_SHARE = 2
+} cogo_chan_ownership;
+
+/* Destroys one element's payload. Called only for elements the channel owns
+ * (see COGO_OWN_*), never for one that was successfully popped. */
+typedef void (*cogo_elem_destroy)(void *elem, void *ctx);
+
+/* [ANY] Create. capacity 0 = rendezvous.
+ * elem_size must be >= 1 and <= COGO_CHAN_MAX_ELEM.
+ * Returns NULL on failure (cogo_last_error() explains). */
+COGO_EXPORT cogo_chan *cogo_chan_create(const char *name, size_t elem_size,
+                                        size_t capacity,
+                                        cogo_chan_ownership own,
+                                        cogo_elem_destroy elem_destroy,
+                                        void *destroy_ctx);
+
+/* [ANY] Close. Idempotent. Wakes every parked pusher and popper.
+ *   - parked poppers return COGO_ECLOSED
+ *   - parked pushers return COGO_ECLOSED and KEEP their element (ownership
+ *     never transferred, because the push never completed)
+ *   - buffered elements still queued are destroyed iff COGO_OWN_TAKE/SHARE
+ * Closing a rendezvous channel is the normal way to shut a pipeline down. */
+COGO_EXPORT cogo_result cogo_chan_close(cogo_chan *ch);
+
+/* [ANY] Destroy. Must be closed first, or COGO_EBADSTATE - so that no
+ * coroutine can be parked on a channel that no longer exists. */
+COGO_EXPORT cogo_result cogo_chan_destroy(cogo_chan *ch);
+
+/* [ANY] Blocking push. Parks a coroutine or blocks the thread.
+ * COGO_ECLOSED if closed (element not stored, caller keeps ownership). */
+COGO_EXPORT cogo_result cogo_chan_push(cogo_chan *ch, const void *elem);
+COGO_EXPORT cogo_result cogo_chan_push_until(cogo_chan *ch, const void *elem,
+                                             cogo_us deadline_us);
+COGO_EXPORT cogo_result cogo_chan_push_for(cogo_chan *ch, const void *elem,
+                                           cogo_us duration_us);
+
+/* [ANY] Non-blocking push. COGO_EAGAIN when a buffered channel is full or a
+ * rendezvous channel has no popper waiting. */
+COGO_EXPORT cogo_result cogo_chan_try_push(cogo_chan *ch, const void *elem);
+
+/* [ANY] Blocking pop into `out` (which must be elem_size bytes). */
+COGO_EXPORT cogo_result cogo_chan_pop(cogo_chan *ch, void *out);
+COGO_EXPORT cogo_result cogo_chan_pop_until(cogo_chan *ch, void *out,
+                                            cogo_us deadline_us);
+COGO_EXPORT cogo_result cogo_chan_pop_for(cogo_chan *ch, void *out,
+                                          cogo_us duration_us);
+
+/* [ANY] Non-blocking pop. COGO_EAGAIN when empty.
+ *
+ * This is the form vpc's `_audioChan.try_pop(msg)` broadcast loop needs. */
+COGO_EXPORT cogo_result cogo_chan_try_pop(cogo_chan *ch, void *out);
+
+/* [ANY] Drain everything currently buffered, in order, into `out_elems`
+ * (capacity `max`, elem_stride between items - usually elem_size).
+ * Returns count drained (>=0) or a negative cogo_result.
+ * Never parks. Handy for "handle all pending messages, then go back to
+ * sleep", which is exactly the audio channel's loop shape. */
+COGO_EXPORT int cogo_chan_drain(cogo_chan *ch, void *out_elems, size_t max,
+                                size_t elem_stride);
+
+/* [ANY] Diagnostics. */
+COGO_EXPORT size_t      cogo_chan_capacity(const cogo_chan *ch);  /* 0 = rendezvous */
+COGO_EXPORT size_t      cogo_chan_size(cogo_chan *ch);            /* buffered now */
+COGO_EXPORT int         cogo_chan_is_closed(cogo_chan *ch);
+COGO_EXPORT const char *cogo_chan_name(const cogo_chan *ch);
+
+/* Convenience for the extremely common pointer-payload channel
+ * (vpc: co_chan<std::shared_ptr<IMessage>>):
+ * pushes/pops a single void* without the caller writing sizeof(void*)
+ * everywhere. Same semantics as cogo_chan_push/pop. */
+COGO_EXPORT cogo_result cogo_chan_push_ptr(cogo_chan *ch, void *ptr);
+COGO_EXPORT cogo_result cogo_chan_pop_ptr(cogo_chan *ch, void **out);
+COGO_EXPORT cogo_result cogo_chan_try_pop_ptr(cogo_chan *ch, void **out);
+
+#define COGO_CHAN_MAX_ELEM 256
+
+/* ==========================================================================
+ * Lock-free SPSC ring (the one thing here that is safe from a signal
+ * handler or a foreign thread that must never park)
+ * --------------------------------------------------------------------------
+ * The SDL audio callback is a real OS thread that must never block and never
+ * parks a coroutine. libgo pushed frames through a mutex-protected ring
+ * buffer (audioringbuffer.h) for exactly this reason. This replaces it and
+ * makes the single-producer/single-consumer requirement part of the type
+ * instead of a comment.
+ * ========================================================================== */
+
+typedef struct cogo_spsc cogo_spsc;
+
+/* [ANY] capacity is rounded up to a power of two. Slots hold `elem_size`
+ * bytes inline; no allocation per item. */
+COGO_EXPORT cogo_spsc *cogo_spsc_create(size_t capacity, size_t elem_size);
+COGO_EXPORT cogo_result cogo_spsc_destroy(cogo_spsc *q);   /* [ANY] */
+
+/* [ANY] 1 on success, 0 when full. Never blocks, never allocates, never
+ * touches a lock. Safe to call from the SDL callback. */
+COGO_EXPORT int cogo_spsc_try_write(cogo_spsc *q, const void *elem);
+COGO_EXPORT int cogo_spsc_try_read(cogo_spsc *q, void *out);
+
+/* [ANY] Non-blocking but coroutine-friendly: on empty, a coroutine caller
+ * parks (and can be woken by cogo_spsc_notify); a plain-thread caller must
+ * use try_read. */
+COGO_EXPORT cogo_result cogo_spsc_read(cogo_spsc *q, void *out);
+
+/* [ANY] Called by a consumer that wants to park on cogo_spsc_read. */
+COGO_EXPORT void cogo_spsc_notify(cogo_spsc *q);
+
+COGO_EXPORT size_t cogo_spsc_size(cogo_spsc *q);       /* [ANY] */
+COGO_EXPORT size_t cogo_spsc_capacity(cogo_spsc *q);   /* [ANY] */
+
+COGO_EXTERN_C_END
+
+#endif /* COGO_SYNC_H */
