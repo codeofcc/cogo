@@ -41,3 +41,29 @@
 2. chan（rendezvous/buffered 两台机器）
 3. sleep_ms → 自带 timer
 4. libc hook 表 + `cogo_netio_install`（先 DYNAMIC 档）
+
+## 2026-12-08 — milestone 2: scheduler ✅ 双端全绿（commit e5b1bde）
+
+### 落地
+- `src/cogo/scheduler.c`（~1k 行）+ `src/cogo/internal.h`：worker 主环（pop→jump→settle）、
+  yield/suspend/wakeup 一次性语义（SUSPENDING 窗口由 settle 消费）、cancel 全状态、registry=(id,epoch)。
+- `tests/`：smoke_sched（16 项）、stress_cancel、bench_switch、repro_pp（2 worker 20 万 yield 复现器）、repro_*。
+- `scripts/build.sh x86|arm64` 统一构建（$TC 写法，勿手拼 clang 命令行）。
+
+### 板上多 worker 段错误：根因 = TLS（__thread）跨 jump 损坏
+- 现象：workers=4 稳定 SIGSEGV，pc=栈内、poison 干净、lr 正常。
+- 定谳实验（同代码仅一处差异）：`tls_back` 从 `__thread` 改为 task 字段 `back`——
+  repro_pp 板上 5/5 段错误 → 5/5 PASS；smoke workers=4 三连 ALL PASSED。
+- 机理（推断+实证边界）：静态 clang21 交叉 + glibc 2.27 的 TLS 计算错位；
+  单 worker 读写同一错位自洽 ⇒ 全绿是假象；多 worker 错位交叉 ⇒ 跳垃圾栈址。
+  libgo 板上稳 = g++ 9.2 编译（codegen 不同）。tls_task/tls_sched/tls_err 还在 TLS 上，隐患同源。
+- 设计定版：**协程恢复上下文（back）必须存 task 结构体，禁止 TLS**。
+
+### 测试自身两处修正
+- line90 "fresh id valid while queued"：go 返回后任务可能已 DONE（合法），断言已删，
+  token 语义由 cancel-ready（无 worker）测试覆盖。
+- stack isolation 的 POISON 报告 = 插桩与 canary_task(0xAA) 冲突误报，非 bug。
+
+### 实测
+- x86 native：smoke 16 项 0 failures（239ms）。
+- 板上：SMOKE_WORKERS=2/3/4 ALL PASSED ×3（~1.0s）、stress_cancel 干净、repro_pp 20 万 yield PASS。
