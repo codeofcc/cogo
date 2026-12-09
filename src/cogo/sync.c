@@ -646,6 +646,7 @@ typedef struct wg_impl {
     cogo_os_cv  cv_os;
     swait_list      q;
     int             count;
+    int             dying;     /* destroy in progress: refuse new adds   */
 } wg_impl;
 
 static void wg_build(void *p)
@@ -670,22 +671,22 @@ cogo_result cogo_waitgroup_add(cogo_waitgroup *wg, int delta)
         return COGO_ENOMEM;
     }
     cogo_os_mu_lock(&w->mu);
+    if (w->dying) {                    /* destroy won the race           */
+        cogo_os_mu_unlock(&w->mu);
+        return COGO_EBADSTATE;
+    }
     if (w->count + delta < 0) {        /* validate BEFORE mutating       */
         cogo_os_mu_unlock(&w->mu);
         return COGO_EINVAL;
     }
     w->count += delta;
     swait *list = NULL;
-    int wake_os = 0;
     if (w->count == 0) {
         list = w->q.head;
         w->q.head = w->q.tail = NULL;
-        wake_os = 1;
+        cogo_os_cv_bcast(&w->cv_os);   /* inside mu: no cv-after-free    */
     }
     cogo_os_mu_unlock(&w->mu);
-    if (wake_os) {
-        cogo_os_cv_bcast(&w->cv_os);
-    }
     while (list) {
         swait *next = list->next;
         cogo_wakeup_now(list->tok);
@@ -847,11 +848,16 @@ cogo_result cogo_waitgroup_destroy(cogo_waitgroup *wg)
         return COGO_OK;
     }
     cogo_os_mu_lock(&w->mu);
-    int busy = w->q.head != NULL;
-    cogo_os_mu_unlock(&w->mu);
-    if (busy) {
+    /* A trailing done() can land between the old q.head check and the
+     * free below (its bcast would then hit a destroyed cv), so gate on
+     * count too and flip `dying` while holding mu: any add() that races
+     * this section either ran before (count already 0) or sees dying. */
+    if (w->count != 0 || w->q.head != NULL) {
+        cogo_os_mu_unlock(&w->mu);
         return COGO_EBADSTATE;
     }
+    w->dying = 1;
+    cogo_os_mu_unlock(&w->mu);
     cogo_os_mu_destroy(&w->mu);
     cogo_os_cv_destroy(&w->cv_os);
     free(w);
@@ -1038,4 +1044,392 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
         }
         /* lost the race: loop and re-check */
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* rwmutex                                                             */
+/* ------------------------------------------------------------------ */
+/* Writer-priority reader/writer lock. Invariants (all under mu):
+ *   - writer == 1 implies n_readers == 0 (exclusive), and wtask/wtid name
+ *     the owner (wtask != 0 for a coroutine, 0 + wtid for an OS thread).
+ *   - rq non-empty implies writer == 1 or wq non-empty: readers only park
+ *     when a writer holds or waits, so the release that empties the reader
+ *     count always finds the next owner without scanning.
+ *   - Release order is readers first (the whole parked flock at once),
+ *     then writers: a writer releases to the reader flock, and the LAST
+ *     reader to leave hands the lock to the head writer. New readers queue
+ *     behind waiting writers, which is what makes the lock writer-priority.
+ *
+ * Batch grants return a chain of granted nodes (the nodes live on the
+ * parked coroutines' stacks and stay valid until each is woken). Wakeups
+ * run with mu released, copying `next` BEFORE waking - the same pattern
+ * as the once-path below - so a woken-and-finished coroutine tearing down
+ * its stack can never leave us walking freed memory.
+ */
+
+typedef struct rwm_impl {
+    cogo_os_mu  mu;         /* guards everything below            */
+    cogo_os_cv  cv_os;      /* OS-thread waiters (both kinds)     */
+    swait_list  rq;         /* parked readers  (coroutines)       */
+    swait_list  wq;         /* parked writers  (coroutines)       */
+    int         n_readers;  /* active readers (0 while writing)   */
+    int         writer;     /* 1 = write side held                */
+    uint64_t    wtask;      /* writer owner task id, 0 = OS thread */
+    pthread_t   wtid;
+    int         n_os;       /* OS threads waiting on cv_os        */
+} rwm_impl;
+
+static void rwm_build(void *p)
+{
+    rwm_impl *r = p;
+    cogo_os_mu_init(&r->mu);
+    cogo_os_cv_init(&r->cv_os);
+}
+
+static rwm_impl *rwm_of(cogo_rwmutex *m)
+{
+    return slot_lazy_init(m->_cogo_storage, sizeof(rwm_impl), rwm_build);
+}
+
+static int rwm_writer_is_me(const rwm_impl *r, const whoami *me)
+{
+    if (me->coro) {
+        return r->wtask != 0 && r->wtask == me->task_id;
+    }
+    return r->wtask == 0 && me->os_is_me &&
+           pthread_equal(r->wtid, pthread_self());
+}
+
+/* Caller holds mu. Grant the next owners: the whole reader flock, or one
+ * writer. Returns the head of a chain of granted nodes to wake (walk it
+ * with mu NOT held; read ->next before each wakeup). */
+static swait *rwm_release_locked(rwm_impl *r)
+{
+    swait *chain = r->rq.head;
+    if (chain) {
+        int n = 0;
+        swait *w = chain;
+        while (w) {
+            w->granted = 1;
+            n++;
+            w = w->next;
+        }
+        r->rq.head = r->rq.tail = NULL;
+        r->n_readers += n;
+        return chain;
+    }
+    swait *h = r->wq.head;
+    if (h) {
+        r->wq.head = h->next;
+        if (!r->wq.head) {
+            r->wq.tail = NULL;
+        }
+        h->next = NULL;
+        h->granted = 1;
+        r->writer = 1;
+        r->wtask = h->tok.task_id;
+        return h;
+    }
+    return NULL;
+}
+
+static void rwm_wake_chain(swait *chain)
+{
+    while (chain) {
+        swait *next = chain->next;         /* copy before waking           */
+        cogo_wakeup_now(chain->tok);
+        chain = next;
+    }
+}
+
+static int rwm_idle_locked(const rwm_impl *r)
+{
+    return !r->writer && r->n_readers == 0 &&
+           !r->rq.head && !r->wq.head && r->n_os == 0;
+}
+
+cogo_result cogo_rwmutex_rlock(cogo_rwmutex *m)
+{
+    if (!m) {
+        return COGO_EINVAL;
+    }
+    rwm_impl *r = rwm_of(m);
+    if (!r) {
+        return COGO_ENOMEM;
+    }
+    whoami me = whoami_now();
+
+    if (!me.coro) {
+        cogo_os_mu_lock(&r->mu);
+        while (r->writer || r->wq.head) {
+            r->n_os++;
+            cogo_os_cv_wait(&r->cv_os, &r->mu);
+            r->n_os--;
+        }
+        r->n_readers++;
+        cogo_os_mu_unlock(&r->mu);
+        return COGO_OK;
+    }
+
+    swait w;
+    for (;;) {
+        cogo_suspend_token tok = cogo_self_token();
+        cogo_os_mu_lock(&r->mu);
+        if (!r->writer && !r->wq.head) {
+            r->n_readers++;
+            cogo_os_mu_unlock(&r->mu);
+            return COGO_OK;
+        }
+        w.tok = tok;
+        w.granted = 0;
+        swait_push(&r->rq, &w);
+        cogo_os_mu_unlock(&r->mu);
+
+        cogo_suspend();                    /* publish-before-suspend done */
+
+        cogo_os_mu_lock(&r->mu);
+        swait_unlink(&r->rq, &w);
+        int granted = w.granted;
+        if (granted && cogo_task_canceled()) {
+            /* We own a reader slot but are dead: give it back so the
+             * writer wake chain does not wait on a ghost. */
+            r->n_readers--;
+            swait *chain = (r->n_readers == 0) ? rwm_release_locked(r) : NULL;
+            cogo_os_mu_unlock(&r->mu);
+            rwm_wake_chain(chain);
+            return COGO_ECANCELED;
+        }
+        cogo_os_mu_unlock(&r->mu);
+
+        if (granted) {
+            return COGO_OK;
+        }
+        if (cogo_task_canceled()) {
+            return COGO_ECANCELED;
+        }
+        /* spurious wake (cancel-requeue race): re-run the whole race */
+    }
+}
+
+cogo_result cogo_rwmutex_try_rlock(cogo_rwmutex *m)
+{
+    if (!m) {
+        return COGO_EINVAL;
+    }
+    rwm_impl *r = rwm_of(m);
+    if (!r) {
+        return COGO_ENOMEM;
+    }
+    cogo_os_mu_lock(&r->mu);
+    if (r->writer || r->wq.head) {
+        cogo_os_mu_unlock(&r->mu);
+        return COGO_EBUSY;                 /* a writer holds or waits      */
+    }
+    r->n_readers++;
+    cogo_os_mu_unlock(&r->mu);
+    return COGO_OK;
+}
+
+cogo_result cogo_rwmutex_wlock(cogo_rwmutex *m)
+{
+    if (!m) {
+        return COGO_EINVAL;
+    }
+    rwm_impl *r = rwm_of(m);
+    if (!r) {
+        return COGO_ENOMEM;
+    }
+    whoami me = whoami_now();
+
+    if (!me.coro) {
+        cogo_os_mu_lock(&r->mu);
+        while (r->writer || r->n_readers) {
+            r->n_os++;
+            cogo_os_cv_wait(&r->cv_os, &r->mu);
+            r->n_os--;
+        }
+        r->writer = 1;
+        r->wtask = 0;
+        r->wtid = pthread_self();
+        cogo_os_mu_unlock(&r->mu);
+        return COGO_OK;
+    }
+
+    swait w;
+    for (;;) {
+        cogo_suspend_token tok = cogo_self_token();
+        cogo_os_mu_lock(&r->mu);
+        if (!r->writer && !r->n_readers) {
+            r->writer = 1;
+            r->wtask = tok.task_id;
+            r->wtid = pthread_self();
+            cogo_os_mu_unlock(&r->mu);
+            return COGO_OK;
+        }
+        if (r->writer && rwm_writer_is_me(r, &me)) {
+            /* Handoff predates our suspend (see cogo_mutex_lock). */
+            cogo_os_mu_unlock(&r->mu);
+            return COGO_OK;
+        }
+        w.tok = tok;
+        w.granted = 0;
+        swait_push(&r->wq, &w);
+        cogo_os_mu_unlock(&r->mu);
+
+        cogo_suspend();                    /* publish-before-suspend done */
+
+        cogo_os_mu_lock(&r->mu);
+        swait_unlink(&r->wq, &w);
+        int granted = w.granted;
+        if (granted && cogo_task_canceled()) {
+            /* The lock was handed to us and we are dead: pass it on. */
+            r->writer = 0;
+            r->wtask = 0;
+            swait *chain = rwm_release_locked(r);
+            cogo_os_mu_unlock(&r->mu);
+            rwm_wake_chain(chain);
+            return COGO_ECANCELED;
+        }
+        cogo_os_mu_unlock(&r->mu);
+
+        if (granted) {
+            return COGO_OK;                /* wtask already set at handoff */
+        }
+        if (cogo_task_canceled()) {
+            return COGO_ECANCELED;
+        }
+        /* spurious wake (cancel-requeue race): re-run the whole race */
+    }
+}
+
+cogo_result cogo_rwmutex_try_wlock(cogo_rwmutex *m)
+{
+    if (!m) {
+        return COGO_EINVAL;
+    }
+    rwm_impl *r = rwm_of(m);
+    if (!r) {
+        return COGO_ENOMEM;
+    }
+    whoami me = whoami_now();
+    cogo_os_mu_lock(&r->mu);
+    if (r->writer || r->n_readers || r->wq.head) {
+        cogo_os_mu_unlock(&r->mu);
+        return COGO_EBUSY;
+    }
+    r->writer = 1;
+    if (me.coro) {
+        r->wtask = me.task_id;
+    } else {
+        r->wtask = 0;
+        r->wtid = pthread_self();
+    }
+    cogo_os_mu_unlock(&r->mu);
+    return COGO_OK;
+}
+
+cogo_result cogo_rwmutex_runlock(cogo_rwmutex *m)
+{
+    if (!m) {
+        return COGO_EINVAL;
+    }
+    rwm_impl *r = rwm_of(m);
+    if (!r) {
+        return COGO_ENOMEM;
+    }
+    cogo_os_mu_lock(&r->mu);
+    if (r->n_readers <= 0) {
+        cogo_os_mu_unlock(&r->mu);
+        return COGO_EPERM;                 /* no reader slot to give back  */
+    }
+    r->n_readers--;
+    swait *chain = NULL;
+    if (r->n_readers == 0) {
+        chain = rwm_release_locked(r);     /* readers still queued, else   */
+    }                                      /* the waiting head writer      */
+    if (r->n_os > 0) {                     /* conservative: both wait kinds */
+        cogo_os_cv_bcast(&r->cv_os);       /* share one cv                 */
+    }
+    cogo_os_mu_unlock(&r->mu);
+    rwm_wake_chain(chain);
+    return COGO_OK;
+}
+
+cogo_result cogo_rwmutex_wunlock(cogo_rwmutex *m)
+{
+    if (!m) {
+        return COGO_EINVAL;
+    }
+    rwm_impl *r = rwm_of(m);
+    if (!r) {
+        return COGO_ENOMEM;
+    }
+    whoami me = whoami_now();
+    cogo_os_mu_lock(&r->mu);
+    if (!r->writer || !rwm_writer_is_me(r, &me)) {
+        cogo_os_mu_unlock(&r->mu);
+        return COGO_EPERM;
+    }
+    r->writer = 0;
+    r->wtask = 0;
+    swait *chain = rwm_release_locked(r);
+    if (r->n_os > 0) {
+        cogo_os_cv_bcast(&r->cv_os);
+    }
+    cogo_os_mu_unlock(&r->mu);
+    rwm_wake_chain(chain);
+    return COGO_OK;
+}
+
+int cogo_rwmutex_is_idle(const cogo_rwmutex *m)
+{
+    if (!m) {
+        return 1;
+    }
+    rwm_impl *r = slot_ptr(m->_cogo_storage);
+    if (!r) {
+        return 1;                          /* never used: idle             */
+    }
+    cogo_os_mu_lock(&r->mu);
+    int idle = rwm_idle_locked(r);
+    cogo_os_mu_unlock(&r->mu);
+    return idle;
+}
+
+cogo_result cogo_rwmutex_init(cogo_rwmutex *m)
+{
+    if (!m) {
+        return COGO_EINVAL;
+    }
+    rwm_impl *old = slot_ptr(m->_cogo_storage);
+    if (old) {
+        cogo_os_mu_lock(&old->mu);
+        int bad = !rwm_idle_locked(old);
+        cogo_os_mu_unlock(&old->mu);
+        return bad ? COGO_EBADSTATE : COGO_OK;
+    }
+    return slot_lazy_init(m->_cogo_storage, sizeof(rwm_impl), rwm_build)
+               ? COGO_OK : COGO_ENOMEM;
+}
+
+cogo_result cogo_rwmutex_destroy(cogo_rwmutex *m)
+{
+    if (!m) {
+        return COGO_EINVAL;
+    }
+    rwm_impl *r = slot_ptr(m->_cogo_storage);
+    if (!r) {
+        return COGO_OK;                    /* zero blob: nothing to do     */
+    }
+    cogo_os_mu_lock(&r->mu);
+    int busy = !rwm_idle_locked(r);
+    cogo_os_mu_unlock(&r->mu);
+    if (busy) {
+        return COGO_EBADSTATE;
+    }
+    cogo_os_mu_destroy(&r->mu);
+    cogo_os_cv_destroy(&r->cv_os);
+    free(r);
+    atomic_store((_Atomic uint64_t *)m->_cogo_storage, 0);
+    return COGO_OK;
 }

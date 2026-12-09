@@ -20,6 +20,7 @@ COGO_STATIC_ASSERT(sizeof(cogo_mutex) >= 48, "cogo_mutex needs >=48B");
 COGO_STATIC_ASSERT(sizeof(cogo_cond) >= 48, "cogo_cond needs >=48B");
 COGO_STATIC_ASSERT(sizeof(cogo_waitgroup) >= 32, "cogo_waitgroup needs >=32B");
 COGO_STATIC_ASSERT(sizeof(cogo_once) >= 8, "cogo_once needs >=8B");
+COGO_STATIC_ASSERT(sizeof(cogo_rwmutex) >= 48, "cogo_rwmutex needs >=48B");
 
 /* Alignment: these blobs are uint64_t arrays, so they are 8-aligned. Any
  * implementation struct placed inside must not need more. */

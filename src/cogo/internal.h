@@ -99,6 +99,8 @@ struct cogo_task {
     cogo_task_fn   then_fn;
     void          *then_ctx;
 
+    void          *cls;           /* cogo_cls_get/set slot; zero-filled   */
+
     const char    *name;          /* not copied; must outlive the task    */
 };
 

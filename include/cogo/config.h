@@ -97,15 +97,18 @@
 #endif
 
 /* Not implemented in v1 (no callers were found in any known consumer):
- *   - coroutine-local storage (libgo CLS / co_cls / any.h / anys.h)
  *   - co_defer
- *   - co_rwmutex          (kept out on purpose: nothing used it)
  *   - debugger / listener hooks
  *   - async coroutine pool, connection pool
  *   - co_await
  *   - task affinity
  * Those are recorded in docs/REJECTED.md with the evidence for why they
- * were dropped. Do not re-add them without a caller. */
+ * were dropped. Do not re-add them without a caller.
+ * Implemented since m10 (kept out in v1 on purpose, callers exist now):
+ *   - coroutine-local storage: cogo_cls_get/set (cogo.h)
+ *   - reader/writer mutex:     cogo_rwmutex (sync.h)
+ * Multiple scheduler instances were always implemented
+ * (cogo_scheduler_create / cogo_go_opts.scheduler). */
 
 /* ------------------------------------------------------------------ */
 /* Platform detection                                                  */

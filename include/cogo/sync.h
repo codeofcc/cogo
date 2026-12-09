@@ -344,6 +344,57 @@ COGO_EXPORT void cogo_spsc_notify(cogo_spsc *q);
 COGO_EXPORT size_t cogo_spsc_size(cogo_spsc *q);       /* [ANY] */
 COGO_EXPORT size_t cogo_spsc_capacity(cogo_spsc *q);   /* [ANY] */
 
+/* ==========================================================================
+ * cogo_rwmutex - reader/writer lock (libgo CoRWMutex)
+ * --------------------------------------------------------------------------
+ * Writer-priority: while any writer is waiting, new readers queue behind it
+ * instead of slipping in - a writer cannot starve. (libgo's CoRWMutex takes
+ * a writePriority argument it then ignores; cogo fixes the behavior in the
+ * type. If a reader-priority lock is ever needed, add it as a flag then.)
+ *
+ * Readers are only counted, not identified: cogo_rwm_runlock may be called
+ * by a different task than the one that locked (keep nesting balanced
+ * yourself). The writer is exclusive and owner-checked like cogo_mutex.
+ *
+ * Same parking rules as cogo_mutex: a coroutine parks (its scheduler thread
+ * runs others); a plain OS thread blocks on the same lock. Recursion is NOT
+ * supported (a reader that takes a write lock while holding the read lock
+ * deadlocks, same as pthread's default).
+ * ========================================================================== */
+
+typedef struct cogo_rwmutex { uint64_t _cogo_storage[8]; } cogo_rwmutex; /* 64 B */
+
+COGO_STATIC_ASSERT(sizeof(cogo_rwmutex) == 64, "cogo_rwmutex blob size is ABI");
+
+#define COGO_RWMUTEX_INIT { { 0 } }
+
+/* [ANY] Optional explicit init; zero storage works. COGO_EBADSTATE if the
+ * lock is currently held or has waiters. */
+COGO_EXPORT cogo_result cogo_rwmutex_init(cogo_rwmutex *m);
+
+/* [ANY] Contract: idle (no holder, no waiter). Safe on a zero blob. */
+COGO_EXPORT cogo_result cogo_rwmutex_destroy(cogo_rwmutex *m);
+
+/* [ANY] Take the read side. Coroutine callers park when a writer holds the
+ * lock or waits; OS-thread callers block. */
+COGO_EXPORT cogo_result cogo_rwmutex_rlock(cogo_rwmutex *m);
+/* [ANY] 1 = acquired, 0 = refused (a writer holds or waits). Never blocks. */
+COGO_EXPORT cogo_result cogo_rwmutex_try_rlock(cogo_rwmutex *m);
+/* [ANY] Release the read side. */
+COGO_EXPORT cogo_result cogo_rwmutex_runlock(cogo_rwmutex *m);
+
+/* [ANY] Take the write side (exclusive). Owner-checked on unlock, like
+ * cogo_mutex: cogo_rwmutex_wunlock by anyone else is COGO_EPERM. */
+COGO_EXPORT cogo_result cogo_rwmutex_wlock(cogo_rwmutex *m);
+/* [ANY] 1 = acquired, 0 = refused (any holder or waiter). Never blocks. */
+COGO_EXPORT cogo_result cogo_rwmutex_try_wlock(cogo_rwmutex *m);
+/* [ANY] Release the write side. Must be the owner. */
+COGO_EXPORT cogo_result cogo_rwmutex_wunlock(cogo_rwmutex *m);
+
+/* [ANY] 1 if completely idle (no reader, no writer, no waiter). Informational
+ * only (libgo's IsLock); never use it to skip a lock. */
+COGO_EXPORT int cogo_rwmutex_is_idle(const cogo_rwmutex *m);
+
 COGO_EXTERN_C_END
 
 #endif /* COGO_SYNC_H */

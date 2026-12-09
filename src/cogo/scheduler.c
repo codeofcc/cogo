@@ -55,6 +55,8 @@ static size_t g_reg_count = 0;                    /* g_lock */
  * task field is negligible in realistic shapes). TODO: tls_task/tls_sched/
  * tls_err are still TLS-based; same hazard class, migrate eventually. */
 static COGO_THREAD_LOCAL cogo_task      *tls_task = NULL;
+/* cogo_cls slot for non-coroutine (plain OS thread) contexts. */
+static COGO_THREAD_LOCAL void           *tls_cls_os = NULL;
 static COGO_THREAD_LOCAL cogo_scheduler *tls_sched = NULL;
 #if defined(COGO_TSAN)
 /* This worker's own TSan fiber handle.  Adopted on thread entry via
@@ -547,6 +549,25 @@ cogo_id cogo_current_task_id(void)
     return tls_task ? tls_task->id : 0;
 }
 
+/* Coroutine-local storage. The slot rides the task (see internal.h), so it
+ * is migration-safe by construction - the same reason `back` lives there. */
+void *cogo_cls_get(void)
+{
+    if (tls_task) {
+        return tls_task->cls;
+    }
+    return tls_cls_os;
+}
+
+void cogo_cls_set(void *p)
+{
+    if (tls_task) {
+        tls_task->cls = p;
+    } else {
+        tls_cls_os = p;
+    }
+}
+
 uint64_t cogo_current_yield_count(void)
 {
     return tls_task ? atomic_load(&tls_task->yield_count) : 0;
@@ -874,6 +895,8 @@ cogo_result cogo_yield(void)
 cogo_suspend_token cogo_suspend(void)
 {
     cogo_suspend_token tok = {0, 0};
+
+
     cogo_task *self = tls_task;
     if (!self) {
         set_errf("suspend outside a coroutine");

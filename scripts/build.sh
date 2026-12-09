@@ -124,8 +124,9 @@ elif [ "$MODE" = "windows-arm64" ]; then
     # _WIN32 by design (WSAPoll is v2). -lwinmm: the scheduler requests
     # 1 ms timer resolution (timeBeginPeriod) so cond-timeout deadlines
     # are not late by a 15.6 ms system tick. Canonical target is aarch64
-    # (the Windows test box is ARM64-native); x64 exes run under emulation
-    # and are no longer used for diagnosis.
+    # (the 0.12 test box is ARM64-native). x64 also builds natively now:
+    # the x86_64 PE asm pair is vendored and a real x64 Windows box is
+    # reachable over a reverse SSH tunnel.
     ZIG=${ZIG:-$HOME/projects/mediaserver-eval/zig-get/zig/zig}
     WIN_ASM="src/cogo/asm/make_arm64_aapcs_pe_armclang.S src/cogo/asm/jump_arm64_aapcs_pe_armclang.S"
     WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c"
@@ -134,6 +135,21 @@ elif [ "$MODE" = "windows-arm64" ]; then
             -Iinclude -Isrc -Isrc/cogo \
             -o "build/${t}_win_arm64.exe" "tests/$t.c" $WIN_CORE $WIN_ASM -lwinmm
         echo "built: build/${t}_win_arm64.exe"
+    done
+
+elif [ "$MODE" = "windows-x64" ]; then
+    # x64 Windows = x86_64 PE asm pair (clang/GAS syntax, .def/.seh_* COFF
+    # metadata, same vendor pass as the arm64 armclang pair). Everything
+    # else - zig cc mingw-w64 crt, -lwinmm, suite set - is identical to
+    # windows-arm64. Intended target: a real x64 Windows box over SSH.
+    ZIG=${ZIG:-$HOME/projects/mediaserver-eval/zig-get/zig/zig}
+    WIN_ASM="src/cogo/asm/make_x86_64_ms_pe_clang_gas.S src/cogo/asm/jump_x86_64_ms_pe_clang_gas.S"
+    WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c"
+    for t in smoke_context smoke_sched smoke_sync smoke_chan smoke_spsc smoke_timer; do
+        $ZIG cc -target x86_64-windows-gnu -std=c11 -O2 -Wall \
+            -Iinclude -Isrc -Isrc/cogo \
+            -o "build/${t}_win_x64.exe" "tests/$t.c" $WIN_CORE $WIN_ASM -lwinmm
+        echo "built: build/${t}_win_x64.exe"
     done
 
 elif [ "$MODE" = "android-arm64" ] || [ "$MODE" = "android-x64" ]; then
@@ -199,9 +215,11 @@ elif [ "$MODE" = "asm-check" ]; then
     # armclang syntax; .def/.seh_* and .drectve included).
     acheck aarch64-windows-gnu "" src/cogo/asm/make_arm64_aapcs_pe_armclang.S
     acheck aarch64-windows-gnu "" src/cogo/asm/jump_arm64_aapcs_pe_armclang.S
+    acheck x86_64-windows-gnu "" src/cogo/asm/make_x86_64_ms_pe_clang_gas.S
+    acheck x86_64-windows-gnu "" src/cogo/asm/jump_x86_64_ms_pe_clang_gas.S
     [ $FAIL = 0 ] && echo "ASM CHECK ALL OK" || exit 1
 
 else
-    echo "usage: $0 [x86|arm64|windows-arm64|android-arm64|android-x64|asm-check] [bench]" >&2
+    echo "usage: $0 [x86|arm64|windows-arm64|windows-x64|android-arm64|android-x64|asm-check] [bench]" >&2
     exit 1
 fi

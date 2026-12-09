@@ -616,6 +616,331 @@ static void test_shutdown(void)
 }
 
 /* ---------------------------------------------------------------- */
+/* rwmutex: basic shapes                                            */
+/* ---------------------------------------------------------------- */
+
+static cogo_rwmutex s_rwm = COGO_RWMUTEX_INIT;
+
+static void test_rwm_basic(void)
+{
+    CHECK(cogo_rwmutex_is_idle(&s_rwm) == 1, "zero blob is idle");
+    CHECK(cogo_rwmutex_rlock(&s_rwm) == COGO_OK, "rlock on zero blob");
+    CHECK(cogo_rwmutex_is_idle(&s_rwm) == 0, "not idle with a reader");
+    CHECK(cogo_rwmutex_try_rlock(&s_rwm) == COGO_OK, "second reader shares");
+    CHECK(cogo_rwmutex_try_wlock(&s_rwm) == COGO_EBUSY, "wlock refused under readers");
+    CHECK(cogo_rwmutex_runlock(&s_rwm) == COGO_OK, "runlock 1");
+    CHECK(cogo_rwmutex_runlock(&s_rwm) == COGO_OK, "runlock 2");
+    CHECK(cogo_rwmutex_is_idle(&s_rwm) == 1, "idle after both runlocks");
+    CHECK(cogo_rwmutex_runlock(&s_rwm) == COGO_EPERM, "runlock with no holder");
+
+    CHECK(cogo_rwmutex_wlock(&s_rwm) == COGO_OK, "wlock");
+    CHECK(cogo_rwmutex_try_rlock(&s_rwm) == COGO_EBUSY, "rlock refused under writer");
+    CHECK(cogo_rwmutex_try_wlock(&s_rwm) == COGO_EBUSY, "wlock not recursive");
+    CHECK(cogo_rwmutex_wunlock(&s_rwm) == COGO_OK, "wunlock");
+    CHECK(cogo_rwmutex_is_idle(&s_rwm) == 1, "idle after wunlock");
+    CHECK(cogo_rwmutex_wunlock(&s_rwm) == COGO_EPERM, "wunlock by non-owner");
+
+    CHECK(cogo_rwmutex_init(&s_rwm) == COGO_OK, "explicit init on built blob");
+    CHECK(cogo_rwmutex_destroy(&s_rwm) == COGO_OK, "destroy idle");
+    CHECK(cogo_rwmutex_destroy(&s_rwm) == COGO_OK, "double destroy (zero blob)");
+    /* leave it idle for the async tests below */
+    CHECK(cogo_rwmutex_rlock(&s_rwm) == COGO_OK, "re-rlock for next tests");
+    CHECK(cogo_rwmutex_runlock(&s_rwm) == COGO_OK, "re-runlock");
+}
+
+/* ---------------------------------------------------------------- */
+/* rwmutex: writer priority - a queued writer beats a new reader     */
+/* ---------------------------------------------------------------- */
+
+static cogo_rwmutex s_rwp = COGO_RWMUTEX_INIT;
+static atomic_int s_rwp_writer_done;       /* writer finished its critical sec */
+static cogo_waitgroup s_rwp_wg;
+
+static cogo_result rwp_writer(void *ctx)
+{
+    (void)ctx;
+    cogo_result r = cogo_rwmutex_wlock(&s_rwp);
+    if (r != COGO_OK) {
+        return r;
+    }
+    atomic_store(&s_rwp_writer_done, 1);
+    cogo_yield();
+    cogo_rwmutex_wunlock(&s_rwp);
+    return COGO_OK;
+}
+
+static cogo_result rwp_reader(void *ctx)
+{
+    (void)ctx;
+    /* writer-priority means we cannot get the read side until the queued
+     * writer has taken AND released the lock. If we slipped in front of it
+     * (reader priority), wunlock would not have happened yet. */
+    cogo_result r = cogo_rwmutex_rlock(&s_rwp);
+    if (r != COGO_OK) {
+        return r;
+    }
+    CHECK(atomic_load(&s_rwp_writer_done) == 1,
+          "new reader must queue behind a waiting writer");
+    cogo_rwmutex_runlock(&s_rwp);
+    return COGO_OK;
+}
+
+static void test_rwm_writer_priority(void)
+{
+    atomic_store(&s_rwp_writer_done, 0);
+    cogo_waitgroup_init(&s_rwp_wg);
+
+    /* Hold the read side on THIS coroutine, so the writer must park. */
+    CHECK(cogo_rwmutex_rlock(&s_rwp) == COGO_OK, "hold read side");
+    CHECK(cogo_waitgroup_go(&s_rwp_wg, rwp_writer, NULL) == COGO_OK,
+          "writer submitted");
+    /* Spin until try_rlock says EBUSY: the primitive confirmation that the
+     * writer is queued in wq (it can only be EBUSY here because of wq).
+     * A successful try must be undone immediately - it takes a reader slot. */
+    for (int i = 0; i < 10000; i++) {
+        if (cogo_rwmutex_try_rlock(&s_rwp) == COGO_EBUSY) {
+            break;
+        }
+        CHECK(cogo_rwmutex_runlock(&s_rwp) == COGO_OK, "undo probe rlock");
+        cogo_yield();
+    }
+    CHECK(cogo_rwmutex_try_rlock(&s_rwp) == COGO_EBUSY, "writer is queued");
+    cogo_id b = cogo_waitgroup_go(&s_rwp_wg, rwp_reader, NULL);
+    CHECK(b == COGO_OK, "late reader submitted");
+
+    CHECK(cogo_rwmutex_runlock(&s_rwp) == COGO_OK, "release read side");
+    /* The writer may still be a READY task on some worker: wait for the
+     * group (writer + late reader) before asserting it ran. */
+    cogo_waitgroup_wait(&s_rwp_wg);
+    CHECK(atomic_load(&s_rwp_writer_done) == 1, "writer ran");
+    CHECK(cogo_rwmutex_is_idle(&s_rwp), "idle at end");
+    cogo_waitgroup_destroy(&s_rwp_wg);
+}
+
+/* ---------------------------------------------------------------- */
+/* rwmutex: writer exclusivity under load                            */
+/* ---------------------------------------------------------------- */
+
+static cogo_rwmutex s_rwe = COGO_RWMUTEX_INIT;
+static long long s_rwe_data;               /* guarded by s_rwe for writes  */
+static cogo_waitgroup s_rwe_wg;
+
+static cogo_result rwe_writer(void *ctx)
+{
+    long rounds = (long)(intptr_t)ctx;
+    for (long i = 0; i < rounds; i++) {
+        if (cogo_rwmutex_wlock(&s_rwe) != COGO_OK) {
+            return COGO_EPERM;
+        }
+        s_rwe_data += 100;                 /* non-atomic on purpose        */
+        cogo_yield();
+        cogo_rwmutex_wunlock(&s_rwe);
+    }
+    return COGO_OK;                        /* trampoline does the wg done */
+}
+
+static cogo_result rwe_reader(void *ctx)
+{
+    long rounds = (long)(intptr_t)ctx;
+    for (long i = 0; i < rounds; i++) {
+        if (cogo_rwmutex_rlock(&s_rwe) != COGO_OK) {
+            return COGO_EPERM;
+        }
+        cogo_yield();                      /* hold the read side a while   */
+        cogo_rwmutex_runlock(&s_rwe);
+    }
+    return COGO_OK;                        /* trampoline does the wg done */
+}
+
+static void test_rwm_write_exclusive(void)
+{
+    s_rwe_data = 0;
+    cogo_waitgroup_init(&s_rwe_wg);
+    enum { NW = 3, NR = 6, ROUNDS = 40 };
+    for (int i = 0; i < NR; i++) {
+        CHECK(cogo_waitgroup_go(&s_rwe_wg, rwe_reader,
+                                (void *)(intptr_t)ROUNDS) == COGO_OK,
+              "reader go");
+    }
+    for (int i = 0; i < NW; i++) {
+        CHECK(cogo_waitgroup_go(&s_rwe_wg, rwe_writer,
+                                (void *)(intptr_t)ROUNDS) == COGO_OK,
+              "writer go");
+    }
+    cogo_waitgroup_wait(&s_rwe_wg);
+    CHECK(s_rwe_data == (long long)NW * ROUNDS * 100,
+          "writer updates are exclusive (no lost increments)");
+    CHECK(cogo_rwmutex_is_idle(&s_rwe), "idle at end");
+    cogo_waitgroup_destroy(&s_rwe_wg);
+}
+
+/* ---------------------------------------------------------------- */
+/* rwmutex: cancel paths                                            */
+/* ---------------------------------------------------------------- */
+
+static cogo_rwmutex s_rwc = COGO_RWMUTEX_INIT;
+static atomic_int s_rwc_w2_got;
+static atomic_int s_rwc_parked;
+static cogo_waitgroup s_rwc_wg;
+
+static cogo_result rwc_writer(void *ctx)
+{
+    int idx = (int)(intptr_t)ctx;
+    cogo_result r = cogo_rwmutex_wlock(&s_rwc);
+    if (idx == 1) {
+        /* first queued writer gets canceled while parked */
+        CHECK(r == COGO_ECANCELED, "canceled writer wakes ECANCELED");
+    } else {
+        /* second queued writer inherits the grant after #1 was canceled */
+        CHECK(r == COGO_OK, "writer 2 inherits after cancel");
+        atomic_store(&s_rwc_w2_got, 1);
+        cogo_yield();
+        cogo_rwmutex_wunlock(&s_rwc);
+    }
+    cogo_waitgroup_done(&s_rwc_wg);        /* manual add: see the test */
+    return COGO_OK;
+}
+
+static void test_rwm_cancel_chain(void)
+{
+    atomic_store(&s_rwc_w2_got, 0);
+    cogo_waitgroup_init(&s_rwc_wg);
+
+    CHECK(cogo_rwmutex_rlock(&s_rwc) == COGO_OK, "hold read side");
+    /* need the task ids for cancel, so: manual add + cogo_go */
+    CHECK(cogo_waitgroup_add(&s_rwc_wg, 2) == COGO_OK, "wg add 2");
+    cogo_id w1 = cogo_go(rwc_writer, (void *)(intptr_t)1);
+    cogo_id w2 = cogo_go(rwc_writer, (void *)(intptr_t)2);
+    CHECK(w1 && w2, "writers submitted");
+    for (int i = 0; i < 10000; i++) {      /* until wq is non-empty        */
+        if (cogo_rwmutex_try_rlock(&s_rwc) == COGO_EBUSY) {
+            break;
+        }
+        cogo_rwmutex_runlock(&s_rwc);      /* undo the probe's reader slot */
+        cogo_yield();
+    }
+    /* w2 may or may not be queued yet; cancel w1, then release. */
+    CHECK(cogo_task_cancel(w1) == COGO_OK, "cancel parked writer 1");
+    CHECK(cogo_rwmutex_runlock(&s_rwc) == COGO_OK, "release read side");
+    cogo_waitgroup_wait(&s_rwc_wg);
+    CHECK(atomic_load(&s_rwc_w2_got) == 1, "writer 2 got the lock");
+    CHECK(cogo_rwmutex_is_idle(&s_rwc), "idle after cancel chain");
+    cogo_waitgroup_destroy(&s_rwc_wg);
+}
+
+/* A reader parked in the reader queue gets canceled: it must not leak
+ * its slot, whether or not the grant raced the cancel. */
+static cogo_result rwc_dead_reader(void *ctx)
+{
+    (void)ctx;
+    atomic_store(&s_rwc_parked, 1);        /* started: cancel now wakes us */
+    cogo_result r = cogo_rwmutex_rlock(&s_rwc);
+    if (r == COGO_OK) {
+        /* granted in a race with the cancel: give the slot back */
+        cogo_rwmutex_runlock(&s_rwc);
+    } else {
+        CHECK(r == COGO_ECANCELED, "canceled reader wakes ECANCELED");
+    }
+    cogo_waitgroup_done(&s_rwc_wg);        /* manual add: see the test */
+    return COGO_OK;
+}
+
+static void test_rwm_cancel_reader(void)
+{
+    atomic_store(&s_rwc_parked, 0);
+    cogo_waitgroup_init(&s_rwc_wg);
+    CHECK(cogo_waitgroup_add(&s_rwc_wg, 1) == COGO_OK, "wg add 1");
+    /* Hold the read side so the dead reader parks in the reader queue.
+     * Cancel before the task starts would short-circuit it to DONE
+     * (it never runs again, so no done()), so wait for the park flag. */
+    CHECK(cogo_rwmutex_rlock(&s_rwc) == COGO_OK, "hold read side");
+    cogo_id r1 = cogo_go(rwc_dead_reader, NULL);
+    CHECK(r1 != 0, "reader submitted");
+    while (!atomic_load(&s_rwc_parked)) {
+        cogo_yield();                      /* let it start and park     */
+    }
+    CHECK(cogo_task_cancel(r1) == COGO_OK, "cancel parked reader");
+    CHECK(cogo_rwmutex_runlock(&s_rwc) == COGO_OK, "release read side");
+    cogo_waitgroup_wait(&s_rwc_wg);
+    CHECK(cogo_rwmutex_is_idle(&s_rwc), "no reader slot leaked");
+    cogo_waitgroup_destroy(&s_rwc_wg);
+}
+
+/* ---------------------------------------------------------------- */
+/* CLS: per-coroutine storage rides the task, not TLS               */
+/* ---------------------------------------------------------------- */
+
+struct cls_marker { int id; };
+static struct cls_marker s_cls_marks[20];
+static atomic_int s_cls_bad;
+static cogo_waitgroup s_cls_wg;
+
+static cogo_result cls_worker(void *ctx)
+{
+    struct cls_marker *me = ctx;
+    cogo_cls_set(me);
+    /* Cross many yields: with m9 fcontext a task migrates between workers,
+     * so a TLS-based slot would break here (the very bug class the iron
+     * rule "no cross-jump state in TLS" exists for). */
+    for (int i = 0; i < 10; i++) {
+        struct cls_marker *got = cogo_cls_get();
+        if (got != me) {
+            atomic_fetch_add(&s_cls_bad, 1);
+        }
+        cogo_yield();
+    }
+    if (cogo_cls_get() != me) {
+        atomic_fetch_add(&s_cls_bad, 1);
+    }
+    cogo_waitgroup_done(&s_cls_wg);
+    return COGO_OK;
+}
+
+static void test_cls_migration(void)
+{
+    atomic_store(&s_cls_bad, 0);
+    cogo_waitgroup_init(&s_cls_wg);
+    for (int i = 0; i < 20; i++) {
+        s_cls_marks[i].id = i;
+        CHECK(cogo_waitgroup_go(&s_cls_wg, cls_worker, &s_cls_marks[i]) == COGO_OK,
+              "cls task go");
+    }
+    cogo_waitgroup_wait(&s_cls_wg);
+    CHECK(atomic_load(&s_cls_bad) == 0, "cls survives yields and migration");
+    CHECK(cogo_cls_get() == NULL, "main coroutine has its own NULL slot");
+    cogo_waitgroup_destroy(&s_cls_wg);
+}
+
+static cogo_result cls_os_thread_body(void *ctx)
+{
+    atomic_int *seen = ctx;
+    atomic_store(seen, (cogo_cls_get() == NULL)); /* fresh TLS per OS thread */
+    cogo_cls_set((void *)(intptr_t)42);
+    if (cogo_cls_get() != (void *)(intptr_t)42) {
+        atomic_store(seen, 0);
+    }
+    return COGO_OK;
+}
+
+static void test_cls_os_thread(void)
+{
+    static atomic_int seen;
+    atomic_store(&seen, 0);
+    cogo_id t = cogo_spawn_thread(cls_os_thread_body, &seen);
+    CHECK(t != 0, "spawn_thread submitted");
+    /* cogo_spawn_thread has no waitgroup integration; poll for completion */
+    for (int i = 0; i < 2000 && !atomic_load(&seen); i++) {
+        msleep(1);
+    }
+    CHECK(atomic_load(&seen) == 1, "OS-thread fallback slot works per thread");
+    /* main thread (not a coroutine): own slot, independent of coroutines */
+    cogo_cls_set((void *)(intptr_t)7);
+    CHECK(cogo_cls_get() == (void *)(intptr_t)7, "main-thread slot set/get");
+    cogo_cls_set(NULL);
+}
+
+/* ---------------------------------------------------------------- */
+
 
 int main(void)
 {
@@ -636,6 +961,13 @@ int main(void)
     RUN_TEST(test_deadline_unsupported, "deadline variants EUNSUPPORTED");
     RUN_TEST(test_mutex_lifecycle, "mutex init/destroy lifecycle");
     RUN_TEST(test_handoff_fairness, "handoff fairness");
+    RUN_TEST(test_rwm_basic, "rwmutex basic shapes");
+    RUN_TEST(test_rwm_writer_priority, "rwmutex writer priority");
+    RUN_TEST(test_rwm_write_exclusive, "rwmutex write exclusivity under load");
+    RUN_TEST(test_rwm_cancel_chain, "rwmutex cancel chain (writer 2 inherits)");
+    RUN_TEST(test_rwm_cancel_reader, "rwmutex canceled reader returns slot");
+    RUN_TEST(test_cls_migration, "cls rides the task across yields/migration");
+    RUN_TEST(test_cls_os_thread, "cls OS-thread fallback + main thread");
     RUN_TEST(test_shutdown, "stats+shutdown");
 
     double dt = now_ms() - t0;

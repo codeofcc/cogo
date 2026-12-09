@@ -544,3 +544,59 @@ fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm—�
 - runall.ps1 更新（补 smoke_context 入列）。
 - 尚未验证：fcontext 下 winpthreads mutex 形态（os.h SRWLOCK 修复仍保留，
   与后端无关）；WSAPoll netio 仍在册 v2。
+
+## M10 - 缺口③收口：CLS + 多调度器验证 + rwmutex；x64 PE asm 补齐 (2026-12-09)
+
+### libgo 勘察 → cogo 落点
+- libgo CLS = co_local_storage.h（location→any map + OS 线程回退）；rwmutex =
+  routine_sync/shared_mutex.h（CAS 自旋，writePriority 字段**被忽略**——读者
+  流可饿死写者）。cogo 取其形、补其短：CLS 槽 = cogo_task.cls 字段（calloc
+  零填 → 默认 NULL 自动成立），OS 线程回退 tls_cls_os；rwmutex writer-
+  priority 写死在类型里，读者计数不识别（runlock 可跨任务调用），writer 独占
+  owner-checked，无递归（持读再写 = 死锁），parking 规则同 mutex。
+
+### 两个真库 bug（本轮实证）
+- **wg destroy TOCTOU**：destroy 查完 q.head 与 free 之间，尾部 done() 挤入
+  add(-1)，unlock 后 bcast 打在已销毁 cv 上（TSan 10 warning：cv destroy
+  时序 + slot UAF）。修复：destroy 在 mu 内查 count/q.head、翻 dying 标志，
+  add 见 dying 拒绝返回 EBADSTATE；bcast 移入 mu 内。TSan 复验 0 warning。
+- **rwmutex release 授权顺序**：原实现先放 rq 读者链、无视 wq 排队写者——
+  writer-priority 语义必须落在 release（wq 非空先授权写者，读者链等下一
+  轮 wunlock），否则读者流饿死写者。此前测试全绿纯系时序巧合。
+
+### 测试教训（观察者效应 + cancel 语义）
+- **fprintf/mu 往返/TSan 慢速全部掩盖时序竞态**；relaxed atomic 是唯一近似
+  中性探针（x86=普通 mov）；`(void)rr;` 纯 codegen 形态也能翻转竞态结局
+  （8/8 FAIL）。commit 前全量 grep 剥探针（cogo_dbg_|g_dbg_|PROBE|\[RWM\]）。
+- cancel_reader 两版错误：go 后立即 cancel 命中「queued, never started:
+  it never runs again」短路语义（函数体不跑、无 done、wg 悬挂）；yield 后
+  cancel 竞态命中 ENOENT。定版编排 = park 握手（dead_reader 先置
+  s_rwc_parked 再 rlock，主等标志后 cancel）。
+- writer_priority 断言竞态：主 runlock 后立即 CHECK，writer 可能还在某
+  worker 的 READY 队列——先 cogo_waitgroup_wait 再断言。
+- abi_check 编译：-std=c11 下 glibc 头默认不暴露 clock_gettime，需
+  -D_POSIX_C_SOURCE=200809L。
+
+### 终验数据
+- x86：六套件（context/sched/sync/chan/spsc/timer）ALL PASSED，多 worker
+  默认档；smoke_context 6.4 ns/switch；abi_check PASSED（rwmutex ≥48B 编译
+  期断言在列）；TSan 0 warning + ALL PASSED。
+- smoke_sync 现含 10 用例：mutex_lifecycle/handoff_fairness/rwm_basic/
+  writer_priority/write_exclusive/cancel_chain/cancel_reader/cls_migration/
+  cls_os_thread/shutdown。
+
+### x64 PE asm 补齐（vendor + build.sh windows-x64 档）
+- 仓库原本 x86_64 只有 SysV ELF/MachO 对；补 vendor
+  make/jump_x86_64_ms_pe_clang_gas.S（clang/GAS 语法，.def/.seh_* COFF
+  元数据，与 arm64 armclang 对同款 vendor 流程，license 头原样）。
+- context.c extern 符号名（make_fcontext/jump_fcontext）与 boost ABI 一致，
+  零改动对接；zig cc x86_64-windows-gnu 一次编过。
+- build.sh 新增 windows-x64 档（六套件）+ asm-check 2 对（现 24 对全 OK）；
+  windows-arm64 注释更新（x64 不再只是模拟层）。目标：真 x64 Windows 盒子
+  经反向 SSH 隧道实测（-R 127.0.0.1:2299:127.0.0.1:22，本机 ssh -p 2299
+  进 Windows sshd），exe + runall_x64.ps1（Start-Process -PassThru +
+  WaitForExit 真值法）已备好待隧道。
+
+### 尚未验证
+- x64 Windows 实测六套件 + ns/switch 基准（待隧道）。
+- WSAPoll netio 仍在册 v2；macOS/BSD kqueue 仍在册。

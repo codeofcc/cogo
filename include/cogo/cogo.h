@@ -133,6 +133,18 @@ COGO_EXPORT void cogo_task_stats(uint64_t *created, uint64_t *done,
 /* [CORO] Id of the current coroutine. 0 when not in one. Ids start at 1. */
 COGO_EXPORT cogo_id cogo_current_task_id(void);
 
+/* [CORO] Per-coroutine storage slot (libgo CLS / co_cls). The slot lives on
+ * the task, so the value survives suspends and worker migration and dies
+ * with the coroutine - exactly the semantics of a C++ `captured lambda
+ * state` without the lambda. NULL until set; each coroutine starts with
+ * its own slot, a child spawned later does NOT inherit it.
+ *
+ * From a plain OS thread these read/write a thread-local slot instead,
+ * matching libgo's fallback (handy for the init/main path that seeds
+ * context a coroutine later reads). */
+COGO_EXPORT void *cogo_cls_get(void);
+COGO_EXPORT void  cogo_cls_set(void *p);
+
 /* [CORO] How many times this coroutine has been switched (libgo's
  * GetCurrentTaskYieldCount). A suspiciously high number is the signature of
  * a spin-wait bug - that is exactly how the video-only clock deadlock was
