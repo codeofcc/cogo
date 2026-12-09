@@ -693,8 +693,17 @@ fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm—�
   warnings；0.12（ARM64 zig）7 套全绿（netio ×4）；x64 MSVC 真机
   netio ×3 soak + context/sync/chan/spsc/timer 全绿；Android NDK
   aarch64 七套编译全 OK（bionic 无 -lpthread）。
-- **已知低频 flaky（非本里程碑引入）**：x64 MSVC smoke_sched 偶发
-  （m13 头 12 跑 1 挂 4 failures，m12 头 14 连绿）：场景 5 wakeup 对
-  RUNNING 态按契约丢弃 + 场景 9/14 task_count 观察超时——「主线程
-  观察调度器状态」时序竞态，与 netio 改动无路径交集；Linux/ARM64
-  未复现。修复待用户定夺（测试侧重试 or 契约加投递语义）。
+- **已知低频 flaky（已定位 + 已修复）**：x64 MSVC smoke_sched 偶发
+  （修复前 m13 头 12 跑 1 挂 4 failures）。**单根因 = 场景 5 的 wakeup
+  竞速 + live 泄漏连带**：A 协程「写 token → 抢 g_lock 进 SUSPENDING」
+  与 B 协程「读 token → 抢锁 wakeup」竞速——SRWLOCK 非公平 +
+  worker settle 持锁 free(1MB 栈) 拉长窗口，B 插队先持锁、读到
+  A=RUNNING → 公开 one-shot 契约丢弃（返 0 无投递）→ A park 无人
+  唤醒永卡 → A 未 finish → `live` 永不减 → 场景 9/14 的
+  `task_count()==0` **连带**失败（本身无辜）。证据：现场 r_sched.out
+  中场景 7「5000 对 suspend/wake, woken=5000」零丢失（投递路径健康）
+  、三 FAIL 同跑、场景 9/14 均为计数断言。**修复 = 测试侧 w5_b 重试
+  wakeup 至落地**（正常路径单次调用零延迟；丢弃竞态命中时 ≤1ms 重试，
+  2s 超时内必中）——不动公开 one-shot 契约（定版，场景 12/13 锁定）；
+  库侧 zero diff。修复后：MSVC x64 20 连绿（原 12 跑 1 挂）、Linux
+  O2×2 + TSan 0 warnings、0.12 ARM64 绿。

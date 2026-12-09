@@ -258,7 +258,15 @@ static cogo_result w5_b(void *ctx)
     (void)ctx;
     POLL_UNTIL(s_tok5.task_id != 0, 2000);
     CHECK(poll_ok, "B saw A's token");
-    atomic_store(&s_w5_b_ok, cogo_wakeup(s_tok5, NULL, NULL));
+    /* A publishes the token a few instructions before it grabs g_lock
+     * to enter SUSPENDING. Under lock contention (workers free 1 MiB
+     * stacks while holding it) B can win that race and observe A still
+     * RUNNING, where the public one-shot contract drops the wakeup and
+     * returns 0 - A would then park with nobody to wake it. Retry until
+     * the wakeup lands; on the normal path the first call returns 1. */
+    int rc = 0;
+    POLL_UNTIL((rc = cogo_wakeup(s_tok5, NULL, NULL)) == 1, 2000);
+    atomic_store(&s_w5_b_ok, rc);
 
     return COGO_OK;
 }
