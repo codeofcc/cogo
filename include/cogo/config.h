@@ -9,6 +9,16 @@
 #ifndef COGO_CONFIG_H
 #define COGO_CONFIG_H
 
+/* nanosleep/CLOCK_MONOTONIC are hidden under -std=c11 (strict ANSI) unless
+ * _POSIX_C_SOURCE >= 199309L is defined before <time.h> is FIRST included.
+ * config.h is the root of every cogo header chain (public cogo.h/sync.h and
+ * internal internal.h/os.h), so this is the earliest reliable point: a TU
+ * that includes sync.h before internal.h must already have the feature macro
+ * set when time.h is pulled in further down the chain. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 199309L
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>

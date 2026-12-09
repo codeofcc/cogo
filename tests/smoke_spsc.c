@@ -7,12 +7,17 @@
  * with try_write + yield backpressure / odd elem_size / notify without a
  * waiter / destroy refuses while a waiter is parked.
  */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 199309L /* nanosleep/CLOCK_MONOTONIC under -std=c11 */
+#endif
 #include <stdatomic.h>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +27,7 @@
 #include "cogo/sync.h"
 
 static int g_fail = 0;
+static int poll_ok; /* set by POLL_UNTIL, read by CHECK right after */
 #define CHECK(cond, msg)                                                   \
     do {                                                                   \
         if (!(cond)) {                                                     \
@@ -29,6 +35,19 @@ static int g_fail = 0;
             g_fail++;                                                      \
         }                                                                  \
     } while (0)
+
+/* MSVC: pthread.h unavailable; thin CreateThread shim (same call shapes) */
+#if defined(_WIN32)
+typedef HANDLE cogo_th_t;
+#define TH_CREATE(th, fn, arg)                                             \
+    (*(th) = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(fn), (arg), 0, NULL))
+#define TH_JOIN(th)                                                        \
+    do { WaitForSingleObject(*(th), INFINITE); CloseHandle(*(th)); } while (0)
+#else
+typedef pthread_t cogo_th_t;
+#define TH_CREATE(th, fn, arg) (pthread_create((th), NULL, (fn), (arg)))
+#define TH_JOIN(thp) pthread_join((*(thp)), NULL)
+#endif
 
 static void msleep(int ms)
 {
@@ -40,15 +59,16 @@ static void msleep(int ms)
 #endif
 }
 
+/* MSVC has no GNU statement expressions; poll with a plain statement + poll_ok */
 #define POLL_UNTIL(cond, timeout_ms)                                       \
-    ({                                                                     \
+    do {                                                                   \
         int _ok = 0;                                                       \
         for (int _i = 0; _i < (timeout_ms); _i++) {                        \
             if (cond) { _ok = 1; break; }                                  \
             msleep(1);                                                     \
         }                                                                  \
-        _ok;                                                               \
-    })
+        poll_ok = _ok;                                                     \
+    } while (0)
 
 #define RUN_TEST(fn, label)                                                \
     do {                                                                   \
@@ -162,14 +182,14 @@ static void test_soak(void)
     CHECK(s_soak_q != NULL, "create ok");
     atomic_store(&s_soak_bad, 0);
 
-    pthread_t th;
-    pthread_create(&th, NULL, soak_consumer, NULL);
+    cogo_th_t th;
+    TH_CREATE(&th, soak_consumer, NULL);
     for (uint64_t i = 0; i < SOAK_N; i++) {
         while (!cogo_spsc_try_write(s_soak_q, &i)) {
             /* full: spin - the producer in the SDL shape never parks */
         }
     }
-    pthread_join(th, NULL);
+    TH_JOIN(&th);
 
     CHECK(atomic_load(&s_soak_bad) == 0, "soak sequence intact");
     CHECK(atomic_load(&s_soak_got) == SOAK_N, "soak count exact");
@@ -204,15 +224,16 @@ static void test_coro_consumer_park(void)
     cogo_go(park_consumer, s_park_q); /* ctx owns the queue reference */
 
     /* Give the coroutine a chance to reach cogo_spsc_read and park. */
-    CHECK(POLL_UNTIL(cogo_spsc_size(s_park_q) == 0, 50), "still empty");
+    POLL_UNTIL(cogo_spsc_size(s_park_q) == 0, 50);
+    CHECK(poll_ok, "still empty");
     msleep(200); /* park window: TSan slowdown safe */
 
     uint64_t val = 0xC0FFEE;
     CHECK(cogo_spsc_try_write(s_park_q, &val) == 1, "producer writes");
     cogo_spsc_notify(s_park_q); /* wake the parked consumer */
 
-    CHECK(POLL_UNTIL(atomic_load(&s_park_done) == 1, 2000),
-          "consumer woke and finished");
+    POLL_UNTIL(atomic_load(&s_park_done) == 1, 2000);
+    CHECK(poll_ok, "consumer woke and finished");
     CHECK(atomic_load(&s_park_value) == (long)val, "value delivered");
 
     /* Drain so destroy sees an empty, waiter-free queue. */
@@ -283,12 +304,12 @@ static void test_bursty_window(void)
 
     cogo_go(burst_consumer, g_burst_q);
 
-    pthread_t th;
-    pthread_create(&th, NULL, burst_producer, NULL);
-    pthread_join(th, NULL);
+    cogo_th_t th;
+    TH_CREATE(&th, burst_producer, NULL);
+    TH_JOIN(&th);
 
-    CHECK(POLL_UNTIL(atomic_load(&s_burst_done) != 0, 5000),
-          "consumer finished");
+    POLL_UNTIL(atomic_load(&s_burst_done) != 0, 5000);
+    CHECK(poll_ok, "consumer finished");
     CHECK(atomic_load(&s_burst_done) == 1, "consumer ok");
     uint64_t want = 0;
     for (uint64_t i = 0; i < (uint64_t)(BURST_ROUNDS * BURST_SIZE); i++) {
@@ -436,7 +457,8 @@ static void test_destroy_refuses_parked(void)
     uint64_t val = 7;
     cogo_spsc_try_write(q, &val);
     cogo_spsc_notify(q);
-    CHECK(POLL_UNTIL(atomic_load(&s_ref_done) == 1, 2000), "consumer done");
+    POLL_UNTIL(atomic_load(&s_ref_done) == 1, 2000);
+    CHECK(poll_ok, "consumer done");
 
     uint64_t sink;
     while (cogo_spsc_try_read(q, &sink)) {

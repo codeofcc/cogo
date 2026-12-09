@@ -9,12 +9,17 @@
  * new/reset/cancel/expired + fd attach / pacer tick rhythm, slip
  * rebase, set_interval, advance, disabled / 1000-timer soak.
  */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 199309L /* nanosleep/CLOCK_MONOTONIC under -std=c11 */
+#endif
 #include <stdatomic.h>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +32,7 @@
 #include "../src/cogo/internal.h"
 
 static int g_fail = 0;
+static int poll_ok; /* set by POLL_UNTIL, read by CHECK right after */
 #define CHECK(cond, msg)                                                   \
     do {                                                                   \
         if (!(cond)) {                                                     \
@@ -34,6 +40,19 @@ static int g_fail = 0;
             g_fail++;                                                      \
         }                                                                  \
     } while (0)
+
+/* MSVC: pthread.h unavailable; thin CreateThread shim (same call shapes) */
+#if defined(_WIN32)
+typedef HANDLE cogo_th_t;
+#define TH_CREATE(th, fn, arg)                                             \
+    (*(th) = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(fn), (arg), 0, NULL))
+#define TH_JOIN(th)                                                        \
+    do { WaitForSingleObject(*(th), INFINITE); CloseHandle(*(th)); } while (0)
+#else
+typedef pthread_t cogo_th_t;
+#define TH_CREATE(th, fn, arg) (pthread_create((th), NULL, (fn), (arg)))
+#define TH_JOIN(thp) pthread_join((*(thp)), NULL)
+#endif
 
 static void msleep(int ms)
 {
@@ -45,15 +64,16 @@ static void msleep(int ms)
 #endif
 }
 
+/* MSVC has no GNU statement expressions; poll with a plain statement + poll_ok */
 #define POLL_UNTIL(cond, timeout_ms)                                       \
-    ({                                                                     \
+    do {                                                                   \
         int _ok = 0;                                                       \
         for (int _i = 0; _i < (timeout_ms); _i++) {                        \
             if (cond) { _ok = 1; break; }                                  \
             msleep(1);                                                     \
         }                                                                  \
-        _ok;                                                               \
-    })
+        poll_ok = _ok;                                                     \
+    } while (0)
 
 #define RUN_TEST(fn, label)                                                \
     do {                                                                   \
@@ -102,7 +122,8 @@ static void test_timer_after_fires(void)
     cogo_us t0 = cogo_now_us();
     cogo_timer_id id = cogo_timer_after(ts, 30 * 1000, fired_task, NULL);
     CHECK(id.id != 0, "timer_after ok");
-    CHECK(POLL_UNTIL(atomic_load(&s_fired) == 1, 2000), "callback fired");
+    POLL_UNTIL(atomic_load(&s_fired) == 1, 2000);
+    CHECK(poll_ok, "callback fired");
     cogo_us dt = (cogo_us)atomic_load(&s_fired_at) - t0;
     CHECK(dt >= 25 * 1000, "not early");
     CHECK(dt < 1500 * 1000, "not absurdly late");
@@ -139,8 +160,8 @@ static void test_timer_order(void)
                                             ord_task, (void *)idx[k]);
         CHECK(id.id != 0, "schedule ok");
     }
-    CHECK(POLL_UNTIL(atomic_load(&s_ord_done) == ORD_N, 3000),
-          "all five fired");
+    POLL_UNTIL(atomic_load(&s_ord_done) == ORD_N, 3000);
+    CHECK(poll_ok, "all five fired");
     for (int i = 1; i < ORD_N; i++) {
         CHECK(atomic_load(&s_ord_at[i]) >= atomic_load(&s_ord_at[i - 1]),
               "fired in deadline order");
@@ -167,7 +188,8 @@ static void test_cancel(void)
 
     /* cancel after it already ran */
     cogo_timer_id id2 = cogo_timer_after(ts, 1, fired_task, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_fired) == 1, 1000), "short timer ran");
+    POLL_UNTIL(atomic_load(&s_fired) == 1, 1000);
+    CHECK(poll_ok, "short timer ran");
     CHECK(cogo_timer_cancel(ts, id2) == 0, "cancel after run returns 0");
 }
 
@@ -186,7 +208,8 @@ static void test_reschedule(void)
     CHECK(id.id != 0, "schedule ok");
     /* pull it in to 30ms */
     CHECK(cogo_timer_reschedule(ts, id, t0 + 30 * 1000) == 1, "reschedule ok");
-    CHECK(POLL_UNTIL(atomic_load(&s_fired) == 1, 1000), "rescheduled fired");
+    POLL_UNTIL(atomic_load(&s_fired) == 1, 1000);
+    CHECK(poll_ok, "rescheduled fired");
     cogo_us dt = (cogo_us)atomic_load(&s_fired_at) - t0;
     CHECK(dt < 300 * 1000, "fired at the NEW time, not the old one");
 
@@ -207,7 +230,8 @@ static void test_past_and_pending(void)
     cogo_us past = cogo_now_us() - 1000000; /* 1s ago */
     cogo_timer_id id = cogo_timer_at(ts, past, fired_task, NULL);
     CHECK(id.id != 0, "past schedule ok");
-    CHECK(POLL_UNTIL(atomic_load(&s_fired) == 1, 1000), "past fires ASAP");
+    POLL_UNTIL(atomic_load(&s_fired) == 1, 1000);
+    CHECK(poll_ok, "past fires ASAP");
 
     /* pending counts */
     cogo_timer_id a = cogo_timer_after(ts, 500 * 1000, fired_task, NULL);
@@ -263,7 +287,8 @@ static void test_sleep(void)
     /* coroutine path */
     atomic_store(&s_slept_us, 0);
     cogo_go(sleeper, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_slept_us) != 0, 2000), "coro slept");
+    POLL_UNTIL(atomic_load(&s_slept_us) != 0, 2000);
+    CHECK(poll_ok, "coro slept");
     CHECK(atomic_load(&s_slept_us) >= 25, "coro sleep >= ~30ms");
 
     /* plain thread path */
@@ -338,8 +363,8 @@ static void test_suspend_until(void)
     /* timeout path */
     atomic_store(&s_until_result, -1);
     cogo_go(until_timeout, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_until_result) >= 0, 3000),
-          "timeout path finished");
+    POLL_UNTIL(atomic_load(&s_until_result) >= 0, 3000);
+    CHECK(poll_ok, "timeout path finished");
     CHECK(atomic_load(&s_until_result) == COGO_ETIMEDOUT,
           "deadline with no wakeup -> ETIMEDOUT");
 
@@ -347,11 +372,11 @@ static void test_suspend_until(void)
     atomic_store(&s_until_result, -1);
     atomic_store(&s_wake_target, 0);
     cogo_go(until_woken_publish, NULL);
-    pthread_t th;
-    pthread_create(&th, NULL, late_waker, NULL);
-    pthread_join(th, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_until_result) >= 0, 3000),
-          "wakeup path finished");
+    cogo_th_t th;
+    TH_CREATE(&th, late_waker, NULL);
+    TH_JOIN(&th);
+    POLL_UNTIL(atomic_load(&s_until_result) >= 0, 3000);
+    CHECK(poll_ok, "wakeup path finished");
     CHECK(atomic_load(&s_until_result) == COGO_OK,
           "woken before deadline -> OK");
 
@@ -433,7 +458,8 @@ static void test_pacer_rhythm(void)
     atomic_store(&s_pace_result, -1);
     atomic_store(&s_pace_ticks, 0);
     cogo_go(pacer_task, p);
-    CHECK(POLL_UNTIL(atomic_load(&s_pace_result) >= 0, 4000), "ticks done");
+    POLL_UNTIL(atomic_load(&s_pace_result) >= 0, 4000);
+    CHECK(poll_ok, "ticks done");
     CHECK(atomic_load(&s_pace_result) == COGO_OK, "ticks ok");
     for (int i = 0; i < 4; i++) {
         long iv = atomic_load(&s_pace_intervals[i]);
@@ -485,7 +511,8 @@ static void test_pacer_slip_rebase(void)
     msleep(80);
     atomic_store(&s_slip_res, -1);
     cogo_go(slip_body, p);
-    CHECK(POLL_UNTIL(atomic_load(&s_slip_res) >= 0, 2000), "slip tick done");
+    POLL_UNTIL(atomic_load(&s_slip_res) >= 0, 2000);
+    CHECK(poll_ok, "slip tick done");
     CHECK(atomic_load(&s_slip_res) == COGO_OK, "tick after slip ok");
     CHECK((cogo_us)atomic_load(&s_slip_behind) > 30 * 1000,
           "behind reports the slip");
@@ -493,8 +520,8 @@ static void test_pacer_slip_rebase(void)
     /* next tick is one fresh interval from NOW (rebased), not immediate */
     atomic_store(&s_slip2_res, -1);
     cogo_go(slip2_body, p);
-    CHECK(POLL_UNTIL(atomic_load(&s_slip2_res) >= 0, 2000),
-          "second tick done");
+    POLL_UNTIL(atomic_load(&s_slip2_res) >= 0, 2000);
+    CHECK(poll_ok, "second tick done");
     CHECK(atomic_load(&s_slip2_res) == COGO_OK, "second tick ok");
     CHECK(atomic_load(&s_slip2_behind) < 5000, "fresh interval, no debt");
     CHECK(atomic_load(&s_slip2_dt) >= 20 * 1000, "waited a fresh interval");
@@ -576,13 +603,14 @@ static void test_soak(void)
     }
     CHECK(canceled == 100, "canceled 100");
 
-    CHECK(POLL_UNTIL(atomic_load(&s_soak_fired) == SOAK_N - 100, 8000),
-          "all non-canceled fired");
+    POLL_UNTIL(atomic_load(&s_soak_fired) == SOAK_N - 100, 8000);
+    CHECK(poll_ok, "all non-canceled fired");
     /* canceled entries are lazily deleted at dispatch: wait for the
      * driver to pop them all. The polling loop takes ts->mu every
      * iteration and races the dispatch thread for it, so this drain is
      * paced by the poll, not by the heap - give it room. */
-    CHECK(POLL_UNTIL(cogo_timer_pending(ts) == 0, 8000), "all drained");
+    POLL_UNTIL(cogo_timer_pending(ts) == 0, 8000);
+    CHECK(poll_ok, "all drained");
     msleep(150); /* give canceled ones a chance to (wrongly) fire */
     CHECK(atomic_load(&s_soak_fired) == SOAK_N - 100,
           "canceled slice never fired");

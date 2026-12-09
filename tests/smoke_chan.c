@@ -10,12 +10,17 @@
  * convenience API / cancel of a parked popper / rendezvous pipeline
  * shutdown (the audio-channel loop shape).
  */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 199309L /* nanosleep/CLOCK_MONOTONIC under -std=c11 */
+#endif
 #include <stdatomic.h>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +30,7 @@
 #include "cogo/sync.h"
 
 static int g_fail = 0;
+static int poll_ok; /* set by POLL_UNTIL, read by CHECK right after */
 #define CHECK(cond, msg)                                                   \
     do {                                                                   \
         if (!(cond)) {                                                     \
@@ -32,6 +38,19 @@ static int g_fail = 0;
             g_fail++;                                                      \
         }                                                                  \
     } while (0)
+
+/* MSVC: pthread.h unavailable; thin CreateThread shim (same call shapes) */
+#if defined(_WIN32)
+typedef HANDLE cogo_th_t;
+#define TH_CREATE(th, fn, arg)                                             \
+    (*(th) = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(fn), (arg), 0, NULL))
+#define TH_JOIN(th)                                                        \
+    do { WaitForSingleObject(*(th), INFINITE); CloseHandle(*(th)); } while (0)
+#else
+typedef pthread_t cogo_th_t;
+#define TH_CREATE(th, fn, arg) (pthread_create((th), NULL, (fn), (arg)))
+#define TH_JOIN(thp) pthread_join((*(thp)), NULL)
+#endif
 
 static void msleep(int ms)
 {
@@ -43,15 +62,16 @@ static void msleep(int ms)
 #endif
 }
 
+/* MSVC has no GNU statement expressions; poll with a plain statement + poll_ok */
 #define POLL_UNTIL(cond, timeout_ms)                                       \
-    ({                                                                     \
+    do {                                                                   \
         int _ok = 0;                                                       \
         for (int _i = 0; _i < (timeout_ms); _i++) {                        \
             if (cond) { _ok = 1; break; }                                  \
             msleep(1);                                                     \
         }                                                                  \
-        _ok;                                                               \
-    })
+        poll_ok = _ok;                                                     \
+    } while (0)
 
 #define RUN_TEST(fn, label)                                                \
     do {                                                                   \
@@ -121,7 +141,8 @@ static void test_buffered_fifo(void)
         CHECK(cogo_chan_push(s_fifo_ch, &i) == COGO_OK, "push ok");
         CHECK(cogo_chan_size(s_fifo_ch) == (size_t)(i + 1), "size grows");
     }
-    CHECK(POLL_UNTIL(atomic_load(&s_fifo_ok) == 4, 3000), "FIFO order 0..3");
+    POLL_UNTIL(atomic_load(&s_fifo_ok) == 4, 3000);
+    CHECK(poll_ok, "FIFO order 0..3");
     cogo_chan_close(s_fifo_ch);
     cogo_chan_destroy(s_fifo_ch);
 }
@@ -159,15 +180,15 @@ static void test_rendezvous_basic(void)
     atomic_store(&s_rdv_popped, 0);
     atomic_store(&s_rdv_parker_ready, 0);
     cogo_go(rdv_popper, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_rdv_parker_ready), 2000),
-          "popper parked (poll)");
+    POLL_UNTIL(atomic_load(&s_rdv_parker_ready), 2000);
+    CHECK(poll_ok, "popper parked (poll)");
     /* give the popper a moment to actually suspend */
     msleep(30);
     v = 42;
     CHECK(cogo_chan_push(s_rdv_ch, &v) == COGO_OK,
           "push completes directly against parked popper");
-    CHECK(POLL_UNTIL(atomic_load(&s_rdv_popped), 2000),
-          "popper got 42 via node-to-node copy");
+    POLL_UNTIL(atomic_load(&s_rdv_popped), 2000);
+    CHECK(poll_ok, "popper got 42 via node-to-node copy");
     cogo_chan_close(s_rdv_ch);
     cogo_chan_destroy(s_rdv_ch);
 }
@@ -229,13 +250,13 @@ static void test_buffered_full_handoff(void)
     cogo_go(full_popper, NULL);
     msleep(20);                              /* popper parks on empty     */
     cogo_go(full_pusher, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_full_ready), 5000),
-          "20 elements through a 2-slot ring with parked pusher");
+    POLL_UNTIL(atomic_load(&s_full_ready), 5000);
+    CHECK(poll_ok, "20 elements through a 2-slot ring with parked pusher");
     CHECK(atomic_load(&s_full_sum) == FULL_N * (FULL_N + 1) / 2,
           "all 20 elements, exactly once");
     /* Before close+destroy: the pusher must have fully returned. */
-    CHECK(POLL_UNTIL(atomic_load(&s_full_done) == 1, 5000),
-          "pusher coroutine finished before close");
+    POLL_UNTIL(atomic_load(&s_full_done) == 1, 5000);
+    CHECK(poll_ok, "pusher coroutine finished before close");
 
     /* FIFO strictness: single pusher / single popper, no close until
      * drained - pop order must equal push order. */
@@ -314,13 +335,13 @@ static void test_close_semantics(void)
     cogo_go(close_pusher, s_close_ch);
     msleep(200);                             /* pusher parks              */
     CHECK(cogo_chan_close(s_close_ch) == COGO_OK, "close ok");
-    CHECK(POLL_UNTIL(atomic_load(&s_close_pusher_rc) == COGO_ECLOSED, 2000),
-          "parked pusher woke ECLOSED");
+    POLL_UNTIL(atomic_load(&s_close_pusher_rc) == COGO_ECLOSED, 2000);
+    CHECK(poll_ok, "parked pusher woke ECLOSED");
     CHECK(atomic_load(&s_close_keep) == 7,
           "pusher kept its element after close");
     /* Before destroy: the waiter must have fully returned. */
-    CHECK(POLL_UNTIL(atomic_load(&s_close_pusher_done) == 1, 2000),
-          "pusher coroutine finished before destroy");
+    POLL_UNTIL(atomic_load(&s_close_pusher_done) == 1, 2000);
+    CHECK(poll_ok, "pusher coroutine finished before destroy");
     int v = 1;
     CHECK(cogo_chan_push(s_close_ch, &v) == COGO_ECLOSED, "push after close");
     CHECK(cogo_chan_pop(s_close_ch, &v) == COGO_ECLOSED, "pop after close");
@@ -336,10 +357,10 @@ static void test_close_semantics(void)
     cogo_go(close_popper, s_close_ch);
     msleep(200);                             /* popper parks              */
     CHECK(cogo_chan_close(s_close_ch) == COGO_OK, "close ok (2)");
-    CHECK(POLL_UNTIL(atomic_load(&s_close_popper_rc) == COGO_ECLOSED, 2000),
-          "parked popper woke ECLOSED");
-    CHECK(POLL_UNTIL(atomic_load(&s_close_popper_done) == 1, 2000),
-          "popper coroutine finished before destroy");
+    POLL_UNTIL(atomic_load(&s_close_popper_rc) == COGO_ECLOSED, 2000);
+    CHECK(poll_ok, "parked popper woke ECLOSED");
+    POLL_UNTIL(atomic_load(&s_close_popper_done) == 1, 2000);
+    CHECK(poll_ok, "popper coroutine finished before destroy");
     cogo_chan_destroy(s_close_ch);
 
     /* 5a-3. close idempotent. */
@@ -457,8 +478,8 @@ static void test_drain(void)
           "drain: all 6 elements (ring + parked pushers via freed slots)");
     CHECK(ok, "parked pushers drained in FIFO order (100..105)");
     /* Pusher saw all 6 pushes OK and fully returned. */
-    CHECK(POLL_UNTIL(atomic_load(&s_drain_pushed) == 6, 2000),
-          "drain granted the parked pushers");
+    POLL_UNTIL(atomic_load(&s_drain_pushed) == 6, 2000);
+    CHECK(poll_ok, "drain granted the parked pushers");
     msleep(20);
     cogo_chan_close(s_drain_ch);
     cogo_chan_destroy(s_drain_ch);
@@ -534,7 +555,7 @@ static cogo_result mix_coro_pusher(void *ctx)
 
 static void test_os_coro_mixed(void)
 {
-    pthread_t t;
+    cogo_th_t t;
 
     /* shape A: OS thread pushes (blocks on the condvar when full),
      * coroutine pops. */
@@ -545,16 +566,16 @@ static void test_os_coro_mixed(void)
     atomic_store(&s_mix_sum, 0);
     atomic_store(&s_mix_popper_done, 0);
     cogo_go(mix_coro_popper, NULL);
-    pthread_create(&t, NULL, os_pusher, NULL);
-    pthread_join(t, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_mix_sum) == 1275, 5000),
-          "OS pusher -> coroutine popper: 50 elements, sum 1275");
+    TH_CREATE(&t, os_pusher, NULL);
+    TH_JOIN(&t);
+    POLL_UNTIL(atomic_load(&s_mix_sum) == 1275, 5000);
+    CHECK(poll_ok, "OS pusher -> coroutine popper: 50 elements, sum 1275");
     if (atomic_load(&s_mix_sum) != 1275) {
         printf("    [diag] shape A: sum=%ld\n", atomic_load(&s_mix_sum));
     }
     cogo_chan_close(s_mix_ch);               /* popper exits on close     */
-    CHECK(POLL_UNTIL(atomic_load(&s_mix_popper_done) == 1, 5000),
-          "coroutine popper finished before destroy");
+    POLL_UNTIL(atomic_load(&s_mix_popper_done) == 1, 5000);
+    CHECK(poll_ok, "coroutine popper finished before destroy");
     cogo_chan_destroy(s_mix_ch);
 
     /* shape B: coroutine pushes, OS thread pops (blocks when empty,
@@ -566,16 +587,16 @@ static void test_os_coro_mixed(void)
     atomic_store(&s_mix_sum, 0);
     atomic_store(&s_mix_pusher_done, 0);
     cogo_go(mix_coro_pusher, NULL);
-    pthread_create(&t, NULL, os_popper, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_mix_coro_pushed) == 20, 5000),
-          "coroutine pusher -> OS popper: all 20 pushed");
-    CHECK(POLL_UNTIL(atomic_load(&s_mix_os_popped) == 20, 5000),
-          "OS popper got all 20");
+    TH_CREATE(&t, os_popper, NULL);
+    POLL_UNTIL(atomic_load(&s_mix_coro_pushed) == 20, 5000);
+    CHECK(poll_ok, "coroutine pusher -> OS popper: all 20 pushed");
+    POLL_UNTIL(atomic_load(&s_mix_os_popped) == 20, 5000);
+    CHECK(poll_ok, "OS popper got all 20");
     /* The coroutine pusher must have fully returned before close+destroy. */
-    CHECK(POLL_UNTIL(atomic_load(&s_mix_pusher_done) == 1, 5000),
-          "coroutine pusher finished before close");
+    POLL_UNTIL(atomic_load(&s_mix_pusher_done) == 1, 5000);
+    CHECK(poll_ok, "coroutine pusher finished before close");
     cogo_chan_close(s_mix_ch);               /* OS popper exits on close  */
-    pthread_join(t, NULL);
+    TH_JOIN(&t);
     CHECK(atomic_load(&s_mix_sum) == 210, "shape B sum 210 (1..20)");
     cogo_chan_destroy(s_mix_ch);
 }
@@ -614,7 +635,8 @@ static void test_ptr_api(void)
     msleep(20);
     CHECK(cogo_chan_push_ptr(s_ptr_ch, (void *)0xdead) == COGO_OK,
           "rendezvous push_ptr to parked popper");
-    CHECK(POLL_UNTIL(atomic_load(&s_ptr_ok), 2000), "popper saw 0xdead");
+    POLL_UNTIL(atomic_load(&s_ptr_ok), 2000);
+    CHECK(poll_ok, "popper saw 0xdead");
     cogo_chan_close(s_ptr_ch);
     cogo_chan_destroy(s_ptr_ch);
 }
@@ -645,8 +667,8 @@ static void test_cancel_parked(void)
     CHECK(s_cxl_id != 0, "go returned id");
     msleep(30);                              /* popper is parked now      */
     CHECK(cogo_task_cancel(s_cxl_id) == COGO_OK, "cancel ok");
-    CHECK(POLL_UNTIL(atomic_load(&s_cxl_rc) == COGO_ECANCELED, 2000),
-          "parked popper woke ECANCELED");
+    POLL_UNTIL(atomic_load(&s_cxl_rc) == COGO_ECANCELED, 2000);
+    CHECK(poll_ok, "parked popper woke ECANCELED");
     cogo_chan_close(s_cxl_ch);
     cogo_chan_destroy(s_cxl_ch);
 }
@@ -704,12 +726,12 @@ static void test_pipeline_shutdown(void)
     atomic_store(&s_pipe_producer_done, 0);
     cogo_go(pipe_consumer, s_pipe_ch);
     cogo_go(pipe_producer, s_pipe_ch);
-    CHECK(POLL_UNTIL(atomic_load(&s_pipe_got) == 100, 5000),
-          "rendezvous pipeline: 100 elements through a 0-slot channel");
+    POLL_UNTIL(atomic_load(&s_pipe_got) == 100, 5000);
+    CHECK(poll_ok, "rendezvous pipeline: 100 elements through a 0-slot channel");
     CHECK(cogo_chan_is_closed(s_pipe_ch), "producer closed the channel");
     /* The producer's close() must be fully done before destroy. */
-    CHECK(POLL_UNTIL(atomic_load(&s_pipe_producer_done) == 1, 5000),
-          "producer finished close before destroy");
+    POLL_UNTIL(atomic_load(&s_pipe_producer_done) == 1, 5000);
+    CHECK(poll_ok, "producer finished close before destroy");
     cogo_chan_destroy(s_pipe_ch);
 }
 
@@ -816,24 +838,24 @@ static void test_stress_mixed(void)
     for (int i = 0; i < 4; i++) {
         cogo_go(stress_popper, NULL);
     }
-    pthread_t tp, tq;
-    pthread_create(&tp, NULL, stress_os_pusher, NULL);
-    pthread_create(&tq, NULL, stress_os_popper, NULL);
+    cogo_th_t tp, tq;
+    TH_CREATE(&tp, stress_os_pusher, NULL);
+    TH_CREATE(&tq, stress_os_popper, NULL);
 
-    CHECK(POLL_UNTIL(atomic_load(&s_stress_pushed) == STRESS_TOTAL, 10000),
-          "all 500 messages pushed");
-    pthread_join(tp, NULL);
+    POLL_UNTIL(atomic_load(&s_stress_pushed) == STRESS_TOTAL, 10000);
+    CHECK(poll_ok, "all 500 messages pushed");
+    TH_JOIN(&tp);
     /* close: poppers (coro + OS) exit on ECLOSED */
     cogo_chan_close(s_stress_ch);
-    pthread_join(tq, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_stress_popped) == STRESS_TOTAL, 5000),
-          "poppers drained everything before close");
+    TH_JOIN(&tq);
+    POLL_UNTIL(atomic_load(&s_stress_popped) == STRESS_TOTAL, 5000);
+    CHECK(poll_ok, "poppers drained everything before close");
 
     CHECK(atomic_load(&s_stress_sum) == expect,
           "every value delivered exactly once (sum matches)");
     /* All 4 coro poppers must have fully returned before destroy. */
-    CHECK(POLL_UNTIL(atomic_load(&s_stress_popper_done) == 4, 5000),
-          "popper coroutines finished before destroy");
+    POLL_UNTIL(atomic_load(&s_stress_popper_done) == 4, 5000);
+    CHECK(poll_ok, "popper coroutines finished before destroy");
     cogo_chan_destroy(s_stress_ch);
 }
 

@@ -125,6 +125,13 @@ static __inline void cogo_os_sleep_us(uint64_t us)
 
 #else /* POSIX */
 
+/* nanosleep/CLOCK_MONOTONIC are hidden under -std=c11 (strict ANSI) unless
+ * _POSIX_C_SOURCE >= 199309L is defined before <time.h> is first included.
+ * Consumers used to leak these in via <unistd.h>; the library no longer
+ * relies on that (MSVC builds include os.h with no unistd in the chain). */
+#if !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 199309L
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <time.h>

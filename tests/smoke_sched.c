@@ -6,8 +6,13 @@
  * stop-drains-queue / stats. Uses atomic counters + poll loops instead of
  * waitgroup (sync.h lands in milestone 3).
  */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 199309L /* nanosleep/CLOCK_MONOTONIC under -std=c11 */
+#endif
 #include <stdatomic.h>
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,11 +21,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #include "cogo/cogo.h"
 
 static int g_fail = 0;
+static int poll_ok; /* set by POLL_UNTIL, read by CHECK right after */
 #define CHECK(cond, msg)                                                   \
     do {                                                                   \
         if (!(cond)) {                                                     \
@@ -28,6 +36,19 @@ static int g_fail = 0;
             g_fail++;                                                      \
         }                                                                  \
     } while (0)
+
+/* MSVC: pthread.h unavailable; thin CreateThread shim (same call shapes) */
+#if defined(_WIN32)
+typedef HANDLE cogo_th_t;
+#define TH_CREATE(th, fn, arg)                                             \
+    (*(th) = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(fn), (arg), 0, NULL))
+#define TH_JOIN(th)                                                        \
+    do { WaitForSingleObject(*(th), INFINITE); CloseHandle(*(th)); } while (0)
+#else
+typedef pthread_t cogo_th_t;
+#define TH_CREATE(th, fn, arg) (pthread_create((th), NULL, (fn), (arg)))
+#define TH_JOIN(thp) pthread_join((*(thp)), NULL)
+#endif
 
 static void msleep(int ms)
 {
@@ -40,15 +61,16 @@ static void msleep(int ms)
 }
 
 /* poll until cond, with timeout in ms; returns 1 on success */
+/* MSVC has no GNU statement expressions; poll with a plain statement + poll_ok */
 #define POLL_UNTIL(cond, timeout_ms)                                       \
-    ({                                                                     \
+    do {                                                                   \
         int _ok = 0;                                                       \
         for (int _i = 0; _i < (timeout_ms); _i++) {                        \
             if (cond) { _ok = 1; break; }                                  \
             msleep(1);                                                     \
         }                                                                  \
-        _ok;                                                               \
-    })
+        poll_ok = _ok;                                                     \
+    } while (0)
 
 /* ---------------------------------------------------------------- */
 /* 1. cancel in READY state, before the scheduler even starts       */
@@ -98,8 +120,8 @@ static void test_basic_go(void)
          * task may already be DONE by now (epoch bumped) which is legitimate.
          * The cancel-ready test covers token semantics before workers exist. */
     }
-    CHECK(POLL_UNTIL(cogo_scheduler_task_count(NULL) == 0, 2000),
-          "8 basic tasks drain");
+    POLL_UNTIL(cogo_scheduler_task_count(NULL) == 0, 2000);
+    CHECK(poll_ok, "8 basic tasks drain");
     for (int i = 0; i < 8; i++) {
         CHECK(atomic_load(&s_basic[i]) == 43, "basic task ran through yield");
     }
@@ -134,8 +156,8 @@ static void test_yield_pingpong(void)
     s_pp_start = cogo_now_us();
     cogo_go(pp_task, (void *)(intptr_t)0);
     cogo_go(pp_task, (void *)(intptr_t)1);
-    CHECK(POLL_UNTIL(cogo_scheduler_task_count(NULL) == 0, 10000),
-          "ping-pong pair drains");
+    POLL_UNTIL(cogo_scheduler_task_count(NULL) == 0, 10000);
+    CHECK(poll_ok, "ping-pong pair drains");
     cogo_us dt = s_pp_end - s_pp_start;
     /* 2 tasks x ROUNDS waits each; each wait costs >=1 yield pass */
     printf("  yield ping-pong: %d waits x2 in %llu us\n", PP_ROUNDS,
@@ -176,7 +198,8 @@ static cogo_result w4_then(void *ctx) { atomic_store(&s_then_ran, *(int *)ctx);
 static void *w4_thread(void *arg)
 {
     (void)arg;
-    CHECK(POLL_UNTIL(atomic_load(&s_tok4_id) != 0, 2000), "waker saw token");
+    POLL_UNTIL(atomic_load(&s_tok4_id) != 0, 2000);
+    CHECK(poll_ok, "waker saw token");
     int magic = 7;
     atomic_store(&s_w4_resumed,
                  cogo_wakeup(S_TOK4(), w4_then, &magic));
@@ -185,7 +208,7 @@ static void *w4_thread(void *arg)
 
 static void test_suspend_wake_thread(void)
 {
-    pthread_t th;
+    cogo_th_t th;
     atomic_store(&s_then_ran, 0);
     atomic_store(&s_after_then, 0);
     atomic_store(&s_w4_resumed, 0);
@@ -194,12 +217,12 @@ static void test_suspend_wake_thread(void)
     memset(&s_tok4_ret, 0, sizeof s_tok4_ret);
 
     cogo_go(w4_task, NULL);
-    pthread_create(&th, NULL, w4_thread, NULL);
-    pthread_join(th, NULL);
+    TH_CREATE(&th, w4_thread, NULL);
+    TH_JOIN(&th);
     /* gate first: the wakeup only REQUEUES the task; wait until it has
      * actually been resumed and ran past the suspend point */
-    CHECK(POLL_UNTIL(atomic_load(&s_after_then) != 0, 2000),
-          "woken coroutine resumed");
+    POLL_UNTIL(atomic_load(&s_after_then) != 0, 2000);
+    CHECK(poll_ok, "woken coroutine resumed");
     CHECK(atomic_load(&s_w4_resumed) == 1, "wakeup returned 1");
     cogo_suspend_token tok4 = S_TOK4();
     CHECK(s_tok4_ret.task_id == tok4.task_id && s_tok4_ret.epoch == 0,
@@ -233,7 +256,8 @@ static cogo_result w5_a(void *ctx)
 static cogo_result w5_b(void *ctx)
 {
     (void)ctx;
-    CHECK(POLL_UNTIL(s_tok5.task_id != 0, 2000), "B saw A's token");
+    POLL_UNTIL(s_tok5.task_id != 0, 2000);
+    CHECK(poll_ok, "B saw A's token");
     atomic_store(&s_w5_b_ok, cogo_wakeup(s_tok5, NULL, NULL));
 
     return COGO_OK;
@@ -248,8 +272,9 @@ static void test_suspend_wake_coroutine(void)
 
     cogo_go(w5_a, NULL);
     cogo_go(w5_b, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_w5_a_done) && atomic_load(&s_w5_b_ok),
-                     2000), "A resumed and B finished");
+    POLL_UNTIL(atomic_load(&s_w5_a_done) && atomic_load(&s_w5_b_ok),
+                     2000);
+    CHECK(poll_ok, "A resumed and B finished");
     CHECK(atomic_load(&s_w5_b_ok) == 1, "B's wakeup returned 1");
 }
 
@@ -298,12 +323,12 @@ static void test_wakeup_race(void)
 {
     atomic_store(&s_race_round, 0);
     atomic_store(&s_race_woken, 0);
-    pthread_t th;
+    cogo_th_t th;
     cogo_go(race_task, NULL);
-    pthread_create(&th, NULL, race_waker, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_race_round) >= RACE_ROUNDS, 10000),
-          "race task finished all rounds");
-    pthread_join(th, NULL);
+    TH_CREATE(&th, race_waker, NULL);
+    POLL_UNTIL(atomic_load(&s_race_round) >= RACE_ROUNDS, 10000);
+    CHECK(poll_ok, "race task finished all rounds");
+    TH_JOIN(&th);
     CHECK(atomic_load(&s_race_woken) == RACE_ROUNDS,
           "each of R suspensions woken exactly once (SUSPENDING race)");
     printf("  wakeup race: %d suspend/wake pairs, woken=%lld\n", RACE_ROUNDS,
@@ -343,8 +368,8 @@ static void test_cancel_parked(void)
     msleep(20); /* let it park for real */
     CHECK(cogo_token_is_valid(S_TOK7()), "token valid while parked");
     CHECK(cogo_task_cancel(id) == COGO_OK, "cancel PARKED returns OK");
-    CHECK(POLL_UNTIL(atomic_load(&s_parked_observed), 2000),
-          "canceled parked task resumed");
+    POLL_UNTIL(atomic_load(&s_parked_observed), 2000);
+    CHECK(poll_ok, "canceled parked task resumed");
     CHECK(atomic_load(&s_parked_canceled) == 1,
           "resumed task sees cogo_task_canceled()==1");
 }
@@ -379,8 +404,8 @@ static void test_cancel_running(void)
     cogo_id id = cogo_go(running_task, NULL);
     msleep(10);
     CHECK(cogo_task_cancel(id) == COGO_OK, "cancel RUNNING returns OK");
-    CHECK(POLL_UNTIL(atomic_load(&s_run_exit) != 0, 5000),
-          "running task exited");
+    POLL_UNTIL(atomic_load(&s_run_exit) != 0, 5000);
+    CHECK(poll_ok, "running task exited");
     CHECK(atomic_load(&s_run_exit) == 1,
           "running task observed cancel cooperatively");
 }
@@ -398,8 +423,8 @@ static void test_stale(void)
 {
     cogo_id id = cogo_go(quick_task, NULL);
     cogo_suspend_token stale = {id, 0};
-    CHECK(POLL_UNTIL(cogo_scheduler_task_count(NULL) == 0, 2000),
-          "quick task done");
+    POLL_UNTIL(cogo_scheduler_task_count(NULL) == 0, 2000);
+    CHECK(poll_ok, "quick task done");
     CHECK(cogo_wakeup(stale, NULL, NULL) == 0, "stale token wakeup = 0");
     CHECK(cogo_task_cancel(id) == COGO_ENOENT, "cancel DONE = ENOENT");
     CHECK(cogo_task_cancel(0) == COGO_ENOENT, "cancel id 0 = ENOENT");
@@ -445,8 +470,8 @@ static void test_stack_isolation(void)
           "go_with 64K");
     CHECK(cogo_go_with(&o2, canary_task, (void *)(uintptr_t)0x55) != 0,
           "go_with 128K");
-    CHECK(POLL_UNTIL(atomic_load(&s_canary_ok) == 2, 10000),
-          "both canary tasks verified their stacks");
+    POLL_UNTIL(atomic_load(&s_canary_ok) == 2, 10000);
+    CHECK(poll_ok, "both canary tasks verified their stacks");
 }
 
 /* ---------------------------------------------------------------- */
@@ -488,12 +513,12 @@ static void test_custom_scheduler(void)
     o.scheduler = s_custom;
     o.name = "on-custom";
     CHECK(cogo_go_with(&o, custom_task, NULL) != 0, "go_with custom");
-    CHECK(POLL_UNTIL(atomic_load(&s_on_custom), 2000),
-          "task ran on custom scheduler");
+    POLL_UNTIL(atomic_load(&s_on_custom), 2000);
+    CHECK(poll_ok, "task ran on custom scheduler");
 
     /* task_count lives on the custom scheduler */
-    CHECK(POLL_UNTIL(cogo_scheduler_task_count(s_custom) == 0, 2000),
-          "custom scheduler drains");
+    POLL_UNTIL(cogo_scheduler_task_count(s_custom) == 0, 2000);
+    CHECK(poll_ok, "custom scheduler drains");
     CHECK(cogo_scheduler_stop(s_custom) == COGO_OK, "custom stop");
     CHECK(!cogo_scheduler_is_running(s_custom), "custom not running");
     CHECK(cogo_scheduler_stop(s_custom) == COGO_EBADSTATE,
@@ -557,8 +582,8 @@ static void test_spawn_thread(void)
     for (int i = 0; i < 4; i++) {
         CHECK(cogo_spawn_thread(thread_task, NULL) != 0, "spawn_thread id");
     }
-    CHECK(POLL_UNTIL(atomic_load(&s_thread_done) == 4, 2000),
-          "4 thread tasks ran on real threads");
+    POLL_UNTIL(atomic_load(&s_thread_done) == 4, 2000);
+    CHECK(poll_ok, "4 thread tasks ran on real threads");
     CHECK(!cogo_is_coroutine(), "main is not a coroutine");
     CHECK(cogo_current_scheduler() == NULL, "no current scheduler on main");
     CHECK(cogo_current_task_id() == 0, "no task id on main");
@@ -574,8 +599,8 @@ static void test_stats_shutdown(void)
     cogo_task_stats(&created, &done, &canceled);
     CHECK(created > 0, "stats created > 0");
     CHECK(canceled >= 3, "stats canceled counted (ready/parked/running)");
-    CHECK(POLL_UNTIL(cogo_scheduler_task_count(NULL) == 0, 2000),
-          "default drained before shutdown");
+    POLL_UNTIL(cogo_scheduler_task_count(NULL) == 0, 2000);
+    CHECK(poll_ok, "default drained before shutdown");
 
     CHECK(cogo_shutdown() == COGO_OK, "shutdown OK");
     CHECK(cogo_shutdown() == COGO_EBADSTATE, "double shutdown = EBADSTATE");
@@ -587,9 +612,16 @@ static void test_stats_shutdown(void)
 
 static double now_ms(void)
 {
+#ifdef _WIN32 /* MSVC: no clock_gettime (zig's gnu-compat headers have it, MSVC does not) */
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+#endif
 }
 
 #define RUN_TEST(fn, label)                                                  \

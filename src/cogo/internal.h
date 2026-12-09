@@ -30,6 +30,15 @@
 #ifndef COGO_INTERNAL_H
 #define COGO_INTERNAL_H
 
+/* nanosleep/CLOCK_MONOTONIC are hidden under -std=c11 (strict ANSI) unless
+ * _POSIX_C_SOURCE >= 199309L is defined before <time.h> is first included.
+ * Must sit here, at the top of the internal header: context.h/cogo.h are
+ * included below and may pull <time.h> in first (os.h's own define would
+ * be too late). Library sources all include internal.h first. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 199309L
+#endif
+
 #include "context.h"
 #include "cogo/cogo.h"
 #include "os.h"

@@ -9,6 +9,9 @@
  * coroutines AND OS threads / once self-deadlock detection / deadline
  * variants return EUNSUPPORTED until the timer module.
  */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 199309L /* nanosleep/CLOCK_MONOTONIC under -std=c11 */
+#endif
 #include <stdatomic.h>
 #if !defined(_WIN32)
 #include <pthread.h>

@@ -629,3 +629,29 @@ fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm—�
 - **阻塞**：msvc_x64.bat 真机验证无环境——0.12 上无 VS 2022（D:\ 路径
   不存在）、无 C:\mingw64\bin\as.exe；bat 的目标机器未接入。bat 内
   vcvars 路径为占位，首用时按实际安装改。
+
+## 2026-12-09 — MSVC 真机验证 ✅ 全绿（推翻上一条「阻塞」——查错了机器）
+
+- **环境**：x64 Windows 盒子（2299 反向隧道，yanfa）有 VS 2022
+  Community（D:\Program Files\...\2022\Community，vswhere 实证）+
+  C:\mingw64\bin\as.exe——msvc_x64.bat 的 vcvars/mingw 路径**写的就是
+  这台机器**，不是占位。0.12（ARM64）没有 VS 是事实，但它不是 bat 的
+  目标。m10 的 msvc_sync.exe/pdb 就是这盒上编的。
+- **MSVC 真机结果**：六套件 `*_msvc.exe`（cl /std:c11
+  /experimental:c11atomics + MinGW as 组装 x86_64_ms_pe asm + link
+  kernel32/winmm）**6/6 编译零错误 + 运行全 PASSED**（smoke_sync
+  532.8ms、smoke_sched 217ms、context CTX SMOKE ALL OK）。
+- **MSVC 兼容修复（本轮改动，x86 回归全绿）**：
+  1. `include/cogo/config.h` 顶部 define `_POSIX_C_SOURCE 199309L`
+     （`#if !defined(_WIN32)`）——`-std=c11` 下 nanosleep/CLOCK_MONOTONIC
+     被藏起，且 time.h 可能经任何 include 链先读（sync.c 先 include
+     sync.h 的 TU 就断声明），config.h 是所有头链的根，宏放这里才最早。
+     internal.h/os.h 里的同款 define 保留为纵深防御。消费者侧
+     （tests/*.c）也各自文件顶 define（先于自己的 <time.h>）。
+  2. tests：GNU statement expression POLL_UNTIL（58 处）→ 语句宏 +
+     `poll_ok` 全局（`CHECK(POLL_UNTIL(...))` → `POLL_UNTIL(...);
+     CHECK(poll_ok, ...)`）；pthread → `cogo_th_t`/`TH_CREATE`/`TH_JOIN`
+     shim（Windows = CreateThread/WaitForSingleObject+CloseHandle，
+     **TH_JOIN 收指针**）；clock_gettime → QPC 分叉（smoke_context/sched）；
+     unistd.h/pthread.h 条件化。
+  3. MSVC 无 zig-gnu 的 clock_gettime 兼容层——所有 Windows 计时走 QPC。

@@ -18,6 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h> /* QueryPerformanceCounter: MSVC has no clock_gettime */
+#endif
 #include <time.h>
 
 #include "context.h"
@@ -78,9 +81,16 @@ static void ctx_tramp(cogo_transfer t)
 
 static double now_s(void)
 {
+#ifdef _WIN32 /* MSVC: no clock_gettime (zig's gnu-compat headers have it, MSVC does not) */
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
 }
 
 int main(void)
