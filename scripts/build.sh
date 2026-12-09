@@ -24,7 +24,7 @@ if [ "$MODE" = "x86" ]; then
     echo "built: build/smoke_sched"
     $CC "${COMMON[@]}" -o build/stress_cancel tests/stress_cancel.c $CORE_SRC
     echo "built: build/stress_cancel"
-    $CC "${COMMON[@]}" -o build/smoke_sync tests/smoke_sync.c $CORE_SRC
+    $CC "${COMMON[@]}" -o build/smoke_sync tests/smoke_sync.c $CORE_SRC src/cogo/timer.c
     echo "built: build/smoke_sync"
     $CC "${COMMON[@]}" -o build/smoke_chan tests/smoke_chan.c $CORE_SRC src/cogo/chan.c
     echo "built: build/smoke_chan"

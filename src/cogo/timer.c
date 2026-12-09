@@ -28,7 +28,6 @@
 #include "cogo/timer.h"
 
 #include <errno.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,7 +59,7 @@ typedef struct tentry {
 struct cogo_timer_set {
     cogo_os_mu mu;
     cogo_os_cv cv; /* CLOCK_MONOTONIC */
-    pthread_t thread;
+    cogo_os_thread thread;
     int thread_alive;
     int stopping;
     int alone; /* recorded; see v0.1 note at the top */
@@ -228,7 +227,7 @@ static int ts_spawn_thread_locked(cogo_timer_set *ts)
     if (ts->thread_alive) {
         return 0;
     }
-    if (pthread_create(&ts->thread, NULL, timer_thread, ts) != 0) {
+    if (cogo_os_thread_create(&ts->thread, timer_thread, ts) != 0) {
         return -1;
     }
     ts->thread_alive = 1;
@@ -285,7 +284,7 @@ COGO_EXPORT cogo_result cogo_timer_set_stop(cogo_timer_set *ts)
     cogo_os_mu_unlock(&ts->mu);
 
     if (alive) {
-        pthread_join(ts->thread, NULL);
+        cogo_os_thread_join(ts->thread);
         ts->thread_alive = 0;
     }
     /* The thread frees the heap entries on its way out; nothing left. */
@@ -513,15 +512,7 @@ static cogo_result sleep_plain(cogo_us us)
         if ((int64_t)rest <= 0) {
             return COGO_OK;
         }
-        struct timespec req;
-        abs_timespec_us(rest, &req);
-        if (nanosleep(&req, NULL) == 0) {
-            return COGO_OK;
-        }
-        if (errno != EINTR) {
-            return COGO_ERROR;
-        }
-        /* EINTR: recompute the remainder and sleep again */
+        cogo_os_sleep_us(rest);
     }
 }
 

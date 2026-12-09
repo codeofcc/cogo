@@ -10,7 +10,9 @@
  * variants return EUNSUPPORTED until the timer module.
  */
 #include <stdatomic.h>
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +21,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
+#include "os.h"   /* cogo_os_thread: the library's own OS thread wrappers */
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #include "cogo/cogo.h"
 #include "cogo/sync.h"
@@ -43,21 +48,41 @@ static void msleep(int ms)
 #endif
 }
 
-#define POLL_UNTIL(cond, timeout_ms)                                       \
-    ({                                                                     \
-        int _ok = 0;                                                       \
-        for (int _i = 0; _i < (timeout_ms); _i++) {                        \
-            if (cond) { _ok = 1; break; }                                  \
-            msleep(1);                                                     \
-        }                                                                  \
-        _ok;                                                               \
-    })
+/* MSVC has no GNU statement expressions; poll with plain helpers. */
+static int poll_atomic_eq(atomic_int *v, int want, int timeout_ms)
+{
+    for (int i = 0; i < timeout_ms; i++) {
+        if (atomic_load(v) == want) {
+            return 1;
+        }
+        msleep(1);
+    }
+    return 0;
+}
+
+static int poll_atomic_l_eq(atomic_long *v, long want, int timeout_ms)
+{
+    for (int i = 0; i < timeout_ms; i++) {
+        if (atomic_load(v) == want) {
+            return 1;
+        }
+        msleep(1);
+    }
+    return 0;
+}
 
 static double now_ms(void)
 {
+#if defined(_WIN32)
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+#endif
 }
 
 #define RUN_TEST(fn, label)                                                \
@@ -95,7 +120,7 @@ static void test_zero_blob(void)
     }
     /* first test: also starts the library (single start per process) */
     cogo_start(getenv("SMOKE_WORKERS") ? atoi(getenv("SMOKE_WORKERS")) : 4, 0, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_zero_val) == 4000, 5000),
+    CHECK(poll_atomic_eq(&s_zero_val, 4000, 5000),
           "zero-blob mutex protects the counter (4000 increments)");
     CHECK(cogo_mutex_is_locked(&s_zero_mutex) == 0, "unlocked after use");
 }
@@ -120,6 +145,17 @@ static cogo_result try_task(void *ctx)
     return COGO_OK;
 }
 
+
+static int poll_mutex_unlocked(int timeout_ms)
+{
+    for (int i = 0; i < timeout_ms; i++) {
+        if (cogo_mutex_is_locked(&s_try_mutex) == 0) {
+            return 1;
+        }
+        msleep(1);
+    }
+    return 0;
+}
 static void test_try_eperm(void)
 {
     CHECK(cogo_mutex_try_lock(&s_try_mutex) == COGO_OK, "try_lock acquires");
@@ -130,7 +166,7 @@ static void test_try_eperm(void)
     cogo_id id = cogo_go(try_task, NULL);
     (void)id;
     CHECK(cogo_mutex_unlock(&s_try_mutex) == COGO_OK, "owner unlocks");
-    CHECK(POLL_UNTIL(atomic_load(&s_try_holding), 3000),
+    CHECK(poll_atomic_eq(&s_try_holding, 1, 3000),
           "coroutine took the lock (via handoff or fast path)");
     CHECK(cogo_mutex_is_locked(&s_try_mutex) == 1,
           "still held by the coroutine now");
@@ -138,8 +174,7 @@ static void test_try_eperm(void)
     CHECK(cogo_mutex_unlock(&s_try_mutex) == COGO_EPERM,
           "foreign unlock from OS thread is EPERM");
     atomic_store(&s_try_release, 1);
-    CHECK(POLL_UNTIL(cogo_mutex_is_locked(&s_try_mutex) == 0, 3000),
-          "coroutine released the lock");
+    CHECK(poll_mutex_unlocked(3000), "coroutine released the lock");
 }
 
 /* ---------------------------------------------------------------- */
@@ -173,7 +208,7 @@ static void test_contention(void)
     for (int i = 0; i < CONT_N; i++) {
         cogo_go(cont_task, NULL);
     }
-    CHECK(POLL_UNTIL(atomic_load(&s_cont_val) == CONT_N * CONT_ITER, 10000),
+    CHECK(poll_atomic_l_eq(&s_cont_val, CONT_N * CONT_ITER, 10000),
           "handoff mutex: no lost updates under contention");
 }
 
@@ -207,7 +242,7 @@ static void *mix_os_thread(void *ctx)
      * coroutine's stage=1 store overwrites it, hanging the protocol
      * (seen 1/4 board runs; test-protocol race, not a mutex bug). */
     while (atomic_load(&s_mix_stage) < 1) {
-        sched_yield();
+        cogo_os_yield();
     }
     cogo_mutex_lock(&s_mix_mutex);      /* blocks this OS thread */
     atomic_store(&s_mix_stage, 2);
@@ -218,11 +253,11 @@ static void *mix_os_thread(void *ctx)
 static void test_mixed_os_thread(void)
 {
     cogo_go(mix_task, NULL);
-    pthread_t th;
-    pthread_create(&th, NULL, mix_os_thread, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_mix_stage) == 3, 3000),
+    cogo_os_thread th;
+    cogo_os_thread_create(&th, mix_os_thread, NULL);
+    CHECK(poll_atomic_eq(&s_mix_stage, 3, 3000),
           "OS thread and coroutines share one cogo_mutex");
-    pthread_join(th, NULL);
+    cogo_os_thread_join(th);
 }
 
 /* ---------------------------------------------------------------- */
@@ -272,12 +307,12 @@ static cogo_result hc_a(void *ctx)
 static void test_handoff_canceled(void)
 {
     cogo_go(hc_a, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_hc_b_result) == COGO_ECANCELED, 3000),
+    CHECK(poll_atomic_eq(&s_hc_b_result, COGO_ECANCELED, 3000),
           "canceled waiter wakes with ECANCELED");
     CHECK(atomic_load(&s_hc_stage) >= 1, "B reached the lock call");
     /* the lock must be free again: C can take it */
     cogo_go(hc_c, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_hc_c_got) == 1, 3000),
+    CHECK(poll_atomic_eq(&s_hc_c_got, 1, 3000),
           "lock survived handoff-to-canceled: C acquired it");
 }
 
@@ -346,7 +381,7 @@ static void test_cond_pc(void)
     }
     cogo_go(pc_producer, (void *)(intptr_t)1);
     cogo_go(pc_producer, (void *)(intptr_t)2);
-    CHECK(POLL_UNTIL(atomic_load(&s_pc_produced) == PC_ITEMS, 5000),
+    CHECK(poll_atomic_eq(&s_pc_produced, PC_ITEMS, 5000),
           "all items produced");
     msleep(100);                        /* let the consumers drain      */
     atomic_store(&s_pc_producers_done, 1);
@@ -394,9 +429,12 @@ static void test_wg_einval(void)
  * (all green there) and by experiments/diag_wg.c (single-worker repro
  * returns ECANCELED correctly), so under TSan we skip and say so.
  */
-#if defined(__SANITIZE_THREAD__) || \
-    (defined(__has_feature) && __has_feature(thread_sanitizer))
+#if defined(__SANITIZE_THREAD__)
 #define COGO_TEST_TSAN 1
+#elif defined(__clang__) && defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define COGO_TEST_TSAN 1
+#endif
 #endif
 
 
@@ -430,7 +468,7 @@ static void test_wg_wait_canceled(void)
     cogo_waitgroup_init(&s_wgc_wg);
     cogo_waitgroup_add(&s_wgc_wg, 1);    /* nonzero: waiter must park    */
     cogo_go(wgc_driver, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_wgc_result) == COGO_ECANCELED, 3000),
+    CHECK(poll_atomic_eq(&s_wgc_result, COGO_ECANCELED, 3000),
           "wg wait returns ECANCELED when canceled while parked");
     if (atomic_load(&s_wgc_result) != COGO_ECANCELED) {
         printf("  [wg final result=%d ECANCELED=%d]\n",
@@ -483,14 +521,14 @@ static void test_once_concurrent(void)
     for (int i = 0; i < 4; i++) {
         cogo_go(once_task, NULL);
     }
-    pthread_t th[2];
+    cogo_os_thread th[2];
     for (int i = 0; i < 2; i++) {
-        pthread_create(&th[i], NULL, once_os_thread, NULL);
+        cogo_os_thread_create(&th[i], once_os_thread, NULL);
     }
     for (int i = 0; i < 2; i++) {
-        pthread_join(th[i], NULL);
+        cogo_os_thread_join(th[i]);
     }
-    CHECK(POLL_UNTIL(atomic_load(&s_once_seen_done), 3000),
+    CHECK(poll_atomic_eq(&s_once_seen_done, 1, 3000),
           "coroutine saw once complete");
     CHECK(atomic_load(&s_once_count) == 1, "init ran exactly once");
     CHECK((once_state_probe(&s_once) & 2u) != 0, "state word has DONE bit");
@@ -519,7 +557,7 @@ static cogo_result once2_driver(void *ctx)
 static void test_once_self_deadlock(void)
 {
     cogo_go(once2_driver, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_once2_result) == COGO_EINTERNAL, 3000),
+    CHECK(poll_atomic_eq(&s_once2_result, COGO_EINTERNAL, 3000),
           "once re-entry from the init itself is EINTERNAL");
     /* state was reset: a fresh run can now succeed */
     atomic_store(&s_once_count, 0);
@@ -596,9 +634,9 @@ static cogo_result fair_holder(void *ctx)
 static void test_handoff_fairness(void)
 {
     cogo_go(fair_holder, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_fair_stage) == 1, 1000), "holder holds");
+    CHECK(poll_atomic_eq(&s_fair_stage, 1, 1000), "holder holds");
     cogo_go(fair_queued, NULL);
-    CHECK(POLL_UNTIL(atomic_load(&s_fair_stage) == 2, 3000),
+    CHECK(poll_atomic_eq(&s_fair_stage, 2, 3000),
           "queued waiter received the handoff");
 }
 
@@ -654,11 +692,13 @@ static void test_rwm_basic(void)
 
 static cogo_rwmutex s_rwp = COGO_RWMUTEX_INIT;
 static atomic_int s_rwp_writer_done;       /* writer finished its critical sec */
+static atomic_int s_rwp_attempted;         /* writer reached the wlock call    */
 static cogo_waitgroup s_rwp_wg;
 
 static cogo_result rwp_writer(void *ctx)
 {
     (void)ctx;
+    atomic_store(&s_rwp_attempted, 1);
     cogo_result r = cogo_rwmutex_wlock(&s_rwp);
     if (r != COGO_OK) {
         return r;
@@ -688,23 +728,33 @@ static cogo_result rwp_reader(void *ctx)
 static void test_rwm_writer_priority(void)
 {
     atomic_store(&s_rwp_writer_done, 0);
+    atomic_store(&s_rwp_attempted, 0);
     cogo_waitgroup_init(&s_rwp_wg);
 
     /* Hold the read side on THIS coroutine, so the writer must park. */
     CHECK(cogo_rwmutex_rlock(&s_rwp) == COGO_OK, "hold read side");
     CHECK(cogo_waitgroup_go(&s_rwp_wg, rwp_writer, NULL) == COGO_OK,
           "writer submitted");
-    /* Spin until try_rlock says EBUSY: the primitive confirmation that the
-     * writer is queued in wq (it can only be EBUSY here because of wq).
-     * A successful try must be undone immediately - it takes a reader slot. */
-    for (int i = 0; i < 10000; i++) {
-        if (cogo_rwmutex_try_rlock(&s_rwp) == COGO_EBUSY) {
-            break;
-        }
-        CHECK(cogo_rwmutex_runlock(&s_rwp) == COGO_OK, "undo probe rlock");
+    /* Wait until the writer has reached its wlock call, then require EBUSY
+     * on 3 consecutive probes (with yields between them) before trusting
+     * that the writer is parked in wq. A single EBUSY proves nothing: the
+     * main coroutine still holds the read side here, so EBUSY also happens
+     * before the writer ever ran - the race that let a late reader slip
+     * ahead under load. A successful try must be undone immediately. */
+    while (atomic_load(&s_rwp_attempted) == 0) {
         cogo_yield();
     }
-    CHECK(cogo_rwmutex_try_rlock(&s_rwp) == COGO_EBUSY, "writer is queued");
+    int busy_run = 0;
+    for (int i = 0; i < 10000 && busy_run < 3; i++) {
+        if (cogo_rwmutex_try_rlock(&s_rwp) == COGO_EBUSY) {
+            busy_run++;
+        } else {
+            CHECK(cogo_rwmutex_runlock(&s_rwp) == COGO_OK, "undo probe rlock");
+            busy_run = 0;
+        }
+        cogo_yield();
+    }
+    CHECK(busy_run >= 3, "writer confirmed queued");
     cogo_id b = cogo_waitgroup_go(&s_rwp_wg, rwp_reader, NULL);
     CHECK(b == COGO_OK, "late reader submitted");
 
@@ -781,6 +831,7 @@ static void test_rwm_write_exclusive(void)
 static cogo_rwmutex s_rwc = COGO_RWMUTEX_INIT;
 static atomic_int s_rwc_w2_got;
 static atomic_int s_rwc_parked;
+static atomic_int s_rwc_w1_won;        /* grant won the cancel race     */
 static cogo_waitgroup s_rwc_wg;
 
 static cogo_result rwc_writer(void *ctx)
@@ -788,8 +839,18 @@ static cogo_result rwc_writer(void *ctx)
     int idx = (int)(intptr_t)ctx;
     cogo_result r = cogo_rwmutex_wlock(&s_rwc);
     if (idx == 1) {
-        /* first queued writer gets canceled while parked */
-        CHECK(r == COGO_ECANCELED, "canceled writer wakes ECANCELED");
+        /* first queued writer gets canceled while parked. If the grant
+         * won the race with the cancel flag, we legitimately hold the
+         * write side and MUST release it (same rule as the reader in
+         * rwc_dead_reader): a held lock is never leaked, canceled or
+         * not. */
+        if (r == COGO_OK) {
+            atomic_store(&s_rwc_w1_won, 1);
+            cogo_yield();
+            cogo_rwmutex_wunlock(&s_rwc);
+        } else {
+            CHECK(r == COGO_ECANCELED, "canceled writer wakes ECANCELED");
+        }
     } else {
         /* second queued writer inherits the grant after #1 was canceled */
         CHECK(r == COGO_OK, "writer 2 inherits after cancel");
@@ -804,6 +865,7 @@ static cogo_result rwc_writer(void *ctx)
 static void test_rwm_cancel_chain(void)
 {
     atomic_store(&s_rwc_w2_got, 0);
+    atomic_store(&s_rwc_w1_won, 0);
     cogo_waitgroup_init(&s_rwc_wg);
 
     CHECK(cogo_rwmutex_rlock(&s_rwc) == COGO_OK, "hold read side");
@@ -850,17 +912,21 @@ static void test_rwm_cancel_reader(void)
     atomic_store(&s_rwc_parked, 0);
     cogo_waitgroup_init(&s_rwc_wg);
     CHECK(cogo_waitgroup_add(&s_rwc_wg, 1) == COGO_OK, "wg add 1");
-    /* Hold the read side so the dead reader parks in the reader queue.
-     * Cancel before the task starts would short-circuit it to DONE
-     * (it never runs again, so no done()), so wait for the park flag. */
-    CHECK(cogo_rwmutex_rlock(&s_rwc) == COGO_OK, "hold read side");
+    /* Hold the WRITE side so the dead reader deterministically parks in
+     * the reader queue. Holding only the read side (the original shape)
+     * lets the reader's rlock fast path (!writer && !wq.head) hand it a
+     * slot immediately; then parked=1 no longer means "parked" and the
+     * cancel below can race the task all the way to reaping -> ENOENT
+     * (hit once per ~50 runs on x64). Under a writer the rlock must
+     * queue, so parked=1 precedes a real park and cancel is ordered. */
+    CHECK(cogo_rwmutex_wlock(&s_rwc) == COGO_OK, "hold write side");
     cogo_id r1 = cogo_go(rwc_dead_reader, NULL);
     CHECK(r1 != 0, "reader submitted");
     while (!atomic_load(&s_rwc_parked)) {
         cogo_yield();                      /* let it start and park     */
     }
     CHECK(cogo_task_cancel(r1) == COGO_OK, "cancel parked reader");
-    CHECK(cogo_rwmutex_runlock(&s_rwc) == COGO_OK, "release read side");
+    CHECK(cogo_rwmutex_wunlock(&s_rwc) == COGO_OK, "release write side");
     cogo_waitgroup_wait(&s_rwc_wg);
     CHECK(cogo_rwmutex_is_idle(&s_rwc), "no reader slot leaked");
     cogo_waitgroup_destroy(&s_rwc_wg);
@@ -892,7 +958,7 @@ static cogo_result cls_worker(void *ctx)
     if (cogo_cls_get() != me) {
         atomic_fetch_add(&s_cls_bad, 1);
     }
-    cogo_waitgroup_done(&s_cls_wg);
+    /* no manual done here: cogo_waitgroup_go's trampoline does it */
     return COGO_OK;
 }
 
@@ -926,7 +992,7 @@ static void test_cls_os_thread(void)
 {
     static atomic_int seen;
     atomic_store(&seen, 0);
-    cogo_id t = cogo_spawn_thread(cls_os_thread_body, &seen);
+    cogo_id t = cogo_spawn_thread(cls_os_thread_body, (void *)&seen);
     CHECK(t != 0, "spawn_thread submitted");
     /* cogo_spawn_thread has no waitgroup integration; poll for completion */
     for (int i = 0; i < 2000 && !atomic_load(&seen); i++) {

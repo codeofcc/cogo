@@ -432,7 +432,7 @@ COGO_EXPORT cogo_us cogo_fd_get_recv_timeout(int fd) {
 
 static int s_epfd = -1;
 static int s_evfd = -1;               /* stop notification */
-static pthread_t s_reactor_thr;
+static cogo_os_thread s_reactor_thr;
 static atomic_int s_reactor_on = 0;
 
 /* 3. fd_waiter table: one waiter per fd at a time (netio.h contract). */
@@ -512,7 +512,7 @@ static cogo_result reactor_start_locked(void) {
         return COGO_ERROR;
     }
     atomic_store(&s_reactor_on, 1);
-    if (pthread_create(&s_reactor_thr, NULL, reactor_main, NULL) != 0) {
+    if (cogo_os_thread_create(&s_reactor_thr, reactor_main, NULL) != 0) {
         atomic_store(&s_reactor_on, 0);
         raw_close(s_evfd);
         raw_close(s_epfd);

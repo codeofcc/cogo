@@ -600,3 +600,32 @@ fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm—�
 ### 尚未验证
 - x64 Windows 实测六套件 + ns/switch 基准（待隧道）。
 - WSAPoll netio 仍在册 v2；macOS/BSD kqueue 仍在册。
+
+## M11 — MSVC 兼容批次收尾 (2026-12-09)
+
+- **批次内容**（M10 后进行中改动，本会话接力收尾）：os.h Windows 段
+  重构（SRWLOCK/CONDITION_VARIABLE 封装 + `cogo_os_thread` 抽象全量
+  替换 pthread_t，scheduler/reactor 线程、internal.h、netio reactor）、
+  MSVC `_M_X64/_M_ARM64/_M_IX86/_M_ARM` 架构宏进 context.c gate、
+  sync.c `cogo_sync_zomb_reap()`（destroy 坟场统一回收，shutdown 后
+  调一次）、smoke_sync.c 重写（10 cases + GNU statement expression
+  去除）、`scripts/msvc_x64.bat`（cl /std:c11 /experimental:c11atomics
+  + MinGW as 组装 x86_64_ms_pe asm + link kernel32/winmm）。
+- **修复 1（真 bug，TSan 抓到）**：test_cls_migration 的 cls_worker
+  手动调 `cogo_waitgroup_done`，但 `cogo_waitgroup_go` 的 trampoline
+  **已保证 done**（wg_go_common: add(+1) → wg_trampoline 兜底 done）
+  ——双 done：手动那次归零唤醒主线程，trampoline 那次在 wg_destroy
+  (pthread_mutex_destroy) 之后才到达 → lock/unlock 已销毁的 mu =
+  TSan 5 warnings（invalid mutex / UAF）。修复 = 删手动 done（注释
+  说明 trampoline 契约）。契约不变量：**经 wg_go 启动的任务禁止手动
+  done**；手动 add + cogo_go（无 trampoline）配对合法（:477/:861/:906
+  均为此形状）。
+- **修复 2**：build.sh x86 段 smoke_sync 行补 src/cogo/timer.c（新
+  测试用 cogo_sleep_ms，此前该行未链 timer）。
+- **验证**：x86 9 built、7 套件全绿；TSan smoke_sync **0 warnings**
+  exit=0；windows-arm64 6 built / windows-x64 6 built /
+  android-arm64 7 / android-x64 7 全部零错误；**0.12 (Win11 ARM64)
+  全套 6/6 ALL PASSED**（smoke_sync 520.3ms）。
+- **阻塞**：msvc_x64.bat 真机验证无环境——0.12 上无 VS 2022（D:\ 路径
+  不存在）、无 C:\mingw64\bin\as.exe；bat 的目标机器未接入。bat 内
+  vcvars 路径为占位，首用时按实际安装改。

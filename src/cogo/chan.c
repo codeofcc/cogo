@@ -45,7 +45,6 @@
 #include "cogo/sync.h"
 #include "internal.h"
 
-#include <pthread.h>
 #include <string.h>
 #include <stdlib.h>
 #include "os.h"

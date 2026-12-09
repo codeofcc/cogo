@@ -41,8 +41,6 @@
 #include "cogo/sync.h"
 #include "internal.h"
 
-#include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,7 +65,7 @@ static void *slot_lazy_init(uint64_t *blob, size_t impl_size, void (*build)(void
     for (;;) {
         uint64_t v = atomic_load(s);
         if (v == SLOT_BUSY) {
-            sched_yield();
+            cogo_os_yield();
             continue;
         }
         if (v != 0) {
@@ -84,6 +82,52 @@ static void *slot_lazy_init(uint64_t *blob, size_t impl_size, void (*build)(void
         build(impl);
         atomic_store(s, (uint64_t)(uintptr_t)impl);
         return impl;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* graveyard: impls whose destroy() raced a still-blocked caller       */
+/* ------------------------------------------------------------------ */
+/* destroy() checks "no waiters" then frees, but a caller that already
+ * read the slot and is parked INSIDE the impl's mu_lock wakes up only
+ * after free() - it would lock/read/write freed memory (observed on
+ * x86: wg mu words overwritten by tcache, owner=garbage, HANG in
+ * shutdown join). Park destroyed impls in a graveyard instead: the
+ * memory stays valid, the racing caller takes the lock, sees dying
+ * (wg) or finishes on a dead-but-valid object (mux/cond), and bails.
+ * Reaped once at shutdown, after all workers have joined. */
+
+typedef struct sync_zomb {
+    void *p;
+    struct sync_zomb *next;
+} sync_zomb;
+
+static sync_zomb *g_sync_zombs;                  /* cogo_g_lock */
+
+static void sync_zomb_add(void *p)               /* g_lock is ROOT: take bare */
+{
+    sync_zomb *z = malloc(sizeof *z);
+    if (!z) {
+        return;                                  /* leak the impl, stay safe  */
+    }
+    cogo_os_mu_lock(&cogo_g_lock);
+    z->p = p;
+    z->next = g_sync_zombs;
+    g_sync_zombs = z;
+    cogo_os_mu_unlock(&cogo_g_lock);
+}
+
+void cogo_sync_zomb_reap(void)
+{
+    cogo_os_mu_lock(&cogo_g_lock);
+    sync_zomb *z = g_sync_zombs;
+    g_sync_zombs = NULL;
+    cogo_os_mu_unlock(&cogo_g_lock);
+    while (z) {
+        sync_zomb *n = z->next;
+        free(z->p);
+        free(z);
+        z = n;
     }
 }
 
@@ -145,7 +189,7 @@ typedef struct mux_impl {
     int             locked;
     int             n_os;
     uint64_t        owner_task; /* 0 = an OS thread holds it          */
-    pthread_t       owner_tid;
+    cogo_os_tid     owner_tid;
 } mux_impl;
 
 static void mux_build(void *p)
@@ -164,7 +208,7 @@ static mux_impl *mux_of(cogo_mutex *m)
 typedef struct whoami {
     int       coro;
     uint64_t  task_id;      /* valid iff coro */
-    int       os_is_me;     /* pthread_equal check */
+    int       os_is_me;     /* tid equality check  */
 } whoami;
 
 static whoami whoami_now(void)
@@ -176,7 +220,7 @@ static whoami whoami_now(void)
         w.os_is_me = 0;
     } else {
         w.task_id = 0;
-        w.os_is_me = pthread_equal(pthread_self(), pthread_self());
+        w.os_is_me = cogo_os_tid_equal(cogo_os_tid_self(), cogo_os_tid_self());
     }
     return w;
 }
@@ -187,7 +231,7 @@ static int mux_owner_is_me(const mux_impl *m, const whoami *me)
         return m->owner_task != 0 && m->owner_task == me->task_id;
     }
     return m->owner_task == 0 && me->os_is_me &&
-           pthread_equal(m->owner_tid, pthread_self());
+           cogo_os_tid_equal(m->owner_tid, cogo_os_tid_self());
 }
 
 /* Transfer the lock to the FIFO head, or release it. Caller holds m->mu.
@@ -235,7 +279,7 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
         }
         mi->locked = 1;
         mi->owner_task = 0;
-        mi->owner_tid = pthread_self();
+        mi->owner_tid = cogo_os_tid_self();
         cogo_os_mu_unlock(&mi->mu);
         return COGO_OK;
     }
@@ -247,7 +291,7 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
         if (!mi->locked) {
             mi->locked = 1;
             mi->owner_task = tok.task_id;
-            mi->owner_tid = pthread_self();
+            mi->owner_tid = cogo_os_tid_self();
             cogo_os_mu_unlock(&mi->mu);
             return COGO_OK;
         }
@@ -316,7 +360,7 @@ cogo_result cogo_mutex_try_lock(cogo_mutex *m)
         mi->owner_task = me.task_id;
     } else {
         mi->owner_task = 0;
-        mi->owner_tid = pthread_self();
+        mi->owner_tid = cogo_os_tid_self();
     }
     cogo_os_mu_unlock(&mi->mu);
     return COGO_OK;
@@ -406,7 +450,7 @@ cogo_result cogo_mutex_destroy(cogo_mutex *m)
     }
     cogo_os_mu_destroy(&mi->mu);
     cogo_os_cv_destroy(&mi->cv_os);
-    free(mi);
+    sync_zomb_add(mi);                 /* a blocked mux_locker may wake on it */
     atomic_store((_Atomic uint64_t *)m->_cogo_storage, 0);
     return COGO_OK;
 }
@@ -632,7 +676,7 @@ cogo_result cogo_cond_destroy(cogo_cond *c)
     }
     cogo_os_mu_destroy(&ci->mu);
     cogo_os_cv_destroy(&ci->cv_os);
-    free(ci);
+    sync_zomb_add(ci);                 /* a blocked cond_waiter may wake on it */
     atomic_store((_Atomic uint64_t *)c->_cogo_storage, 0);
     return COGO_OK;
 }
@@ -860,7 +904,7 @@ cogo_result cogo_waitgroup_destroy(cogo_waitgroup *wg)
     cogo_os_mu_unlock(&w->mu);
     cogo_os_mu_destroy(&w->mu);
     cogo_os_cv_destroy(&w->cv_os);
-    free(w);
+    sync_zomb_add(w);                  /* a blocked add() may wake on it */
     atomic_store((_Atomic uint64_t *)wg->_cogo_storage, 0);
     return COGO_OK;
 }
@@ -1075,7 +1119,7 @@ typedef struct rwm_impl {
     int         n_readers;  /* active readers (0 while writing)   */
     int         writer;     /* 1 = write side held                */
     uint64_t    wtask;      /* writer owner task id, 0 = OS thread */
-    pthread_t   wtid;
+    cogo_os_tid wtid;
     int         n_os;       /* OS threads waiting on cv_os        */
 } rwm_impl;
 
@@ -1097,7 +1141,7 @@ static int rwm_writer_is_me(const rwm_impl *r, const whoami *me)
         return r->wtask != 0 && r->wtask == me->task_id;
     }
     return r->wtask == 0 && me->os_is_me &&
-           pthread_equal(r->wtid, pthread_self());
+           cogo_os_tid_equal(r->wtid, cogo_os_tid_self());
 }
 
 /* Caller holds mu. Grant the next owners: the whole reader flock, or one
@@ -1105,6 +1149,24 @@ static int rwm_writer_is_me(const rwm_impl *r, const whoami *me)
  * with mu NOT held; read ->next before each wakeup). */
 static swait *rwm_release_locked(rwm_impl *r)
 {
+    /* Writer priority: a queued writer beats queued readers. Hand the lock
+     * to the head writer first; readers are only released when wq is empty.
+     * Granting the reader queue first here let a reader that slipped into
+     * rq just before the release run ahead of a writer that was already
+     * parked in wq - reader priority, the exact bug this lock exists to
+     * prevent. Callers always wake the returned chain in order. */
+    swait *h = r->wq.head;
+    if (h) {
+        r->wq.head = h->next;
+        if (!r->wq.head) {
+            r->wq.tail = NULL;
+        }
+        h->next = NULL;
+        h->granted = 1;
+        r->writer = 1;
+        r->wtask = h->tok.task_id;
+        return h;
+    }
     swait *chain = r->rq.head;
     if (chain) {
         int n = 0;
@@ -1117,18 +1179,6 @@ static swait *rwm_release_locked(rwm_impl *r)
         r->rq.head = r->rq.tail = NULL;
         r->n_readers += n;
         return chain;
-    }
-    swait *h = r->wq.head;
-    if (h) {
-        r->wq.head = h->next;
-        if (!r->wq.head) {
-            r->wq.tail = NULL;
-        }
-        h->next = NULL;
-        h->granted = 1;
-        r->writer = 1;
-        r->wtask = h->tok.task_id;
-        return h;
     }
     return NULL;
 }
@@ -1250,7 +1300,7 @@ cogo_result cogo_rwmutex_wlock(cogo_rwmutex *m)
         }
         r->writer = 1;
         r->wtask = 0;
-        r->wtid = pthread_self();
+        r->wtid = cogo_os_tid_self();
         cogo_os_mu_unlock(&r->mu);
         return COGO_OK;
     }
@@ -1262,7 +1312,7 @@ cogo_result cogo_rwmutex_wlock(cogo_rwmutex *m)
         if (!r->writer && !r->n_readers) {
             r->writer = 1;
             r->wtask = tok.task_id;
-            r->wtid = pthread_self();
+            r->wtid = cogo_os_tid_self();
             cogo_os_mu_unlock(&r->mu);
             return COGO_OK;
         }
@@ -1322,7 +1372,7 @@ cogo_result cogo_rwmutex_try_wlock(cogo_rwmutex *m)
         r->wtask = me.task_id;
     } else {
         r->wtask = 0;
-        r->wtid = pthread_self();
+        r->wtid = cogo_os_tid_self();
     }
     cogo_os_mu_unlock(&r->mu);
     return COGO_OK;

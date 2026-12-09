@@ -40,17 +40,17 @@
  * compiler's arch macros to those files; new ports only need a matching .S
  * pair vendored into src/cogo/asm/ plus one branch here.
  */
-#if defined(__x86_64__) || defined(__amd64__)
+#if defined(__x86_64__) || defined(__amd64__) || defined(_M_X64)
 /* SysV ELF (Linux/BSD/Android x64) or Mach-O (macOS); same C symbol. */
 extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
 extern cogo_transfer jump_fcontext(void *to, void *data);
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(_M_ARM64)
 extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
 extern cogo_transfer jump_fcontext(void *to, void *data);
-#elif defined(__i386__)
+#elif defined(__i386__) || defined(_M_IX86)
 extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
 extern cogo_transfer jump_fcontext(void *to, void *data);
-#elif defined(__arm__)
+#elif defined(__arm__) || defined(_M_ARM)
 extern void *make_fcontext(void *sp, size_t size, void (*fn)(cogo_transfer));
 extern cogo_transfer jump_fcontext(void *to, void *data);
 #elif defined(__riscv) && (__riscv_xlen == 64)

@@ -23,6 +23,15 @@
 
 #if defined(_WIN32)
 
+/* SRWLOCK/CONDITION_VARIABLE need Vista+; MinGW defaults to XP-level
+ * _WIN32_WINNT where they are invisible. Floor to Win7. */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WINVER
+#define WINVER 0x0601
+#endif
+
 #include <windows.h>
 
 typedef SRWLOCK           cogo_os_mu;
@@ -48,10 +57,78 @@ typedef CONDITION_VARIABLE cogo_os_cv;
 #define cogo_os_cv_signal(cv) WakeConditionVariable(cv)
 #define cogo_os_cv_bcast(cv)  WakeAllConditionVariable(cv)
 
+/* ---- threads: pure Win32 (no winpthreads dependency at all) ---------- */
+#include <process.h>
+
+typedef HANDLE cogo_os_thread;
+
+/* thread entry keeps the POSIX shape (void *(*fn)(void *)); the trampoline
+ * adapts it to unsigned __stdcall for _beginthreadex. The return value is
+ * not consumed (join only waits for exit). */
+typedef struct cogo_os_tramp {
+    void *(*fn)(void *);
+    void *arg;
+} cogo_os_tramp;
+
+static __inline unsigned __stdcall cogo_os_tramp_run(void *p)
+{
+    cogo_os_tramp t = *(cogo_os_tramp *)p;
+    free(p);
+    t.fn(t.arg);
+    return 0;
+}
+
+static __inline int cogo_os_thread_create(cogo_os_thread *t,
+                                          void *(*fn)(void *), void *arg)
+{
+    cogo_os_tramp *tr = (cogo_os_tramp *)malloc(sizeof *tr);
+    if (!tr) {
+        return -1;
+    }
+    tr->fn = fn;
+    tr->arg = arg;
+    uintptr_t h = _beginthreadex(NULL, 0, cogo_os_tramp_run, tr, 0, NULL);
+    if (!h) {
+        free(tr);
+        return -1;
+    }
+    *t = (HANDLE)h;
+    return 0;
+}
+
+static __inline void cogo_os_thread_join(cogo_os_thread t)
+{
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+}
+
+/* detached: the thread keeps running, nobody can join it. On Win32 closing
+ * the only handle is exactly that (the thread object outlives the handle). */
+static __inline void cogo_os_thread_detach(cogo_os_thread t)
+{
+    CloseHandle(t);
+}
+
+/* identity for owner re-entry checks: the numeric thread id is stable and
+ * unique for the process lifetime - no handle needed. */
+typedef DWORD cogo_os_tid;
+#define cogo_os_tid_self()     GetCurrentThreadId()
+#define cogo_os_tid_equal(a,b) ((a) == (b))
+
+#define cogo_os_yield()        SwitchToThread()
+
+/* sleep for us microseconds; rounds up to whole ms (Sleep granularity). */
+static __inline void cogo_os_sleep_us(uint64_t us)
+{
+    Sleep((DWORD)((us + 999u) / 1000u));
+}
+
 #else /* POSIX */
 
 #include <pthread.h>
+#include <sched.h>
 #include <time.h>
+#include <errno.h>
 
 typedef pthread_mutex_t cogo_os_mu;
 typedef pthread_cond_t  cogo_os_cv;
@@ -73,6 +150,41 @@ typedef pthread_cond_t  cogo_os_cv;
 #define cogo_os_cv_wait_for(cv, mu, ms) pthread_cond_wait((cv), (mu))
 #define cogo_os_cv_signal(cv)   pthread_cond_signal(cv)
 #define cogo_os_cv_bcast(cv)    pthread_cond_broadcast(cv)
+
+/* ---- threads: pthreads verbatim -------------------------------------- */
+typedef pthread_t cogo_os_thread;
+
+static inline int cogo_os_thread_create(cogo_os_thread *t,
+                                        void *(*fn)(void *), void *arg)
+{
+    return pthread_create(t, NULL, fn, arg);
+}
+
+static inline void cogo_os_thread_join(cogo_os_thread t)
+{
+    pthread_join(t, NULL);
+}
+
+static inline void cogo_os_thread_detach(cogo_os_thread t)
+{
+    pthread_detach(t);
+}
+
+typedef pthread_t cogo_os_tid;
+#define cogo_os_tid_self()     pthread_self()
+#define cogo_os_tid_equal(a,b) pthread_equal((a), (b))
+
+#define cogo_os_yield()        sched_yield()
+
+/* sleep for us microseconds, restart on EINTR. */
+static inline void cogo_os_sleep_us(uint64_t us)
+{
+    struct timespec ts;
+    ts.tv_sec = (time_t)(us / 1000000u);
+    ts.tv_nsec = (long)((us % 1000000u) * 1000u);
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+    }
+}
 
 #endif /* _WIN32 */
 

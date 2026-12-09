@@ -30,8 +30,6 @@
 #ifndef COGO_INTERNAL_H
 #define COGO_INTERNAL_H
 
-#include <pthread.h>
-
 #include "context.h"
 #include "cogo/cogo.h"
 #include "os.h"
@@ -109,7 +107,7 @@ enum cogo_sched_state { COGO_SCHED_CREATED = 0, COGO_SCHED_RUNNING, COGO_SCHED_S
 struct cogo_scheduler {
     cogo_task    *qhead, *qtail;  /* FIFO run queue, g_lock held          */
     cogo_os_cv cv;            /* workers idle here; signaled on push  */
-    pthread_t    *threads;
+    cogo_os_thread *threads;
     int           nthreads;
     int           max_threads;    /* growth beyond nthreads: v0.2         */
     int           state;          /* cogo_sched_state, g_lock held        */
@@ -125,6 +123,10 @@ void cogo_sched_signal(cogo_scheduler *s);   /* g_lock held */
 /* internal helpers for the sync layer (src/cogo/sync.c) */
 int cogo_in_coroutine(void);              /* nonzero iff running as a coroutine */
 cogo_suspend_token cogo_self_token(void); /* g_lock-guarded snapshot of {id,epoch} */
+
+/* free every impl parked by the sync destroy() graveyard; call once after
+ * all scheduler workers have joined (cogo_shutdown). */
+void cogo_sync_zomb_reap(void);
 
 /* guaranteed-delivery wake for sync primitives: unlike the public
  * cogo_wakeup, a notification landing while the target is still RUNNING

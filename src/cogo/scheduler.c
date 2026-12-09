@@ -443,7 +443,7 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
 
     int spawned = 0;
     for (; spawned < min_threads; spawned++) {
-        if (pthread_create(&s->threads[spawned], NULL, worker_main, s) != 0) {
+        if (cogo_os_thread_create(&s->threads[spawned], worker_main, s) != 0) {
             break;
         }
     }
@@ -452,14 +452,14 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
          * the caller may retry with a smaller bound */
         s->nthreads = spawned;
         cogo_os_cv_bcast(&s->cv);
-        pthread_t *threads = s->threads;
+        cogo_os_thread *threads = s->threads;
         s->threads = NULL;
         cogo_os_mu_unlock(&cogo_g_lock);
         for (int i = 0; i < spawned; i++) {
-            pthread_join(threads[i], NULL);
+            cogo_os_thread_join(threads[i]);
         }
         free(threads);
-        set_errf("scheduler_start: pthread_create failed at %d", spawned);
+        set_errf("scheduler_start: thread create failed at %d", spawned);
         return COGO_ERROR;
     }
 
@@ -495,7 +495,7 @@ cogo_result cogo_scheduler_stop(cogo_scheduler *s)
     s->state = COGO_SCHED_STOPPED;
     cogo_os_cv_bcast(&s->cv);
     int n = s->nthreads;
-    pthread_t *threads = s->threads;
+    cogo_os_thread *threads = s->threads;
     s->threads = NULL;
     s->nthreads = 0;
     cogo_os_mu_unlock(&cogo_g_lock);
@@ -503,7 +503,7 @@ cogo_result cogo_scheduler_stop(cogo_scheduler *s)
      * exit when the queue is empty (a coroutine parked forever keeps its
      * worker - documented libgo caveat, unchanged here). */
     for (int i = 0; i < n; i++) {
-        pthread_join(threads[i], NULL);
+        cogo_os_thread_join(threads[i]);
     }
     free(threads);
 #if defined(_WIN32)
@@ -728,17 +728,14 @@ cogo_id cogo_spawn_thread(cogo_task_fn fn, void *ctx)
     a->id = atomic_fetch_add(&g_id_counter, 1) + 1;
     cogo_id id = a->id; /* read BEFORE create: the detached thread frees a */
 
-    pthread_t th;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int rc = pthread_create(&th, &attr, thread_main, a);
-    pthread_attr_destroy(&attr);
+    cogo_os_thread th;
+    int rc = cogo_os_thread_create(&th, thread_main, a);
     if (rc != 0) {
         free(a);
-        set_errf("spawn_thread: pthread_create failed (%d)", rc);
+        set_errf("spawn_thread: thread create failed (%d)", rc);
         return 0;
     }
+    cogo_os_thread_detach(th);
     atomic_fetch_add(&g_stat_created, 1);
     return id;
 }
@@ -1139,6 +1136,9 @@ cogo_result cogo_shutdown(void)
     if (needs_stop) {
         cogo_scheduler_stop(d);
     }
+    /* workers joined (or were never started): nothing can still be parked
+     * inside a destroyed impl's mu_lock - the graveyard is safe to reap. */
+    cogo_sync_zomb_reap();
     return COGO_OK;
 }
 
