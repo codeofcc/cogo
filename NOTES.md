@@ -666,3 +666,35 @@ fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm—�
   smoke_sync 首跑偶发超时 60s 复跑 738ms 全绿——板上抖动非死锁）；
   **0.12 真机 6/6 全 PASSED**（smoke_sync 553.9ms）。
 - MSVC 六套即 m12 源码（config.h/tests 验证时已推同版）。
+
+## 2026-12-09 — m13 Windows netio（IOCP）✅
+
+- 新增 `src/cogo/netio_win.c` IOCP 后端 + `include/cogo/netio.h`（并行
+  会话起草，本会话接手修复与验证）；`smoke_netio.c` 增 hook_park /
+  close_clears / conc / divert 场景，MSVC bat + build.sh 收编。
+- **gle=87 真根因（bind_iocp 残留 bound 短路）**：测试 `x_close`
+  （closesocket 直关）绕过 `cogo_fd_on_close` → `s_fd[].bound` 残留
+  STALE → 句柄值被新 socket 复用后 bind_iocp 信残留标志**跳过
+  CreateIoCompletionPort 关联** → WSARecv 完成包永不投递 → 协程 read
+  永久挂起（fault 签名：conc 场景 `FAIL: pong payload`，worker 0
+  off=0 r=-1 3s）。**修复 = bind_iocp 删 bound 短路，每次 arm 无条件
+  (re)associate**；`ERROR_ALREADY_EXISTS`/`ERROR_INVALID_PARAMETER`
+  白名单判「已关联=成功」（同对象二次关联实测报 87=ARM64 验证）；
+  成本 ~100ns/arm 可忽略。`bound` 字段注释改 STALE 契约：raw
+  closesocket 绕过契约后永远不可信。
+- **divert 判定场景（永久化，#if _WIN32）**：主线程 raw winsock 直写
+  wr 端 vs 协程 cogo_net_write——两盒均 both payloads 到达 → 写路径
+  无恙，锅在注册层（即上条 bind_iocp）。健康时静默
+  （CHECK(off>=4)），fault 时 INFO 行；closes 走契约不新增残留。
+- 诊断策略定版：库内 diag 全摘；测试保留失败路径诊断 + [step] 进度，
+  成功路径噪音全摘。摘 diag 恰好暴露上条竞态——保留的失败诊断正是
+  定位 worker 0 挂死的关键，勿再摘。
+- **回归账（bind 修复版）**：Linux 6 套件 rc=0 + smoke_netio TSan 0
+  warnings；0.12（ARM64 zig）7 套全绿（netio ×4）；x64 MSVC 真机
+  netio ×3 soak + context/sync/chan/spsc/timer 全绿；Android NDK
+  aarch64 七套编译全 OK（bionic 无 -lpthread）。
+- **已知低频 flaky（非本里程碑引入）**：x64 MSVC smoke_sched 偶发
+  （m13 头 12 跑 1 挂 4 failures，m12 头 14 连绿）：场景 5 wakeup 对
+  RUNNING 态按契约丢弃 + 场景 9/14 task_count 观察超时——「主线程
+  观察调度器状态」时序竞态，与 netio 改动无路径交集；Linux/ARM64
+  未复现。修复待用户定夺（测试侧重试 or 契约加投递语义）。

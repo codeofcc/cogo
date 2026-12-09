@@ -85,9 +85,16 @@
 /* it then fails at compile time rather than at link time.             */
 /* ------------------------------------------------------------------ */
 
+/* MSVC has no __attribute__; unused is the only one we ever need. */
+#if defined(_MSC_VER)
+#define COGO_UNUSED
+#else
+#define COGO_UNUSED __attribute__((unused))
+#endif
+
 #ifndef COGO_ENABLE_NETIO
 #  if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || \
-      defined(__ANDROID__)
+      defined(__ANDROID__) || defined(_WIN32)
 #    define COGO_ENABLE_NETIO 1
 #  else
 #    define COGO_ENABLE_NETIO 0

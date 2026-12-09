@@ -36,12 +36,43 @@
 /* Needed by the hook table's prototypes. Listed explicitly: a public header
  * that only works because some other header happened to pull in a type is a
  * header that breaks the moment someone reorders their includes. */
+#if defined(_WIN32)
+/* Winsock gives SOCKET, sockaddr, socklen_t, fd_set, struct pollfd and
+ * (via ws2tcpip) WSAPoll. The POSIX-only shapes (iovec, msghdr, nfds_t)
+ * are declared as minimal compatible shells so the hook table keeps the
+ * SAME member layout on every platform; on Windows those calls are
+ * unhooked and the coroutine msg_* API reports EOPNOTSUPP. */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <stdio.h>          /* FILE for the hook table */
+#include <basetsd.h>        /* SSIZE_T */
+#if !defined(_SSIZE_T_DEFINED) && !defined(_SSIZE_T_)
+typedef long long ssize_t;  /* POSIX type; MSVC lacks it, MinGW guards it */
+#define _SSIZE_T_DEFINED
+#define _SSIZE_T_
+#endif
+typedef long nfds_t;
+struct iovec { void *iov_base; size_t iov_len; };
+struct msghdr {
+    void *msg_name; socklen_t msg_namelen;
+    struct iovec *msg_iov; size_t msg_iovlen;
+    void *msg_control; size_t msg_controllen;
+    int msg_flags;
+};
+#else
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/select.h>    /* fd_set, struct timeval  */
 #include <sys/uio.h>       /* struct iovec            */
 #include <poll.h>
 #include <time.h>          /* struct timespec         */
+#endif
 
 COGO_EXTERN_C_BEGIN
 

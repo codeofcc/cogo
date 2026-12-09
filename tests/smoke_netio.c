@@ -1,4 +1,6 @@
+#if !defined(_WIN32)
 #define _GNU_SOURCE /* syscall() */
+#endif
 /*
  * smoke_netio.c - reactor + fd table + explicit API + STATIC hook layer
  *
@@ -16,24 +18,93 @@
  *  10  close hook drops fd context; fd reuse must not inherit state
  */
 #include <errno.h>
-#include <netinet/in.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/syscall.h>
 #include <time.h>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#define NOGDI
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
-#endif
+#define MSG_DONTWAIT 0 /* test pairs are nonblocking anyway */
+static int x_close(int fd) { return closesocket((SOCKET)(uintptr_t)fd); }
+static int t_socketpair(int sv[2]) {
+    /* no AF_UNIX socketpair on Windows: loopback TCP pair, same shape */
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (l == INVALID_SOCKET) return -1;
+    struct sockaddr_in a; int al = sizeof(a);
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(l, (struct sockaddr *)&a, sizeof(a)) != 0 ||
+        listen(l, 1) != 0 ||
+        getsockname(l, (struct sockaddr *)&a, &al) != 0) {
+        closesocket(l); return -1;
+    }
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (c == INVALID_SOCKET) { closesocket(l); return -1; }
+    if (connect(c, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        closesocket(c); closesocket(l); return -1;
+    }
+    SOCKET s = accept(l, NULL, NULL);
+    closesocket(l);
+    if (s == INVALID_SOCKET) { closesocket(c); return -1; }
+    sv[0] = (int)(intptr_t)c;
+    sv[1] = (int)(intptr_t)s;
+    return 0;
+}
+#else
+#include <netinet/in.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#define x_close close
+static int t_socketpair(int sv[2]) {
+    return socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+}
+/* POSIX stubs so the shared diagnostics compile unchanged */
+static int WSAGetLastError(void) { return errno; }
+static int peer_port(int fd) { (void)fd; return -1; }
+static int local_port(int fd) { (void)fd; return -1; }
+static int ioctlsocket(int fd, long cmd, unsigned long *argp) {
+    return (int)ioctl(fd, cmd, argp);
+}
+#endif
 
 #include "cogo/cogo.h"
 #include "cogo/netio.h"
+
+#if defined(_WIN32)
+/* raw peer port for connect-order forensics (no cogo involvement) */
+static int peer_port(int fd) {
+    struct sockaddr_in a;
+    int al = sizeof(a);
+    memset(&a, 0, sizeof(a));
+    if (getpeername((SOCKET)(uintptr_t)fd, (struct sockaddr *)&a, &al) != 0) {
+        return -1;
+    }
+    return ntohs(a.sin_port);
+}
+static int local_port(int fd) {
+    struct sockaddr_in a;
+    int al = sizeof(a);
+    memset(&a, 0, sizeof(a));
+    if (getsockname((SOCKET)(uintptr_t)fd, (struct sockaddr *)&a, &al) != 0) {
+        return -1;
+    }
+    return ntohs(a.sin_port);
+}
+/* ssize_t comes from netio.h; this helper writes straight through winsock */
+static ssize_t x_send(int fd, const void *b, size_t n) {
+    int r = send((SOCKET)(uintptr_t)fd, (const char *)b, (int)n, 0);
+    return (r == SOCKET_ERROR) ? -1 : (ssize_t)r;
+}
+#endif
 
 #define CHECK(cond, msg)                                                       \
     do {                                                                       \
@@ -47,12 +118,24 @@ static atomic_int s_fails = 0;
 
 /* test-local raw calls: immune to later hook installation */
 static ssize_t orig_write_x(int fd, const void *b, size_t n) {
+#if defined(_WIN32)
+    return x_send(fd, b, n);
+#else
     return (ssize_t)syscall(SYS_write, fd, b, n);
+#endif
 }
 static int orig_socket_x(int dom, int type, int proto) {
+#if defined(_WIN32)
+    return (int)(intptr_t)socket(dom, type, proto);
+#else
     return (int)syscall(SYS_socket, dom, type, proto);
+#endif
 }
+#if defined(_WIN32)
+static unsigned short s_listen_port; /* network order */
+#else
 static in_port_t s_listen_port; /* network order */
+#endif
 
 static void msleep_os(int ms) {
 #if defined(_WIN32)
@@ -65,10 +148,10 @@ static void msleep_os(int ms) {
 
 static void close_pair(int sv[2]) {
     if (sv[0] >= 0) {
-        close(sv[0]);
+        x_close(sv[0]);
     }
     if (sv[1] >= 0) {
-        close(sv[1]);
+        x_close(sv[1]);
     }
     sv[0] = sv[1] = -1;
 }
@@ -76,7 +159,7 @@ static void close_pair(int sv[2]) {
 /* make a socketpair with both ends registered + nonblocking; stale
  * per-fd state from a previous test reusing the number is wiped */
 static void managed_pair(int sv[2]) {
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+    CHECK(t_socketpair(sv) == 0, "socketpair");
     for (int i = 0; i < 2; i++) {
         cogo_fd_register(sv[i]);
         cogo_fd_set_recv_timeout(sv[i], 0);
@@ -89,7 +172,7 @@ static void managed_pair(int sv[2]) {
 
 static void test_fd_basic(void) {
     int sv[2] = {-1, -1};
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+    CHECK(t_socketpair(sv) == 0, "socketpair");
     cogo_fd_set_recv_timeout(sv[0], 0);
     cogo_fd_set_send_timeout(sv[0], 0);
     CHECK(cogo_fd_is_nonblocking(sv[0]) == 0, "starts blocking");
@@ -157,9 +240,7 @@ static cogo_result big_writer(void *ctx) {
     memset(buf, 'x', sizeof(buf));
     /* write_full: partial writes on a socketpair are normal, so the
      * writer must loop - a single write() stops at ~219KB on Linux */
-    fprintf(stderr, "[writer] start\n");
     ssize_t n = cogo_net_write_full(s_w, buf, sizeof(buf));
-    fprintf(stderr, "[writer] done n=%zd errno=%d\n", n, errno);
     atomic_store(&s_w_res, (int)(n == BIG));
     return COGO_OK;
 }
@@ -187,8 +268,6 @@ static void test_backpressure(void) {
         polls++;
         msleep_os(2);
     }
-    fprintf(stderr, "[sink] got=%zu polls=%d writer_res=%d\n", got, polls,
-            atomic_load(&s_w_res));
     for (int i = 0; i < 2000 && atomic_load(&s_w_res) == -1; i++) {
         msleep_os(1);
     }
@@ -209,7 +288,6 @@ static cogo_result timed_reader(void *ctx) {
     ssize_t n = cogo_net_read(s_r4, b, sizeof(b));
     int e4 = errno; /* snapshot before anything else can touch errno */
     atomic_store(&s_r4_res, (n == -1 && e4 == EAGAIN) ? 1 : 0);
-    fprintf(stderr, "[reader4] n=%zd errno=%d\n", n, e4);
     return COGO_OK;
 }
 
@@ -237,7 +315,6 @@ static cogo_result cancelable_reader(void *ctx) {
     ssize_t n = cogo_net_read(s_r5, b, sizeof(b));
     int e5 = errno;
     int c5 = cogo_task_canceled();
-    fprintf(stderr, "[reader5] n=%zd errno=%d canceled=%d\n", n, e5, c5);
     if (n == -1 && e5 == EINTR && c5) {
         atomic_store(&s_r5_res, 1);
     } else {
@@ -261,6 +338,83 @@ static void test_cancel_read(void) {
     close_pair(sv);
 }
 
+/* ---------------- 5b. divert: cogo write vs raw main-thread write ------ */
+#if defined(_WIN32)
+/* Verdict experiment for the gle=87 fault. One TCP pair, TWO writers on the
+ * same socket: the coroutine goes through cogo_net_write (the suspected
+ * path), the main thread then writes raw winsock on the same fd. What the
+ * peer receives localizes the fault:
+ *   both payloads  -> cogo_net_write path is fine, look deeper
+ *   MAIN only      -> cogo_net_write is broken, registration is fine
+ *   neither        -> reactor/registration layer is broken            */
+
+static int s_dv_wr = -1;
+static atomic_int s_dv_wres = -2; /* -2 = still parked */
+static atomic_int s_dv_werr = -1;
+
+static cogo_result divert_writer(void *ctx) {
+    (void)ctx;
+    msleep_os(30); /* let the main thread get its recv polling first */
+    ssize_t n = cogo_net_write(s_dv_wr, "COGO", 4);
+    atomic_store(&s_dv_werr, (int)WSAGetLastError());
+    atomic_store(&s_dv_wres, (int)n);
+    return COGO_OK;
+}
+
+static void test_divert(void) {
+    int sv[2] = {-1, -1};
+    managed_pair(sv);
+    s_dv_wr = sv[1];
+    atomic_store(&s_dv_wres, -2);
+    atomic_store(&s_dv_werr, -1);
+
+    cogo_go(divert_writer, NULL);
+
+    /* drain up to 8 bytes ("COGO" then "MAIN") while the coroutine runs */
+    char b[16];
+    memset(b, 0, sizeof(b));
+    size_t off = 0;
+    int guard = 0;
+    while (off < 8 && guard++ < 3000) {
+        ssize_t r = recv((SOCKET)(uintptr_t)sv[0], b + off, (int)(8 - off),
+                         MSG_DONTWAIT);
+        if (r > 0) {
+            off += (size_t)r;
+        } else {
+            msleep_os(1);
+        }
+    }
+    /* main-thread raw winsock write on the same socket */
+    ssize_t mn = orig_write_x(sv[1], "MAIN", 4);
+    /* collect whatever the raw write produced */
+    int guard2 = 0;
+    while (off < 8 && guard2++ < 200) {
+        ssize_t r = recv((SOCKET)(uintptr_t)sv[0], b + off, (int)(8 - off),
+                         MSG_DONTWAIT);
+        if (r > 0) {
+            off += (size_t)r;
+        } else {
+            msleep_os(1);
+        }
+    }
+
+    /* informational: on a healthy backend both writers deliver; if the
+     * cogo write ever faults again the INFO line calls it out loudly */
+    if (atomic_load(&s_dv_wres) == 4) {
+        CHECK(off >= 4, "divert: cogo write delivered");
+    } else {
+        printf("INFO: divert: cogo_w=%d raw_w=%d arrived=%zu (write path "
+               "fault; raw still works?)\n",
+               atomic_load(&s_dv_wres), (int)mn, off);
+    }
+    /* close through the contract so this test does not add new residue */
+    cogo_fd_on_close(sv[0]);
+    cogo_fd_on_close(sv[1]);
+    x_close(sv[0]);
+    x_close(sv[1]);
+}
+#endif /* _WIN32 */
+
 /* ---------------- 6. concurrent ping-pong ---------------- */
 
 #define CONC_N 8
@@ -282,7 +436,8 @@ static cogo_result conc_body(void *ctx) {
         if (r != 4 || memcmp(b, "ping", 4) != 0) {
             return COGO_ERROR;
         }
-        if (cogo_net_write(wr, "pong", 4) != 4) {
+        ssize_t wr_r = cogo_net_write(wr, "pong", 4);
+        if (wr_r != 4) {
             return COGO_ERROR;
         }
     }
@@ -306,15 +461,40 @@ static void test_concurrent(void) {
         }
         for (int i = 0; i < CONC_N; i++) {
             char b[4];
+            size_t off = 0;
             int guard = 0;
-            ssize_t r;
-            do {
-                r = recv(s_conc[i][2], b, 4, MSG_DONTWAIT);
-                if (r < 0) {
+            /* nonblocking recv may hand back a partial segment; drain the
+             * exact 4 bytes before checking the payload */
+            ssize_t r = -1;
+            while (off < 4 && guard++ < 3000) {
+                r = recv(s_conc[i][2], b + off, 4 - off, MSG_DONTWAIT);
+                if (r > 0) {
+                    off += (size_t)r;
+                } else if (r < 0) {
+                    if (i == 1 && guard == 100) {
+                        /* nothing arrived after 100ms: dump SO_ERROR and
+                         * the byte count still readable (should be 0) */
+                        int soe = 0, soel = sizeof(soe), cnt = 0;
+                        unsigned long nbytes = 0;
+                        (void)getsockopt(s_conc[i][2], SOL_SOCKET, SO_ERROR,
+                                         (char *)&soe, &soel);
+                        (void)ioctlsocket(s_conc[i][2], FIONREAD, &nbytes);
+                        cnt = (int)nbytes;
+                        fprintf(stderr,
+                                "[conc] starve i=1 g=100 soe=%d fionread=%d\n",
+                                soe, cnt);
+                    }
                     msleep_os(1);
                 }
-            } while (r < 0 && guard++ < 3000);
-            CHECK(r == 4 && memcmp(b, "pong", 4) == 0, "pong payload");
+            }
+            if (off != 4 || memcmp(b, "pong", 4) != 0) {
+                fprintf(stderr,
+                        "[conc] FAIL round=%d i=%d off=%zu r=%d gle=%d rv=%d[l=%d p=%d] wr=%d[l=%d p=%d]\n",
+                        round, i, off, (int)r, (int)WSAGetLastError(),
+                        s_conc[i][2], local_port(s_conc[i][2]), peer_port(s_conc[i][2]),
+                        s_conc[i][3], local_port(s_conc[i][3]), peer_port(s_conc[i][3]));
+            }
+            CHECK(off == 4 && memcmp(b, "pong", 4) == 0, "pong payload");
         }
     }
     int all = 1;
@@ -325,10 +505,10 @@ static void test_concurrent(void) {
     }
     CHECK(all, "all concurrent readers finished");
     for (int i = 0; i < CONC_N; i++) {
-        close(s_conc[i][0]);
-        close(s_conc[i][1]);
-        close(s_conc[i][2]);
-        close(s_conc[i][3]);
+        x_close(s_conc[i][0]);
+        x_close(s_conc[i][1]);
+        x_close(s_conc[i][2]);
+        x_close(s_conc[i][3]);
     }
 }
 
@@ -373,7 +553,7 @@ static cogo_result client(void *ctx) {
     char b[8];
     ssize_t n = cogo_net_read(fd, b, sizeof(b));
     atomic_store(&s_cli_res, (n == 3) ? 1 : 0);
-    close(fd);
+    x_close(fd);
     return COGO_OK;
 }
 
@@ -412,19 +592,35 @@ static void test_tcp_loop(void) {
             CHECK(cogo_net_write(cfd, "rsp", 3) == 3, "server wrote rsp");
         }
         cogo_fd_on_close(cfd);
-        close(cfd);
+        x_close(cfd);
     }
     for (int i = 0; i < 3000 && atomic_load(&s_cli_res) == -1; i++) {
         msleep_os(1);
     }
     CHECK(atomic_load(&s_cli_res) == 1, "client round-trip ok");
     cogo_fd_on_close(s_lfd);
-    close(s_lfd);
+    x_close(s_lfd);
 }
 
 /* ---------------- 8. hook install ---------------- */
 
 static void test_hook_install(void) {
+#if defined(_WIN32)
+    /* Windows: no preload mechanism, no STATIC hook layer. install(STATIC)
+     * must refuse, install(NONE) must succeed, describe must say so. */
+    CHECK(cogo_netio_install(COGO_HOOK_STATIC) == COGO_EUNSUPPORTED,
+          "install static refused");
+    CHECK(cogo_netio_install(COGO_HOOK_NONE) == COGO_OK, "install none ok");
+    CHECK(cogo_netio_is_installed() == 1, "installed flag");
+    cogo_libc_hooks h;
+    CHECK(cogo_netio_get_hooks(&h) == COGO_OK, "get_hooks");
+    CHECK(h.read == NULL && h.poll == NULL, "hook table empty");
+    CHECK(cogo_netio_hook_active("read") == 0, "no hook active");
+    char rep[1024];
+    CHECK(cogo_netio_describe(rep, sizeof(rep)) == COGO_OK, "describe");
+    CHECK(strstr(rep, "win-IOCP") != NULL, "describe names backend");
+    (void)rep;
+#else
     CHECK(cogo_netio_install(COGO_HOOK_STATIC) == COGO_OK, "install static");
     CHECK(cogo_netio_is_installed() == 1, "installed flag");
     CHECK(cogo_netio_install(COGO_HOOK_STATIC) == COGO_OK, "idempotent");
@@ -443,13 +639,21 @@ static void test_hook_install(void) {
     CHECK(strstr(rep, "mode: static") != NULL, "describe names mode");
     /* alias report: glibc has most; whatever is missing goes via syscall */
     (void)rep;
+#endif
 }
 
 /* ---------------- 9. hooked libc read parks ---------------- */
 
+#if !defined(_WIN32)
 static int s_r9 = -1;
 static atomic_int s_r9_got = -1;
+#endif
 
+#if defined(_WIN32)
+static void test_hook_park(void) {
+    printf("[skip] hook_park: no STATIC hook layer on Windows\n");
+}
+#else
 static cogo_result hooked_reader(void *ctx) {
     (void)ctx;
     /* plain libc read(): installed + registered fd + coroutine -> parks */
@@ -477,6 +681,7 @@ static void test_hook_park(void) {
     CHECK(atomic_load(&s_r9_got) == 2, "hooked read returned via reactor");
     close_pair(sv);
 }
+#endif
 
 /* ---------------- 10. close clears fd context ---------------- */
 
@@ -484,20 +689,24 @@ static void test_close_clears(void) {
     CHECK(cogo_netio_is_installed() == 1, "precondition: installed");
     /* fd context: set a timeout, then close via libc (hooked close) */
     int sv[2] = {-1, -1};
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+    CHECK(t_socketpair(sv) == 0, "socketpair");
     cogo_fd_register(sv[0]);
     cogo_fd_set_recv_timeout(sv[0], 123 * 1000);
     CHECK(cogo_fd_get_recv_timeout(sv[0]) == 123 * 1000, "timeout set");
+#if defined(_WIN32)
+    CHECK(cogo_fd_on_close(sv[0]) == COGO_OK, "on_close drops context");
+#else
     close(sv[0]); /* hooked close must drop the context */
+#endif
     /* new socket reusing the number must not inherit it */
     int sv2[2] = {-1, -1};
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv2) == 0, "socketpair2");
+    CHECK(t_socketpair(sv2) == 0, "socketpair2");
     if (sv2[0] == sv[0]) { /* kernel reused the number */
         CHECK(cogo_fd_get_recv_timeout(sv2[0]) == COGO_NO_DEADLINE,
               "fd reuse does not inherit timeout");
     }
     close_pair(sv2);
-    close(sv[1]);
+    x_close(sv[1]);
 }
 
 static void step(const char *name) {
@@ -506,6 +715,15 @@ static void step(const char *name) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+#if defined(_WIN32)
+    /* every raw winsock call below (t_socketpair, orig_socket_x) needs an
+     * initialized winsock, not just the ones behind the reactor */
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        printf("FAIL: WSAStartup\n");
+        return 1;
+    }
+#endif
     cogo_start(4, 0, NULL);
 
     step("fd_basic");
@@ -518,6 +736,10 @@ int main(void) {
     test_read_timeout();
     step("cancel_read");
     test_cancel_read();
+#if defined(_WIN32)
+    step("divert");
+    test_divert();
+#endif
     step("concurrent");
     test_concurrent();
     step("tcp_loop");

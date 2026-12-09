@@ -120,37 +120,50 @@ elif [ "$MODE" = "windows-arm64" ]; then
     # zig cc (mingw-w64 crt, zero install). The former Win32 Fiber backend
     # is gone (thread-bound resume + global FIFO = scheduler-fiber
     # double-run DEP crash); fcontext is migration-safe, so multi-worker
-    # runs here like on POSIX. Six suites build; netio.h #errors out on
-    # _WIN32 by design (WSAPoll is v2). -lwinmm: the scheduler requests
-    # 1 ms timer resolution (timeBeginPeriod) so cond-timeout deadlines
-    # are not late by a 15.6 ms system tick. Canonical target is aarch64
-    # (the 0.12 test box is ARM64-native). x64 also builds natively now:
-    # the x86_64 PE asm pair is vendored and a real x64 Windows box is
-    # reachable over a reverse SSH tunnel.
+    # runs here like on POSIX. m13: netio ships on Windows too - the IOCP
+    # completion backend (netio_win.c) replaces the epoll readiness
+    # reactor; hook install(STATIC) is unsupported there (no preload).
+    # -lwinmm: the scheduler requests 1 ms timer resolution
+    # (timeBeginPeriod) so cond-timeout deadlines are not late by a
+    # 15.6 ms system tick. -lws2_32: winsock for the netio layer.
+    # Canonical target is aarch64 (the 0.12 test box is ARM64-native).
+    # x64 also builds natively now: the x86_64 PE asm pair is vendored
+    # and a real x64 Windows box is reachable over a reverse SSH tunnel.
     ZIG=${ZIG:-$HOME/projects/mediaserver-eval/zig-get/zig/zig}
     WIN_ASM="src/cogo/asm/make_arm64_aapcs_pe_armclang.S src/cogo/asm/jump_arm64_aapcs_pe_armclang.S"
-    WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c"
+    WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio_win.c"
+    WIN_LIBS="-lwinmm -lws2_32"
     for t in smoke_context smoke_sched smoke_sync smoke_chan smoke_spsc smoke_timer; do
         $ZIG cc -target aarch64-windows-gnu -std=c11 -O2 -Wall \
             -Iinclude -Isrc -Isrc/cogo \
-            -o "build/${t}_win_arm64.exe" "tests/$t.c" $WIN_CORE $WIN_ASM -lwinmm
+            -o "build/${t}_win_arm64.exe" "tests/$t.c" $WIN_CORE $WIN_ASM $WIN_LIBS
         echo "built: build/${t}_win_arm64.exe"
     done
+    $ZIG cc -target aarch64-windows-gnu -std=c11 -O2 -Wall \
+        -Iinclude -Isrc -Isrc/cogo \
+        -o build/smoke_netio_win_arm64.exe tests/smoke_netio.c $WIN_CORE $WIN_ASM $WIN_LIBS
+    echo "built: build/smoke_netio_win_arm64.exe"
 
 elif [ "$MODE" = "windows-x64" ]; then
     # x64 Windows = x86_64 PE asm pair (clang/GAS syntax, .def/.seh_* COFF
     # metadata, same vendor pass as the arm64 armclang pair). Everything
     # else - zig cc mingw-w64 crt, -lwinmm, suite set - is identical to
-    # windows-arm64. Intended target: a real x64 Windows box over SSH.
+    # windows-arm64, including the m13 IOCP netio backend. Intended
+    # target: a real x64 Windows box over SSH.
     ZIG=${ZIG:-$HOME/projects/mediaserver-eval/zig-get/zig/zig}
     WIN_ASM="src/cogo/asm/make_x86_64_ms_pe_clang_gas.S src/cogo/asm/jump_x86_64_ms_pe_clang_gas.S"
-    WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c"
+    WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio_win.c"
+    WIN_LIBS="-lwinmm -lws2_32"
     for t in smoke_context smoke_sched smoke_sync smoke_chan smoke_spsc smoke_timer; do
         $ZIG cc -target x86_64-windows-gnu -std=c11 -O2 -Wall \
             -Iinclude -Isrc -Isrc/cogo \
-            -o "build/${t}_win_x64.exe" "tests/$t.c" $WIN_CORE $WIN_ASM -lwinmm
+            -o "build/${t}_win_x64.exe" "tests/$t.c" $WIN_CORE $WIN_ASM $WIN_LIBS
         echo "built: build/${t}_win_x64.exe"
     done
+    $ZIG cc -target x86_64-windows-gnu -std=c11 -O2 -Wall \
+        -Iinclude -Isrc -Isrc/cogo \
+        -o build/smoke_netio_win_x64.exe tests/smoke_netio.c $WIN_CORE $WIN_ASM $WIN_LIBS
+    echo "built: build/smoke_netio_win_x64.exe"
 
 elif [ "$MODE" = "android-arm64" ] || [ "$MODE" = "android-x64" ]; then
     # Bionic (NDK). Compiles all seven suites; there is no Android device
