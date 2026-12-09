@@ -655,3 +655,14 @@ fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm—�
      **TH_JOIN 收指针**）；clock_gettime → QPC 分叉（smoke_context/sched）；
      unistd.h/pthread.h 条件化。
   3. MSVC 无 zig-gnu 的 clock_gettime 兼容层——所有 Windows 计时走 QPC。
+
+## 2026-12-09 — m12 全平台回归 ✅（config.h 动了公共头，全档重验）
+
+- build.sh arm64 段补 m11 同款修复：smoke_sync 链接缺 timer.c
+  （m11 只修了 x86 段，arm64 段漏——arm64 全档编到 4/9 失败后补齐）。
+- 回归账：x86 7 套件 rc=0；TSan smoke_sync 0 warnings（477.9ms）；
+  zig windows-arm64+x64 12 built / android 14 built 零错误；
+  **板上 arm64 真机 7/7**（context 94.1ns/switch，与历史 93.4 一致；
+  smoke_sync 首跑偶发超时 60s 复跑 738ms 全绿——板上抖动非死锁）；
+  **0.12 真机 6/6 全 PASSED**（smoke_sync 553.9ms）。
+- MSVC 六套即 m12 源码（config.h/tests 验证时已推同版）。

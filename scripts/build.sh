@@ -80,7 +80,7 @@ elif [ "$MODE" = "arm64" ]; then
         -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
         src/cogo/asm/make_arm64_aapcs_elf_gas.S \
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
-        -o build/smoke_sync_arm64 tests/smoke_sync.c $CORE_SRC
+        -o build/smoke_sync_arm64 tests/smoke_sync.c $CORE_SRC src/cogo/timer.c
     echo "built: build/smoke_sync_arm64"
     clang --target=aarch64-none-linux-gnu \
         --sysroot="$TC/aarch64-none-linux-gnu/libc" \
