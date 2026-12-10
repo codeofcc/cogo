@@ -2,9 +2,10 @@
 # cogo 单元测试一键复测 —— 用法：
 #   bash scripts/test_unit.sh              # 五套件 ASan+UBSan（改功能后必跑）
 #   bash scripts/test_unit.sh --tsan       # TSan（动了并发/OS 线程路径后必跑）
+#   bash scripts/test_unit.sh --trace      # +unit_trace 六套件，-DCOGO_TEST_TRACE=1 白盒探针
 #   bash scripts/test_unit.sh --filter X   # 只跑名字含 X 的 case
 #   bash scripts/test_unit.sh --tsan --filter sync
-# 判定：每套件尾行 ## TEST RESULT: cases=N failed=0；五套件合计 54 cases / 665 checks。
+# 判定：每套件尾行 ## TEST RESULT: cases=N failed=0；五套件合计 60 cases / 705 checks。
 set -u
 cd "$(dirname "$0")/.."
 
@@ -12,6 +13,7 @@ MODE="asan"; FILTER=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --tsan) MODE="tsan" ;;
+    --trace) MODE="trace" ;;
     --filter) shift; FILTER="${1:-}" ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -19,12 +21,16 @@ while [ $# -gt 0 ]; do
 done
 
 SUITE="sched chan sync timer netio"
+if [ "$MODE" = "trace" ]; then SUITE="$SUITE trace"; fi
 SRC="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c"
 OUT="/tmp/cogo-unit-$$"; mkdir -p "$OUT"
 
 if [ "$MODE" = "tsan" ]; then
   FLAGS="-std=c11 -O1 -g -fsanitize=thread"
   EXTRA=""
+elif [ "$MODE" = "trace" ]; then
+  FLAGS="-std=c11 -O1 -g -Wall -Wextra -DCOGO_TEST_TRACE=1"
+  EXTRA="ASAN_OPTIONS=detect_leaks=0"
 else
   FLAGS="-std=c11 -O1 -g -Wall -Wextra -fsanitize=address,undefined"
   EXTRA="ASAN_OPTIONS=detect_leaks=0"

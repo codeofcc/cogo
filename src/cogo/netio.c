@@ -1127,13 +1127,14 @@ COGO_EXPORT ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
  * unapplied on Android (table slots NULL) and the calls go straight to
  * bionic. glibc resolves the aliases weakly; when absent (musl etc.) the
  * table stays NULL there too. */
-/* Hooked via the weak-extern __new_fclose alias. Gated: coverage/profile
- * runtimes (and musl, where the alias is unresolved) call fclose from a
- * pre-init constructor - before this TU's state exists - so those builds
- * compile the wrapper out with -DCOGO_ENABLE_LIBC_HOOK=0 and reach real
- * libc directly. The hook table's `if (__new_fclose)` check already
- * tolerates the slot being NULL. */
-#if COGO_ENABLE_LIBC_HOOK
+/* Hooked via the weak-extern __new_fclose alias — but that alias is
+ * GLIBC_PRIVATE and does not resolve from executables on current glibc
+ * (2.43: binds nil; bionic/musl never had it). A same-named wrapper with
+ * no reachable original would jump to 0, so the wrapper is emitted only
+ * when COGO_HOOK_FCLOSE=1 (config.h; verify the alias first). With the
+ * default 0 the slot stays NULL and in-binary fclose calls reach real
+ * libc directly. */
+#if COGO_ENABLE_LIBC_HOOK && COGO_HOOK_FCLOSE
 COGO_EXPORT int fclose(FILE *fp) {
     if (atomic_load(&s_installed)) {
         /* glibc declares fp nonnull; fclose(NULL) is UB there too. */
@@ -1144,7 +1145,7 @@ COGO_EXPORT int fclose(FILE *fp) {
     }
     return __new_fclose(fp);
 }
-#endif /* COGO_ENABLE_LIBC_HOOK */
+#endif /* COGO_ENABLE_LIBC_HOOK && COGO_HOOK_FCLOSE */
 
 /* DNS: the resolver cannot be parked on the reactor (no fd), and glibc's
  * resolver is not re-entrant. libgo's answer is a process-wide CoMutex
@@ -1499,10 +1500,14 @@ COGO_EXPORT cogo_result cogo_netio_install(cogo_hook_mode mode) {
     s_hooks.pipe2 = pipe2;
 #if !defined(__BIONIC__)
     /* Only applied when the glibc-internal alias actually resolved; a
-     * NULL slot means the call goes straight to libc. */
+     * NULL slot means the call goes straight to libc. The fclose slot
+     * additionally requires the wrapper to exist (COGO_HOOK_FCLOSE=1):
+     * without it there is nothing to install. */
+#if COGO_HOOK_FCLOSE
     if (__new_fclose) {
         s_hooks.fclose = fclose;
     }
+#endif
     if (__gethostbyname_r) {
         s_hooks.gethostbyname_r = gethostbyname_r;
     }

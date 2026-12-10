@@ -136,6 +136,26 @@ ASAN_OPTIONS=detect_leaks=0 timeout 120 /tmp/u_integ --filter echo   # 单 case
 修后 50/50 连绿（原同构建 50% 失败率）；插桩构建 152 连绿系仪器把 client 完成
 时刻重新聚拢到同一 tick 的 Heisenbug 效应。
 
+### x64 MSVC 盒上回归（2026-12-10，d6b0e91 源同步后）
+
+| 套件 | 结果 |
+|---|---|
+| unit_sched / sync / chan / timer / netio / trace | 19/94、10/111、12/142、8/274、10/79、(见 --trace) 合计 **59/700 绿** |
+| integ_core | pipeline/fan_in/**echo(IOCP) 绿**；**mixed_soak 双 FAIL**（canceled==0 + g_soak_bad==1）|
+
+**fclose 钩子地雷（2026-12-10 定谳，产品级）**：netio.c 的同名 `fclose` 包装器
+裸调 weak 别名 `__new_fclose`，而该别名是 GLIBC_PRIVATE、在 glibc 2.43 从可执行
+文件**解析为 nil**（探针实测 (nil)；其他钩子全部走 `orig_()` 空检查+raw 回退
+模式，唯独 fclose 直调）。任何二进制内 fclose 调用（如 test_main 的 trace dump）
+都会跳 0 → PC=0 SEGV。修法：包装器改为 `COGO_HOOK_FCLOSE`（config.h，默认 0）
+编译期门控；默认下槽位留 NULL、调用直达真 libc，与 bionic/musl 行为对齐；
+已注册 fd 的回收由 close() 钩子与 waiter stale-fire 守卫兜底。验证：
+asan 60/705 不变、trace 6 套件 **64/753**（unit_trace 首次入册 4/48）、TSan 60/705。
+
+**unit_trace 入册**：`scripts/test_unit.sh --trace` = 六套件 `-DCOGO_TEST_TRACE=1`
+白盒探针构建；unit_trace.c 加 `#if !COGO_TEST_TRACE #error` 门控（MSVC 下裸编
+报 C2065 TP_CHAN_CLOSE_DRAIN，现为明确契约报错）。
+
 ## 锁死的设计契约（改动时先看这里）
 
 1. **chan close 立即作废缓冲**（chan.c:300）——≠ Go 的 drain；测试 `chan_producer_closes_then_pop_eof`。

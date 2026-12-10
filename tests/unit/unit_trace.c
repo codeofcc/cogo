@@ -11,6 +11,10 @@
 #include "cogo/sync.h"
 #include "cogo/trace.h"
 
+#if !COGO_TEST_TRACE
+#error "unit_trace reads cogo_tp[] probes: compile test AND library with -DCOGO_TEST_TRACE=1 (scripts/test_unit.sh --trace)"
+#endif
+
 #include <stdatomic.h>
 #include <stdio.h>
 

@@ -28,6 +28,10 @@ if exist "tests\unit\%TEST%.c" set TESTDIR=tests\unit
 if exist "tests\unit\%TEST%.c" set TESTLIB_SRC=tests\testlib\test_main.c
 if exist "tests\unit\%TEST%.c" set TESTLIB_OBJ=test_main.obj
 if exist "tests\unit\%TEST%.c" set EXTRA_INC=/Itests\testlib
+if exist "tests\integ\%TEST%.c" set TESTDIR=tests\integ
+if exist "tests\integ\%TEST%.c" set TESTLIB_SRC=tests\testlib\test_main.c
+if exist "tests\integ\%TEST%.c" set TESTLIB_OBJ=test_main.obj
+if exist "tests\integ\%TEST%.c" set EXTRA_INC=/Itests\testlib
 
 rem the netio tests pull in the IOCP backend (m13) and winsock
 set NETIO_SRC=
@@ -39,6 +43,12 @@ if "%TEST%"=="smoke_netio" set NETIO_LIB=ws2_32.lib
 if "%TEST%"=="unit_netio" set NETIO_SRC=src\cogo\netio_win.c
 if "%TEST%"=="unit_netio" set NETIO_OBJ=netio_win.obj
 if "%TEST%"=="unit_netio" set NETIO_LIB=ws2_32.lib
+if "%TEST%"=="integ_core" set NETIO_SRC=src\cogo\netio_win.c
+if "%TEST%"=="integ_core" set NETIO_OBJ=netio_win.obj
+if "%TEST%"=="integ_core" set NETIO_LIB=ws2_32.lib
+if "%TEST%"=="stress_writable" set NETIO_SRC=src\cogo\netio_win.c
+if "%TEST%"=="stress_writable" set NETIO_OBJ=netio_win.obj
+if "%TEST%"=="stress_writable" set NETIO_LIB=ws2_32.lib
 
 cl /nologo /std:c11 /experimental:c11atomics /O2 /W3 ^
    /D_WIN32_WINNT=0x0601 /D_CRT_SECURE_NO_WARNINGS %EXTRA_INC% ^

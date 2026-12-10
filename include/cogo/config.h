@@ -113,6 +113,20 @@
 #  define COGO_ENABLE_LIBC_HOOK COGO_ENABLE_NETIO
 #endif
 
+/* Export a same-named fclose() wrapper that detaches registered fds before
+ * closing. It reaches the real fclose through the glibc-internal alias
+ * __new_fclose, which is GLIBC_PRIVATE and NO LONGER RESOLVES from
+ * executables on current glibc (2.43: the weak reference binds nil, so the
+ * wrapper would jump to 0 on the first in-binary fclose). bionic and musl
+ * never had the alias. Default 0 = no wrapper: in-binary fclose calls reach
+ * real libc directly, the hook-table slot stays NULL (the state bionic/musl
+ * already ran in), and registered fds are still detached by the close()
+ * hook or reclaimed by the waiter stale-fire guard. Set 1 only on a
+ * platform where the alias verifiably resolves. */
+#ifndef COGO_HOOK_FCLOSE
+#  define COGO_HOOK_FCLOSE 0
+#endif
+
 /* Not implemented in v1 (no callers were found in any known consumer):
  *   - co_defer
  *   - debugger / listener hooks
