@@ -74,6 +74,64 @@ cd bench/go && go build -o switch_bench switch_bench.go && go build -o conc_benc
 ./switch_bench && ./conc_bench && ./mem_bench
 ```
 
+## 区块 2 — 2026-12-10 · cogo @ 5bd73f6（全接口矩阵，17 形态）
+
+环境指纹：同区块 1（i7-8750H / clang -O2 / go1.27.5）。cogo 侧 `tests/bench_api.c`，
+Go 侧 `bench/go/api_bench.go`，子命令一一对应，每形态独立进程，3 轮取中位（区间=min–max）。
+cogo_start(2,0)（2 worker）；Go GOMAXPROCS 默认。
+
+### 全接口矩阵（ns/op，越小越好）
+
+| 形态 | cogo 中位（3轮） | go1.27.5 中位 | 更快 | 倍数 | 等形性备注 |
+|---|---|---|---|---|---|
+| spawn（默认 1MB 栈 ×100k） | 4741（4310–5576） | 236（234–239） | **go ▲** | go 快 20.1× | go 无栈控制；cogo 4KB 档见下行 |
+| spawn4k（4KB 栈 ×100k） | 1384（1300–2483） | N/A | — | — | cogo 专项：栈分配是 spawn 大头 |
+| cls set/get | 2.3 | N/A | — | — | Go 无协程本地存储 |
+| mutex 无争用 lock/unlock | 82.9 | 13.0 | **go ▲** | go 快 6.4× | |
+| mutex_cont 8×125k 争用 | 569（563–597） | 63.5（50–64） | **go ▲** | go 快 9.0× | 争用均走各自调度器 park |
+| cond 交替 ×50k | 731（711–735） | 37.5（35–38） | **go ▲** | go 快 19.5×¹ | ¹Go Cond.Wait 有 notify 计数快速路径，Signal 先入账则 Wait 不真 park；cogo cond_wait 必真 park |
+| wg add/done/wait ×12500 轮 | 556（530–564） | 1431（1272–1612） | **cogo ▲** | cogo 快 2.6× | 双侧同形：8 常驻 worker + round 轮换 |
+| once 快路径 ×1M | 18.6 | 0.5 | **go ▲** | go 快 35× | 双侧均为已初始化快路径 |
+| chan_rdv cap=0 SPSC ×100k | 506（496–508） | 182（181–185） | **go ▲** | go 快 2.8× | rendezvous 每消息一次交接 |
+| chan1 cap=1 SPSC ×100k | 388（379–389） | 146（136–150） | **go ▲** | go 快 2.7× | |
+| chan64 cap=64 流水 ×1M | 124（122–128） | 48.8（48–53） | **go ▲** | go 快 2.5× | |
+| chan_try 满 cap-1 try ×1M | 20.2（19.9–20.3） | 4.3（3.7–4.3） | **go ▲** | go 快 4.7× | Go=select/default |
+| spsc ring ×10M | 28.3（23–32） | 56.3（55–57） | **cogo ▲** | cogo 快 2.0× | 不等形：cogo 无锁 ring vs Go buffered chan(1024)——Go 无公开无锁 ring |
+| timer_arm ×10k | 86.3（86–87） | 282（279–286） | **cogo ▲** | cogo 快 3.3× | cogo timer_after vs time.NewTimer |
+| pacer tick（interval=0）×1M | 2.4 | N/A | — | — | Go Ticker 0 间隔非法 |
+| netio pipe 1B echo ×100k | 842（830–967） | 876（846–879） | ≈打平 | 0.96× | 双侧均「syscall→EAGAIN→park」内建；1 park/轮 |
+| deadline new+reset+cancel+free ×100k | 1536（1530–1556） | 469（466–476） | **go ▲** | go 快 3.3×² | ²口径：cogo=4 op 显式生命周期；Go=WithTimeout+cancel 2 op，free 由 GC 代劳。按 op 折算 cogo 384 vs Go 235 ≈1.6× |
+
+### 要点
+
+- **netio 打平（0.96×）是本轮最重要结论**：fd_wait/reactor 的「syscall 先行、
+  EAGAIN 才 park」快路径有效。首测曾得 113μs/轮——那是我基准自身的形态错误
+  （手动 fd_wait_readable 与 net_read 内建等待重复 park，每轮 2 次 reactor 往返），
+  修正后 842ns。教训：**基准必须用库的惯用路径，不得叠加手动等待**。
+- cogo 显著占优：wg（2.6×）、spsc（2.0×）、timer_arm（3.3×）、netio（持平 0.96×）。
+- cogo 显著落后：spawn 20×（默认 1MB 栈 malloc+触页；4KB 档 1384ns 收窄到 5.9×），
+  sync 族 mutex/cond/once（6–35×，cogo 走调度器 park 与完整锁语义），chan 全档 2.5–2.8×，
+  chan_try 4.7×。
+- cls（2.3ns）/pacer（2.4ns）为纯本地操作，Go 无对应物，仅留 cogo 纵向基线。
+- 全部 17 形态子命令同构入 `tests/bench_api.c` + `bench/go/api_bench.go`，改动功能后
+  重跑同命令即可复测。
+
+### 复现步骤（区块 2）
+
+```bash
+# cogo
+clang -std=c11 -O2 -Iinclude -Isrc -o /tmp/b_api tests/bench_api.c \
+  src/cogo/{context,scheduler,sync,chan,spsc,timer,netio}.c \
+  src/cogo/asm/{make,jump}_x86_64_sysv_elf_gas.S -lpthread -ldl
+for m in spawn spawn4k cls mutex mutex_cont cond wg once chan_rdv chan1 chan64 \
+         chan_try spsc timer pacer netio deadline; do /tmp/b_api $m; done
+
+# go
+cd bench/go && go build -o api_bench api_bench.go
+for m in spawn spawn4k cls mutex mutex_cont cond wg once chan_rdv chan1 chan64 \
+         chan_try spsc timer pacer netio deadline; do ./api_bench $m; done
+```
+
 ## 追加规范
 
 新区块模板：`## 区块 N — 日期 · cogo @ <commit>（简述改动）`，同表结构；口径改了就新开列并在备注注明。

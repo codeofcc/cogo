@@ -9,3 +9,4 @@ cogo_tp.log
 bench/go/switch_bench
 bench/go/conc_bench
 bench/go/mem_bench
+bench/go/api_bench
