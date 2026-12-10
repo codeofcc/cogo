@@ -6,3 +6,6 @@ build/
 zig-cache/
 cogo_tp.log
 *.profraw
+bench/go/switch_bench
+bench/go/conc_bench
+bench/go/mem_bench
