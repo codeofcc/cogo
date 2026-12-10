@@ -727,3 +727,14 @@ fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm—�
 - **基线**：本地 asan 66/781、tsan 66/781、trace 70/829；integ 4/0/162 ×3；
   盒 x64 MSVC：unit 18/213、8/277、10/81，integ 4/0/162 ×3（mixed_soak IOCP
   绿，「Windows 分叉」票据关闭）。台账详情 = tests/unit/README.md m14d 段。
+
+## 2026-12-10 — 非功能基准首档（vs go1.23.4）：切换/并发/内存定版 ✅
+- go1.23.4 装至 ~/tools/go（tarball，未动系统）；对照组 = bench/go/{switch,conc,mem}_bench.go
+  （与 cogo bench_switch/bench_conc/bench_mem 等形）。
+- **切换**：self-yield 241 vs go 174（1.4×）；ping-pong 382 vs 251（1.5×）；
+  跨线程 suspend/wake 6430 vs 253（口径不同，见 HISTORY.md 注¹，不可直接判优）。
+- **并发迁移**（8×100k @4w）：381 vs 167（2.3×）。
+- **内存**（100k 驻留）：go 2.8KB/goro；cogo 4KB 栈 4.3KB、16KB 栈 4.5KB（RSS 由栈触页主导，
+  1MB 默认档 RSS 也仅 9.7KB，虚拟 1MB）。
+- 历史台账 = bench/HISTORY.md（纵向对比追加区块；复现步骤在文件底部）。
+- cogo 侧 bench_mem.c 为新增文件（未提交）。
