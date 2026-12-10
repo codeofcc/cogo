@@ -10,9 +10,62 @@
 #if !defined(_WIN32)
 #include <sys/socket.h>
 #include <unistd.h>
-#endif
-
 static void x_close(int fd) { if (fd >= 0) close(fd); }
+static int i_socketpair(int sv[2])
+{
+    return socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+}
+#else
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+static void x_close(int fd)
+{
+    if (fd >= 0) closesocket((SOCKET)(uintptr_t)fd);
+}
+static void i_wsa_init(void)
+{
+    static atomic_int done;
+    if (atomic_exchange(&done, 1) == 0) {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+    }
+}
+/* Windows has no AF_UNIX pairs; mirror netio_win.c raw_socketpair's
+ * loopback TCP pair. Call i_wsa_init() before the first socket() call. */
+static int i_socketpair(int sv[2])
+{
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (l == INVALID_SOCKET) return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(l, (struct sockaddr *)&a, sizeof(a)) != 0 ||
+        listen(l, 1) != 0) {
+        closesocket(l);
+        return -1;
+    }
+    int len = (int)sizeof(a);
+    if (getsockname(l, (struct sockaddr *)&a, &len) != 0) {
+        closesocket(l);
+        return -1;
+    }
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (c == INVALID_SOCKET) { closesocket(l); return -1; }
+    if (connect(c, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        closesocket(c);
+        closesocket(l);
+        return -1;
+    }
+    SOCKET s = accept(l, NULL, NULL);
+    closesocket(l);
+    if (s == INVALID_SOCKET) { closesocket(c); return -1; }
+    sv[0] = (int)(uintptr_t)c;
+    sv[1] = (int)(uintptr_t)s;
+    return 0;
+}
+#endif
 
 #define NPAIRS 4
 static int g_sv[NPAIRS][2];
@@ -102,10 +155,13 @@ T_TEST(stress_echo_shape)
 {
     T_REQUIRE_EQ(cogo_start(2, 4, NULL) == COGO_OK ||
                  cogo_start(2, 4, NULL) == COGO_EBADSTATE, 1);
+#if defined(_WIN32)
+    i_wsa_init(); /* winsock must be up before the first socket() call */
+#endif
     atomic_store(&g_done, 0);
     atomic_store(&g_stalls, 0);
     for (intptr_t p = 0; p < NPAIRS; p++) {
-        T_REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, g_sv[p]) == 0);
+        T_REQUIRE(i_socketpair(g_sv[p]) == 0);
         T_REQUIRE_EQ(cogo_fd_register(g_sv[p][0]), COGO_OK);
         T_REQUIRE_EQ(cogo_fd_register(g_sv[p][1]), COGO_OK);
         T_REQUIRE(cogo_go(t_pinger, (void *)p) != (cogo_id)0);

@@ -141,7 +141,15 @@ ASAN_OPTIONS=detect_leaks=0 timeout 120 /tmp/u_integ --filter echo   # 单 case
 | 套件 | 结果 |
 |---|---|
 | unit_sched / sync / chan / timer / netio / trace | 19/94、10/111、12/142、8/274、10/79、(见 --trace) 合计 **59/700 绿** |
-| integ_core | pipeline/fan_in/**echo(IOCP) 绿**；**mixed_soak 双 FAIL**（canceled==0 + g_soak_bad==1）|
+| integ_core | pipeline / fan_in / **echo(IOCP)** 绿；**mixed_soak 双 FAIL（确定性，3/3）**：canceled==0 + g_soak_bad==1 |
+| stress_writable（IOCP，win shim 后）| **1/23 绿**（i_socketpair=loopback TCP 对 + i_wsa_init；POSIX 侧 3 连绿不变）|
+
+**mixed_soak Windows 败（新票据，未修）**：签名=所有 worker 都没观察到
+`cogo_task_canceled()`（canceled==0）且至少一个 worker 在 i<20 时以非 OK 返回
+（g_soak_bad==1）。unit_sched 的 cancel_parked_coroutine 在 MSVC 绿 → 调度器
+级 cancel+wakeup 正常；嫌疑集中在 **chan 阻塞路径 × cancel 的 Windows 分叉**
+（os.h win32 原语或 timer 轮）——Linux 50/50 无此败，非 d6b0e91 回归（盒上
+首次跑 integ 才现形）。
 
 **fclose 钩子地雷（2026-12-10 定谳，产品级）**：netio.c 的同名 `fclose` 包装器
 裸调 weak 别名 `__new_fclose`，而该别名是 GLIBC_PRIVATE、在 glibc 2.43 从可执行
