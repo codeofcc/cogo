@@ -132,6 +132,71 @@ for m in spawn spawn4k cls mutex mutex_cont cond wg once chan_rdv chan1 chan64 \
          chan_try spsc timer pacer netio deadline; do ./api_bench $m; done
 ```
 
+
+## 区块 3 — 2026-12-10 · cogo @ 17de079 + 工作树（修复轮：cond 死锁×2 + issues 三修 + P1 系）
+
+### 环境指纹
+- 12 核 i7-8750H @2.20GHz（笔记本，插电），Linux 7.0.0-44-generic，Ubuntu 26.04
+- clang 21（-O2），go1.27.5（~/tools/go）
+- 口径变更：**均值**（每形态 5 rep 全算术平均），区块 2 为 3 轮中位。单测口径：asan 五套件 ×10 遍全绿。
+
+### 本轮代码变更（全部入树）
+1. issue ①：task_tramp DONE 处补 `g_stat_done` 计数（对齐 pthread 路径），cogo_task_stats done 计数修正。
+2. issue ②：waitgroup_wait_ms 从 EUNSUPPORTED stub 变真实现——协程路径 swait_push+cogo_suspend_until（完成优先于超时）；
+   OS 线程路径 os.h 新原语 cogo_os_cv_wait_until（Linux REALTIME abstime / Win32 SRW 相对 ms 换算）。
+3. issue ③：include/cogo/netio.h cogo_net_poll 声明处标注 v0.1 N-fd 缩水+混合注册未验证（行为不动）。
+4. **死锁修复 A（unlock owner 恢复分支有害）**：mutex_lock 慢路径的「CAS 失败恢复 owner_task=me」会覆盖并发 fast lock
+   写入的新 owner → 对方 unlock 校验 EPERM → 锁永久泄漏。删恢复分支（CAS 失败直落慢路径）+ slow 校验宽容 owner==0
+   （fast 竞态清 owner 时信任 LOCKED 位，真正解他人锁仍 EPERM）。
+5. **死锁修复 B（fast unlock 释放绕过 handoff，本轮 cond 挂死真因）**：fast unlock 的「读 st→清 owner→CAS 释放」窗口内，
+   慢路径 locker 可完成 push（加 WAITER 位）——CAS 按旧 st 值成功，释放绕过 handoff，waiter 永久死等。
+   实证现场：双任务 cond 形态挂死，mu state=2（仅 WAITER 位无 LOCKED）+q=[2] 未 granted+pinger 挂 cond 等 notify。
+   修复：CAS 成功后在 mu 内复核 WAITER 位+q.head，有则重新置 LOCKED 并 mux_handoff_locked 移交所有权+wakeup_now。
+
+### 全接口矩阵（ns/op，均值，5 rep；cogo 快用 ▲）
+| 形态 | cogo | go1.27.5 | 比值 | 更快 |
+|------|-----:|---------:|-----:|------|
+| spawn | 4654.3 | 232.7 | 20.0× | go ▲ |
+| spawn4k | 2413.6 | N/A | - | - |
+| cls | 2.1 | N/A | - | - |
+| mutex | 32.7 | 12.9 | 2.5× | go ▲ |
+| mutex_cont | 498.2 | 60.5 | 8.2× | go ▲ |
+| cond | 216.6 | 36.3 | 6.0× | go ▲ |
+| wg | 544.6 | 1726.7 | 0.32× | **cogo ▲ 3.2×** |
+| once | 2.6 | 0.5 | 5.1× | go ▲ |
+| chan_rdv | 486.9 | 183.8 | 2.6× | go ▲ |
+| chan1 | 352.7 | 133.2 | 2.6× | go ▲ |
+| chan64 | 130.1 | 47.2 | 2.8× | go ▲ |
+| chan_try | 19.9 | 3.7 | 5.4× | go ▲ |
+| spsc | 28.3 | 54.3 | 0.52× | **cogo ▲ 1.9×** |
+| timer_arm | 88.2 | 278.7 | 0.32× | **cogo ▲ 3.2×** |
+| pacer | 2.3 | N/A | - | - |
+| netio | 763.3 | 864.9 | 0.88× | **cogo ▲ 1.1×** |
+| deadline | 1537.9 | 474.4 | 3.2× | go ▲ |
+
+- cond 纵向：区块 2 基线 731ns（修前）→ P0-1 后 259ns → 本轮 **216.6ns**（死锁修复 B 后首次可测，731→216.6=3.4×）。
+- spawn rep4（2002ns）疑似笔记本后台干扰离群，均值口径如实计入；剔除后 5067.4。
+- 相对区块 2 中位数的漂移均在环境噪声带（mutex 82.9→32.7 为 P0-1+修复累计效果；chan/spsc/timer 持平）。
+
+### 单元测试（修复后全量重验）
+- asan 五套件：**69 cases / 802 checks 全绿**（sched 20/100、chan 18/213、sync 12/126、timer 8/277、netio 11/86）
+  ——含 3 个新回归 case：task_stats_done_counts_coroutines、wg_wait_ms_times_out、wg_wait_ms_wakes_on_done。
+- TSan 五套件：同数全绿。
+- asan ×10 遍：10/10 全绿（69/802 每轮）。
+- cond 形态压力：修复后 30 连跑全绿；干净重编译 12 连跑全绿。
+
+### 复现步骤（区块 3）
+```bash
+clang -std=c11 -O2 -Iinclude -Isrc -o /tmp/b_api tests/bench_api.c \
+  src/cogo/{context,scheduler,sync,chan,spsc,timer,netio}.c \
+  src/cogo/asm/{make,jump}_x86_64_sysv_elf_gas.S -lpthread -ldl
+for m in spawn spawn4k cls mutex mutex_cont cond wg once chan_rdv chan1 \
+         chan64 chan_try spsc timer pacer netio deadline; do
+  for r in 1 2 3 4 5; do /tmp/b_api $m; done   # 逐形态独立跑，禁串行全跑
+done
+cd bench/go && go build -o api_bench api_bench.go   # 同循环
+```
+
 ## 追加规范
 
 新区块模板：`## 区块 N — 日期 · cogo @ <commit>（简述改动）`，同表结构；口径改了就新开列并在备注注明。

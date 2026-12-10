@@ -55,6 +55,12 @@ static size_t g_reg_count = 0;                    /* g_lock */
  * task field is negligible in realistic shapes). TODO: tls_task/tls_sched/
  * tls_err are still TLS-based; same hazard class, migrate eventually. */
 static COGO_THREAD_LOCAL cogo_task      *tls_task = NULL;
+/* Snapshot of the RUNNING task's {id, epoch}, seeded on every resume and
+ * cleared when the task leaves the CPU. Safe because cancel() never bumps
+ * the epoch of a RUNNING task (only READY/SUSPENDING/PARKED), so the
+ * snapshot cannot go stale while the coroutine is executing. Replaces the
+ * g_lock round-trip the old cogo_self_token did on every sync call. */
+static COGO_THREAD_LOCAL cogo_suspend_token tls_token = {0, 0};
 /* cogo_cls slot for non-coroutine (plain OS thread) contexts. */
 static COGO_THREAD_LOCAL void           *tls_cls_os = NULL;
 static COGO_THREAD_LOCAL cogo_scheduler *tls_sched = NULL;
@@ -235,6 +241,8 @@ static void task_tramp(cogo_transfer t)
     self->back = t.fctx;    /* seeded from the bridge transfer */
     tls_task = self;
     tls_sched = self->sched;
+    tls_token.task_id = self->id;
+    tls_token.epoch = self->epoch;
 
     cogo_result r = self->fn(self->ctx);
     cogo_os_mu_lock(&cogo_g_lock);
@@ -242,6 +250,7 @@ static void task_tramp(cogo_transfer t)
     self->epoch++;
     reg_remove_locked(self);
     self->sched->live--;
+    atomic_fetch_add(&g_stat_done, 1);
     cogo_os_mu_unlock(&cogo_g_lock);
 
     if (r != COGO_OK) {
@@ -293,6 +302,8 @@ static void *worker_main(void *arg)
 
         tls_task = T;
         tls_sched = T->sched;
+        tls_token.task_id = T->id;
+        tls_token.epoch = T->epoch;
         cogo_fctx h = T->handle;
 
         cogo_os_mu_unlock(&cogo_g_lock);
@@ -309,6 +320,8 @@ static void *worker_main(void *arg)
         cogo_os_mu_lock(&cogo_g_lock);
         tls_task = NULL;
         tls_sched = NULL;
+        tls_token.task_id = 0;
+        tls_token.epoch = 0;
 
         if (T->state == COGO_TASK_DONE) {
 #if defined(COGO_TSAN)
@@ -546,7 +559,7 @@ cogo_scheduler *cogo_current_scheduler(void)
 
 cogo_id cogo_current_task_id(void)
 {
-    return tls_task ? tls_task->id : 0;
+    return tls_token.task_id;
 }
 
 /* Coroutine-local storage. The slot rides the task (see internal.h), so it
@@ -1086,14 +1099,8 @@ int cogo_in_coroutine(void)
 
 cogo_suspend_token cogo_self_token(void)
 {
-    cogo_suspend_token t = {0, 0};
-    cogo_os_mu_lock(&cogo_g_lock);
-    if (tls_task) {
-        t.task_id = tls_task->id;
-        t.epoch = tls_task->epoch;
-    }
-    cogo_os_mu_unlock(&cogo_g_lock);
-    return t;
+    /* lock-free: seeded on resume, cleared off-CPU; see tls_token note */
+    return tls_token;
 }
 
 int cogo_version(void)

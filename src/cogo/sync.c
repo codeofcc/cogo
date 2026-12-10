@@ -183,14 +183,20 @@ static int swait_unlink(swait_list *l, swait *w)
 /* ------------------------------------------------------------------ */
 
 typedef struct mux_impl {
-    cogo_os_mu mu;         /* guards everything below            */
+    cogo_os_mu mu;         /* guards q, n_os, owner_tid           */
     cogo_os_cv  cv_os;      /* OS-thread waiters                  */
     swait_list      q;
-    int             locked;
+    _Atomic int     state;  /* bit0 = locked; bits 1.. = waiters.  */
+                            /* Go-sync.Mutex style: fast paths run */
+                            /* outside mu with a single CAS.       */
     int             n_os;
-    uint64_t        owner_task; /* 0 = an OS thread holds it          */
+    _Atomic uint64_t owner_task; /* 0 = an OS thread holds it      */
     cogo_os_tid     owner_tid;
 } mux_impl;
+
+#define MUX_LOCKED  1
+#define MUX_WAITER  2   /* increment per queued waiter */
+
 
 static void mux_build(void *p)
 {
@@ -246,12 +252,13 @@ static int mux_handoff_locked(mux_impl *m, cogo_suspend_token *out)
         }
         h->next = NULL;
         h->granted = 1;
-        m->owner_task = h->tok.task_id;
+        atomic_store(&m->owner_task, h->tok.task_id);
+        atomic_fetch_sub(&m->state, MUX_WAITER);
         *out = h->tok;
         return 1;
     }
-    m->locked = 0;
-    m->owner_task = 0;
+    atomic_fetch_and(&m->state, ~MUX_LOCKED);
+    atomic_store(&m->owner_task, 0);
     if (m->n_os > 0) {
         cogo_os_cv_signal(&m->cv_os);
     }
@@ -268,17 +275,28 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
     if (!mi) {
         return COGO_ENOMEM;
     }
+    /* fast path: uncontended acquire with one CAS, no impl mu.
+     * Coroutines only - the OS-thread path records owner_tid under mu. */
+    if (cogo_in_coroutine() &&
+        atomic_compare_exchange_strong(&mi->state, &(int){0}, MUX_LOCKED)) {
+        atomic_store_explicit(&mi->owner_task, cogo_self_token().task_id,
+                              memory_order_relaxed);
+        return COGO_OK;
+    }
+
     whoami me = whoami_now();
 
     if (!me.coro) {
         cogo_os_mu_lock(&mi->mu);
-        while (mi->locked) {
+        while (atomic_load(&mi->state) & MUX_LOCKED) {
             mi->n_os++;
+            atomic_fetch_add(&mi->state, MUX_WAITER);
             cogo_os_cv_wait(&mi->cv_os, &mi->mu);
             mi->n_os--;
+            atomic_fetch_sub(&mi->state, MUX_WAITER);
         }
-        mi->locked = 1;
-        mi->owner_task = 0;
+        atomic_fetch_or(&mi->state, MUX_LOCKED);
+        atomic_store(&mi->owner_task, 0);
         mi->owner_tid = cogo_os_tid_self();
         cogo_os_mu_unlock(&mi->mu);
         return COGO_OK;
@@ -288,9 +306,9 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
     for (;;) {
         cogo_suspend_token tok = cogo_self_token();
         cogo_os_mu_lock(&mi->mu);
-        if (!mi->locked) {
-            mi->locked = 1;
-            mi->owner_task = tok.task_id;
+        if (!(atomic_load(&mi->state) & MUX_LOCKED)) {
+            atomic_fetch_or(&mi->state, MUX_LOCKED);
+            atomic_store(&mi->owner_task, tok.task_id);
             mi->owner_tid = cogo_os_tid_self();
             cogo_os_mu_unlock(&mi->mu);
             return COGO_OK;
@@ -307,13 +325,16 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
         w.tok = tok;
         w.granted = 0;
         swait_push(&mi->q, &w);
+        atomic_fetch_add(&mi->state, MUX_WAITER);
         cogo_os_mu_unlock(&mi->mu);
 
         cogo_suspend();                /* publish-before-suspend done    */
 
         /* Resumed: unlink ourselves (may already be gone via handoff). */
         cogo_os_mu_lock(&mi->mu);
-        swait_unlink(&mi->q, &w);
+        if (swait_unlink(&mi->q, &w)) {
+            atomic_fetch_sub(&mi->state, MUX_WAITER);
+        }
         int granted = w.granted;
         cogo_os_mu_unlock(&mi->mu);
 
@@ -350,16 +371,27 @@ cogo_result cogo_mutex_try_lock(cogo_mutex *m)
         return COGO_ENOMEM;
     }
     whoami me = whoami_now();
+    /* fast path: one CAS, no impl mu */
+    if (atomic_compare_exchange_strong(&mi->state, &(int){0}, MUX_LOCKED)) {
+        atomic_store_explicit(&mi->owner_task, me.coro ? me.task_id : 0,
+                              memory_order_relaxed);
+        if (!me.coro) {
+            cogo_os_mu_lock(&mi->mu);
+            mi->owner_tid = cogo_os_tid_self();
+            cogo_os_mu_unlock(&mi->mu);
+        }
+        return COGO_OK;
+    }
     cogo_os_mu_lock(&mi->mu);
-    if (mi->locked) {
+    if (atomic_load(&mi->state) & MUX_LOCKED) {
         cogo_os_mu_unlock(&mi->mu);
         return COGO_EBUSY;
     }
-    mi->locked = 1;
+    atomic_fetch_or(&mi->state, MUX_LOCKED);
     if (me.coro) {
-        mi->owner_task = me.task_id;
+        atomic_store(&mi->owner_task, me.task_id);
     } else {
-        mi->owner_task = 0;
+        atomic_store(&mi->owner_task, 0);
         mi->owner_tid = cogo_os_tid_self();
     }
     cogo_os_mu_unlock(&mi->mu);
@@ -388,8 +420,51 @@ cogo_result cogo_mutex_unlock(cogo_mutex *m)
         return COGO_ENOMEM;
     }
     whoami me = whoami_now();
+    /* fast release: uncontended, no waiters, and we are the owner.
+     * Clear the owner BEFORE the release CAS: a fast lock that wins the
+     * race writes its own owner afterwards, and writing 0 afterwards
+     * would clobber it and leak the lock. On CAS failure do NOT restore
+     * the owner: a losing CAS means another task already acquired the
+     * lock and owns the owner field now - restoring ours would clobber
+     * it and leak the lock (observed live as a two-task hang). The slow
+     * path below tolerates owner_task==0 for this same race. */
+    int st = atomic_load(&mi->state);
+    if (st == MUX_LOCKED && me.coro && me.task_id != 0 &&
+        atomic_load(&mi->owner_task) == me.task_id) {
+        atomic_store_explicit(&mi->owner_task, 0, memory_order_relaxed);
+        if (atomic_compare_exchange_strong(&mi->state, &st, 0)) {
+            /* A slow-path locker may have queued (added the WAITER bit)
+             * between our stale st read and the release CAS above. The
+             * release would then bypass handoff and the waiter would
+             * sleep forever (observed live: two-task cond hang, state=2
+             * with an ungranted waiter). Re-check under mu and hand the
+             * lock over if a waiter is really queued. */
+            cogo_os_mu_lock(&mi->mu);
+            int now = atomic_load(&mi->state);
+            if ((now & MUX_WAITER) && mi->q.head) {
+                atomic_fetch_or(&mi->state, MUX_LOCKED);
+                cogo_suspend_token next;
+                int handed = mux_handoff_locked(mi, &next);
+                cogo_os_mu_unlock(&mi->mu);
+                if (handed) {
+                    cogo_wakeup_now(next);
+                }
+                /* lock ownership moved to the waiter; we are done */
+                return COGO_OK;
+            }
+            cogo_os_mu_unlock(&mi->mu);
+            return COGO_OK;
+        }
+    }
     cogo_os_mu_lock(&mi->mu);
-    if (!mi->locked || !mux_owner_is_me(mi, &me)) {
+    /* owner_task==0 means a fast-path release raced a fast-path acquire
+     * (clear-owner lost to the new owner's store). Trust the LOCKED bit
+     * and the caller's pairing in that case - real misuse (unlocking a
+     * mutex owned by another task) still has a non-zero owner and gets
+     * EPERM. */
+    if (!(atomic_load(&mi->state) & MUX_LOCKED) ||
+        (!mux_owner_is_me(mi, &me) &&
+         atomic_load_explicit(&mi->owner_task, memory_order_relaxed) != 0)) {
         cogo_os_mu_unlock(&mi->mu);
         return COGO_EPERM;
     }
@@ -411,10 +486,7 @@ int cogo_mutex_is_locked(const cogo_mutex *m)
     if (!mi) {
         return 0;
     }
-    cogo_os_mu_lock(&mi->mu);
-    int locked = mi->locked;
-    cogo_os_mu_unlock(&mi->mu);
-    return locked;
+    return atomic_load(&mi->state) & MUX_LOCKED;
 }
 
 cogo_result cogo_mutex_init(cogo_mutex *m)
@@ -425,7 +497,8 @@ cogo_result cogo_mutex_init(cogo_mutex *m)
     mux_impl *old = slot_ptr(m->_cogo_storage);
     if (old) {
         cogo_os_mu_lock(&old->mu);
-        int bad = old->locked || old->q.head != NULL || old->n_os > 0;
+        int bad = (atomic_load(&old->state) & MUX_LOCKED) ||
+                  old->q.head != NULL || old->n_os > 0;
         cogo_os_mu_unlock(&old->mu);
         return bad ? COGO_EBADSTATE : COGO_OK;
     }
@@ -443,7 +516,8 @@ cogo_result cogo_mutex_destroy(cogo_mutex *m)
         return COGO_OK;                /* zero blob: nothing to do       */
     }
     cogo_os_mu_lock(&mi->mu);
-    int busy = mi->locked || mi->q.head != NULL || mi->n_os > 0;
+    int busy = (atomic_load(&mi->state) & MUX_LOCKED) ||
+               mi->q.head != NULL || mi->n_os > 0;
     cogo_os_mu_unlock(&mi->mu);
     if (busy) {
         return COGO_EBADSTATE;
@@ -502,7 +576,8 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
     whoami me = whoami_now();
 
     cogo_os_mu_lock(&mi->mu);
-    int holds = mi->locked && mux_owner_is_me(mi, &me);
+    int holds = (atomic_load(&mi->state) & MUX_LOCKED) &&
+                mux_owner_is_me(mi, &me);
     cogo_os_mu_unlock(&mi->mu);
     if (!holds) {
         return COGO_EPERM;             /* pthread would be UB here       */
@@ -536,7 +611,7 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
     ci->nwait++;
     cogo_os_mu_unlock(&ci->mu);
 
-    cogo_mutex_unlock(m);              /* release while parked           */
+    cogo_mutex_unlock(m);                    /* release while parked     */
     cogo_suspend();
 
     /* Resumed: notify_one may already have unlinked us. */
@@ -809,8 +884,79 @@ cogo_result cogo_waitgroup_wait(cogo_waitgroup *wg)
 
 cogo_result cogo_waitgroup_wait_ms(cogo_waitgroup *wg, cogo_ms timeout_ms)
 {
-    (void)wg; (void)timeout_ms;
-    return COGO_EUNSUPPORTED;          /* timer module pending */
+    if (!wg) {
+        return COGO_EINVAL;
+    }
+    if (timeout_ms < 0) {
+        return COGO_EINVAL;
+    }
+    wg_impl *w = wg_of(wg);
+    if (!w) {
+        return COGO_ENOMEM;
+    }
+
+    if (!cogo_in_coroutine()) {
+        /* OS-thread path: timed wait on the cv. cogo_os_cv_init uses the
+         * default condattr, i.e. CLOCK_REALTIME, so the abstime is
+         * realtime. */
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_sec += (time_t)(timeout_ms / 1000);
+        dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+        if (dl.tv_nsec >= 1000000000L) {
+            dl.tv_sec += 1;
+            dl.tv_nsec -= 1000000000L;
+        }
+        cogo_os_mu_lock(&w->mu);
+        int rc = 0;
+        while (w->count != 0 && rc == 0) {
+            rc = cogo_os_cv_wait_until(&w->cv_os, &w->mu, &dl);
+        }
+        int done = (w->count == 0);
+        cogo_os_mu_unlock(&w->mu);
+        return done ? COGO_OK : COGO_ETIMEDOUT;
+    }
+
+    /* Coroutine path: publish-before-suspend, then a timer-backed
+     * deadline. The deadline is armed once, before the loop; a wakeup
+     * that wins over it returns OK even in the exact-microsecond race
+     * (suspend_until reports ETIMEDOUT whenever the deadline did
+     * arrive). */
+    cogo_us now = cogo_now_us();
+    cogo_us dl = ((uint64_t)timeout_ms > (UINT64_MAX - (uint64_t)now) / 1000)
+                     ? (cogo_us)UINT64_MAX
+                     : now + (cogo_us)timeout_ms * 1000;
+    swait node;
+    for (;;) {
+        cogo_suspend_token tok = cogo_self_token();
+        cogo_os_mu_lock(&w->mu);
+        if (w->count == 0) {
+            cogo_os_mu_unlock(&w->mu);
+            return COGO_OK;
+        }
+        node.tok = tok;
+        node.granted = 0;
+        swait_push(&w->q, &node);
+        cogo_os_mu_unlock(&w->mu);
+
+        cogo_result r = cogo_suspend_until(dl, NULL);
+
+        cogo_os_mu_lock(&w->mu);
+        swait_unlink(&w->q, &node);
+        int count = w->count;
+        cogo_os_mu_unlock(&w->mu);
+
+        if (count == 0) {
+            return COGO_OK;            /* completion wins over timeout    */
+        }
+        if (r == COGO_ETIMEDOUT) {
+            return COGO_ETIMEDOUT;
+        }
+        if (cogo_task_canceled()) {
+            return COGO_ECANCELED;
+        }
+        /* spurious wake: re-enter the wait (deadline still armed) */
+    }
 }
 
 /* wg Go(): trampoline ensures done() on every exit path of the task. */
@@ -1003,6 +1149,11 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
         return COGO_EINVAL;
     }
     _Atomic uint64_t *s = (_Atomic uint64_t *)o->_cogo_storage;
+    /* fast path: done is the common case - a single atomic load, no
+     * identity snapshot needed at all */
+    if (once_state(o) & ONCE_DONE) {
+        return COGO_OK;
+    }
     whoami me = whoami_now();          /* snapshot once, outside g_lock  */
 
     for (;;) {

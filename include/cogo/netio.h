@@ -227,6 +227,12 @@ COGO_EXPORT ssize_t cogo_net_sendto(int fd, const void *buf, size_t n, int flags
                                     const struct sockaddr *dst, socklen_t dst_len);
 COGO_EXPORT int     cogo_net_accept(int fd, struct sockaddr *addr, socklen_t *len);
 COGO_EXPORT int     cogo_net_connect(int fd, const struct sockaddr *addr, socklen_t len);
+/* [LIMIT v0.1] poll over N fds currently waits on the FIRST fd that has
+ * interest; events on the other fds are not delivered by this call (full
+ * N-fd reactor lands with the multi-wait milestone). Callers needing true
+ * N-fd waits today: use cogo_net_epoll_wait, or explicit per-fd
+ * cogo_fd_wait_for on each fd. Mixing registered and unregistered fds in
+ * one call is untested - register every fd the call should wait on. */
 COGO_EXPORT int     cogo_net_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms);
 
 /* [CORO] Coroutine version of epoll_wait, so code that already drives its own

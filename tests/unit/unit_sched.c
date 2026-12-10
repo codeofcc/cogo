@@ -289,6 +289,23 @@ T_TEST(task_count_tracks_running)
     T_CHECK_EQ(cogo_scheduler_task_count(NULL), (uint64_t)0);
 }
 
+/* issue 5e24ff2 #1: coroutine-path completions must be counted in
+ * cogo_task_stats.done (pthread path always counted; tramp did not). */
+T_TEST(task_stats_done_counts_coroutines)
+{
+    T_REQUIRE(t_ensure_started());
+    uint64_t c0 = 0, d0 = 0, x0 = 0;
+    cogo_task_stats(&c0, &d0, &x0);
+    atomic_store(&g_flag, 0);
+    T_REQUIRE_EQ(cogo_go(t_set_flag, NULL) != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    uint64_t c1 = 0, d1 = 0, x1 = 0;
+    cogo_task_stats(&c1, &d1, &x1);
+    T_CHECK_EQ(c1, c0 + 1);
+    T_CHECK_EQ(d1, d0 + 1);            /* was d0+0 before the fix */
+}
+
 T_TEST(spawn_thread_completes)
 {
     atomic_store(&g_flag, 0);
@@ -390,6 +407,7 @@ T_CASE(sleep_ms_ok)
 T_CASE(cls_roundtrip_in_coroutine)
 T_CASE(task_name_setter)
 T_CASE(task_count_tracks_running)
+T_CASE(task_stats_done_counts_coroutines)
 T_CASE(spawn_thread_completes)
 T_CASE(strerror_never_null)
 T_CASE(scheduler_custom_lifecycle)

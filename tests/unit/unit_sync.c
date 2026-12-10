@@ -221,6 +221,46 @@ T_TEST(wg_go_waits_for_all)
     T_CHECK_EQ(cogo_waitgroup_destroy(&g_wg), COGO_OK);
 }
 
+/* issue 5e24ff2 #2: wait_ms must actually time out (was an
+ * EUNSUPPORTED stub) and must return OK when done lands in time. */
+static cogo_waitgroup g_wg_ms;
+static atomic_int     g_wg_ms_fired;
+
+static cogo_result t_wg_ms_late_done(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_sleep_ms(60) == COGO_OK);
+    T_REQUIRE_EQ(cogo_waitgroup_done(&g_wg_ms), COGO_OK);
+    return COGO_OK;
+}
+
+T_TEST(wg_wait_ms_times_out)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_waitgroup_init(&g_wg_ms), COGO_OK);
+    atomic_store(&g_wg_ms_fired, 0);
+    T_REQUIRE_EQ(cogo_waitgroup_add(&g_wg_ms, 1), COGO_OK);
+    /* nothing will ever call done: deadline must fire */
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(&g_wg_ms, 40), COGO_ETIMEDOUT);
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(&g_wg_ms, 0), COGO_ETIMEDOUT);
+    T_REQUIRE_EQ(cogo_waitgroup_done(&g_wg_ms), COGO_OK);
+    T_REQUIRE_EQ(cogo_waitgroup_destroy(&g_wg_ms), COGO_OK);
+}
+
+T_TEST(wg_wait_ms_wakes_on_done)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_waitgroup_init(&g_wg_ms), COGO_OK);
+    atomic_store(&g_wg_ms_fired, 0);
+    T_REQUIRE_EQ(cogo_waitgroup_add(&g_wg_ms, 1), COGO_OK);
+    T_REQUIRE_EQ(cogo_waitgroup_go(&g_wg_ms, t_wg_ms_late_done, NULL),
+                 COGO_OK);
+    /* done lands ~60ms in; 400ms budget must return OK, not timeout */
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(&g_wg_ms, 400), COGO_OK);
+    T_CHECK_EQ(atomic_load(&g_wg_ms_fired), 0);
+    T_REQUIRE_EQ(cogo_waitgroup_destroy(&g_wg_ms), COGO_OK);
+}
+
 /* ---- once ----------------------------------------------------------- */
 
 static cogo_once  g_once;
@@ -438,6 +478,8 @@ T_CASE(mutex_exclusion_across_coroutines)
 T_CASE(cond_notify_all_wakes_waiters)
 T_CASE(cond_wait_for_times_out)
 T_CASE(wg_go_waits_for_all)
+T_CASE(wg_wait_ms_times_out)
+T_CASE(wg_wait_ms_wakes_on_done)
 T_CASE(once_runs_exactly_once)
 T_CASE(rwmutex_rlock_wlock)
 T_CASE(sync_null_args_reject)

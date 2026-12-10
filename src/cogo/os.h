@@ -54,6 +54,12 @@ typedef CONDITION_VARIABLE cogo_os_cv;
 /* relative milliseconds; 0/INFINITE both valid, FALSE means timeout */
 #define cogo_os_cv_wait_for(cv, mu, ms) \
     (SleepConditionVariableSRW((cv), (mu), (DWORD)(ms), 0) ? 0 : 1)
+/* abstime in Unix epoch: convert to relative ms for the SRW wait. FALSE
+ * (ERROR_TIMEOUT) means timeout. Win32 condition variables have no clock
+ * attribute; the epoch here matches the CLOCK_REALTIME abstime contract. */
+#define cogo_os_cv_wait_until(cv, mu, ts)                                   \
+    (SleepConditionVariableSRW((cv), (mu),                                  \
+        cogo_os_epoch_rel_ms(ts), 0) ? 0 : 1)
 #define cogo_os_cv_signal(cv) WakeConditionVariable(cv)
 #define cogo_os_cv_bcast(cv)  WakeAllConditionVariable(cv)
 
@@ -155,6 +161,9 @@ typedef pthread_cond_t  cogo_os_cv;
 /* POSIX caller supplies an absolute CLOCK_MONOTONIC abstime via its own
  * path (timer.c), so wait_for is unused there; provided for symmetry. */
 #define cogo_os_cv_wait_for(cv, mu, ms) pthread_cond_wait((cv), (mu))
+/* abstime is CLOCK_REALTIME (the default condattr clock used by
+ * cogo_os_cv_init). Returns 0 on signal, nonzero (ETIMEDOUT) on timeout. */
+#define cogo_os_cv_wait_until(cv, mu, ts) pthread_cond_timedwait((cv), (mu), (ts))
 #define cogo_os_cv_signal(cv)   pthread_cond_signal(cv)
 #define cogo_os_cv_bcast(cv)    pthread_cond_broadcast(cv)
 
