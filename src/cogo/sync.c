@@ -780,6 +780,20 @@ static wg_impl *wg_of(cogo_waitgroup *wg)
     return slot_lazy_init(wg->_cogo_storage, sizeof(wg_impl), wg_build);
 }
 
+/* Wake everything parked on w; caller holds w->mu, this releases it. */
+static void wg_wake_zero(wg_impl *w)
+{
+    swait *list = w->q.head;
+    w->q.head = w->q.tail = NULL;
+    cogo_os_cv_bcast(&w->cv_os);       /* inside mu: no cv-after-free    */
+    cogo_os_mu_unlock(&w->mu);
+    while (list) {
+        swait *next = list->next;
+        cogo_wakeup_now(list->tok);
+        list = next;
+    }
+}
+
 cogo_result cogo_waitgroup_add(cogo_waitgroup *wg, int delta)
 {
     if (!wg) {
@@ -799,19 +813,30 @@ cogo_result cogo_waitgroup_add(cogo_waitgroup *wg, int delta)
         return COGO_EINVAL;
     }
     w->count += delta;
-    swait *list = NULL;
     if (w->count == 0) {
-        list = w->q.head;
-        w->q.head = w->q.tail = NULL;
-        cogo_os_cv_bcast(&w->cv_os);   /* inside mu: no cv-after-free    */
+        wg_wake_zero(w);
+        return COGO_OK;
     }
     cogo_os_mu_unlock(&w->mu);
-    while (list) {
-        swait *next = list->next;
-        cogo_wakeup_now(list->tok);
-        list = next;
-    }
     return COGO_OK;
+}
+
+/* done() core on the impl pointer. The task trampoline releases through
+   this instead of cogo_waitgroup_done(wg): a slow task (e.g. a ticker
+   outliving the caller's wait_ms timeout) finishes after the waitgroup
+   blob's stack frame is gone, and re-reading the blob there makes stack
+   garbage look like an impl pointer -> its ->mu can land in a dead
+   frame and the worker futex-waits forever (scheduler-stop join hang).
+   The task's own add(1) reference keeps w alive until this runs. */
+static void wg_release(wg_impl *w)
+{
+    cogo_os_mu_lock(&w->mu);
+    w->count--;
+    if (w->count == 0) {
+        wg_wake_zero(w);
+        return;
+    }
+    cogo_os_mu_unlock(&w->mu);
 }
 
 cogo_result cogo_waitgroup_done(cogo_waitgroup *wg)
@@ -959,18 +984,21 @@ cogo_result cogo_waitgroup_wait_ms(cogo_waitgroup *wg, cogo_ms timeout_ms)
     }
 }
 
-/* wg Go(): trampoline ensures done() on every exit path of the task. */
+/* wg Go(): trampoline ensures done() on every exit path of the task.
+   The task keeps the impl pointer (grabbed while add() holds a
+   reference), never the waitgroup blob: the blob may live in a caller
+   stack frame that is already gone when the task finishes. */
 typedef struct wg_task {
     cogo_task_fn    fn;
     void           *ctx;
-    cogo_waitgroup *wg;
+    wg_impl        *w;
 } wg_task;
 
 static cogo_result wg_trampoline(void *p)
 {
     wg_task *t = p;
     cogo_result r = t->fn(t->ctx);
-    cogo_waitgroup_done(t->wg);
+    wg_release(t->w);
     free(t);
     return r;
 }
@@ -985,14 +1013,15 @@ static cogo_result wg_go_common(cogo_waitgroup *wg, const cogo_go_opts *opts,
     if (r != COGO_OK) {
         return r;
     }
+    wg_impl *w = wg_of(wg);            /* add(1) above guarantees it     */
     wg_task *t = calloc(1, sizeof(*t));
     if (!t) {
-        cogo_waitgroup_done(wg);       /* rollback before returning      */
+        wg_release(w);                 /* rollback before returning      */
         return COGO_ENOMEM;
     }
     t->fn = fn;
     t->ctx = ctx;
-    t->wg = wg;
+    t->w = w;
     if (opts) {
         cogo_go_with(opts, wg_trampoline, t);
     } else {

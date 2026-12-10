@@ -261,6 +261,47 @@ T_TEST(wg_wait_ms_wakes_on_done)
     T_REQUIRE_EQ(cogo_waitgroup_destroy(&g_wg_ms), COGO_OK);
 }
 
+/* 2f0870a scheduler-stop join hang: a slow wg task (a ticker outliving
+ * the caller's wait_ms timeout) finished after the waitgroup blob's
+ * stack frame was gone; the trampoline re-read the dead blob, treated
+ * stack garbage as the impl pointer and futex-waited forever on
+ * garbage->mu. The trampoline must release through the impl pointer it
+ * grabbed while add() held a reference - the blob is never touched
+ * again once the task is launched. */
+static atomic_int g_wg_blob_fired;
+
+static cogo_result t_wg_blob_slow(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_sleep_ms(120) == COGO_OK);
+    atomic_store(&g_wg_blob_fired, 1);
+    return COGO_OK;
+}
+
+static void t_wg_blob_dead_frame(void)   /* blob (wg) lives only here */
+{
+    cogo_waitgroup wg = {0};
+    T_REQUIRE_EQ(cogo_waitgroup_init(&wg), COGO_OK);
+    T_REQUIRE_EQ(cogo_waitgroup_go(&wg, t_wg_blob_slow, NULL), COGO_OK);
+    /* timeout while the task is still sleeping: caller returns, the
+       blob frame dies, the task's release happens later on the worker */
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(&wg, 20), COGO_ETIMEDOUT);
+}
+
+T_TEST(wg_late_done_outlives_blob)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&g_wg_blob_fired, 0);
+    t_wg_blob_dead_frame();              /* returns with task unfinished */
+    /* worker must release the task without touching the dead frame */
+    int waited = 0;
+    while (!atomic_load(&g_wg_blob_fired)) {
+        cogo_sleep_us(1000);
+        if (++waited > IDLE_TIMEOUT_MS) T_REQUIRE(0);
+    }
+    T_REQUIRE(t_wait_idle());
+}
+
 /* ---- once ----------------------------------------------------------- */
 
 static cogo_once  g_once;
@@ -480,6 +521,7 @@ T_CASE(cond_wait_for_times_out)
 T_CASE(wg_go_waits_for_all)
 T_CASE(wg_wait_ms_times_out)
 T_CASE(wg_wait_ms_wakes_on_done)
+T_CASE(wg_late_done_outlives_blob)
 T_CASE(once_runs_exactly_once)
 T_CASE(rwmutex_rlock_wlock)
 T_CASE(sync_null_args_reject)

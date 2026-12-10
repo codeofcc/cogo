@@ -182,7 +182,13 @@ COGO_EXPORT cogo_result cogo_waitgroup_wait_ms(cogo_waitgroup *wg, cogo_ms timeo
  * first-class entry point instead of being hand-rolled per caller.
  *
  * If the task cannot be created, the counter is rolled back before returning
- * and the failure is COGO_ENOMEM/COGO_EBADSTATE via cogo_last_error(). */
+ * and the failure is COGO_ENOMEM/COGO_EBADSTATE via cogo_last_error().
+ *
+ * Lifetime note: the task's automatic done() goes through the impl pointer
+ * grabbed at Go() time (while add(1) holds a reference), NOT through the
+ * waitgroup blob - so a slow task may finish after the submitter's stack
+ * frame (and the blob with it) is gone, and that is safe. The blob itself
+ * must still outlive every explicit call (wait/wait_ms/count/destroy). */
 COGO_EXPORT cogo_result cogo_waitgroup_go(cogo_waitgroup *wg,
                                           cogo_task_fn fn, void *ctx);
 COGO_EXPORT cogo_result cogo_waitgroup_go_with(cogo_waitgroup *wg,
