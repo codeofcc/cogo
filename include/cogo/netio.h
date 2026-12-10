@@ -189,7 +189,9 @@ COGO_EXPORT int cogo_fd_is_nonblocking(int fd);   /* [ANY] */
  * cogo's own waits as well as by the hooked syscalls, so a third-party
  * library that sets them gets real behaviour instead of kernel-only
  * behaviour.
- * timeout_us == 0 clears the timeout; COGO_NO_DEADLINE means "no timeout". */
+ * timeout_us == 0 clears the timeout; COGO_NO_DEADLINE means "no timeout".
+ * The getter round-trips the stored value verbatim: set(x) then get() == x
+ * (0 stays 0, NO_DEADLINE stays NO_DEADLINE). */
 COGO_EXPORT cogo_result cogo_fd_set_recv_timeout(int fd, cogo_us timeout_us);
 COGO_EXPORT cogo_result cogo_fd_set_send_timeout(int fd, cogo_us timeout_us);
 COGO_EXPORT cogo_result cogo_fd_set_connect_timeout(int fd, cogo_ms timeout_ms);

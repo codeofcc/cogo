@@ -366,7 +366,7 @@ COGO_EXPORT cogo_us cogo_fd_get_recv_timeout(int fd) {
         return COGO_NO_DEADLINE;
     }
     cogo_os_mu_lock(&s_fdmu);
-    cogo_us v = fd_timeout_get(&s_fd[fd], 0);
+    cogo_us v = s_fd[fd].recv_to_us; /* round-trip: 0 stays 0 (header doc) */
     cogo_os_mu_unlock(&s_fdmu);
     return v;
 }
@@ -604,12 +604,41 @@ static int fd_is_listening(int fd) {
     return val ? 1 : 0;
 }
 
+/* Map cogo event bits <-> WSAPoll bits. COGO_EV_* numerically match *Linux*
+ * poll bits (netio.h "Values match POLLIN/..."), but Winsock reuses 0x0001
+ * as POLLERR and 0x0004 as POLLNVAL — passing cogo bits straight in makes
+ * WSAPoll fail with WSAEINVAL (measured: OS-path fd_wait returned
+ * COGO_ERROR on every event). Translate both ways. */
+static short ev_to_poll(int events) {
+    short p = 0;
+    if (events & COGO_EV_READ) {
+        p |= POLLRDNORM;
+    }
+    if (events & COGO_EV_WRITE) {
+        p |= POLLWRNORM;
+    }
+    return p;
+}
+static int ev_from_poll(short revents) {
+    int ev = 0;
+    if (revents & (POLLRDNORM | POLLHUP)) {
+        ev |= COGO_EV_READ; /* HUP arrives as readable-EOF */
+    }
+    if (revents & POLLWRNORM) {
+        ev |= COGO_EV_WRITE;
+    }
+    if (revents & (POLLERR | POLLNVAL)) {
+        ev |= COGO_EV_ERROR;
+    }
+    return ev;
+}
+
 /* Map events + zero timeout to a WSAPoll call for OS-thread callers. */
 static cogo_result fd_wait_os(int fd, int events, cogo_us deadline_us,
                               int *events_out) {
     WSAPOLLFD p;
     p.fd = fd;
-    p.events = (short)(events & (COGO_EV_READ | COGO_EV_WRITE));
+    p.events = ev_to_poll(events);
     p.revents = 0;
     int timeout_ms = -1;
     if (deadline_us != COGO_NO_DEADLINE) {
@@ -625,7 +654,7 @@ static cogo_result fd_wait_os(int fd, int events, cogo_us deadline_us,
         return COGO_ETIMEDOUT;
     }
     if (events_out) {
-        *events_out = p.revents & (POLLIN | POLLOUT | POLLERR | POLLHUP);
+        *events_out = ev_from_poll(p.revents);
     }
     return COGO_OK;
 }

@@ -267,6 +267,10 @@ COGO_EXPORT cogo_result cogo_chan_destroy(cogo_chan *ch);
 /* [ANY] Blocking push. Parks a coroutine or blocks the thread.
  * COGO_ECLOSED if closed (element not stored, caller keeps ownership). */
 COGO_EXPORT cogo_result cogo_chan_push(cogo_chan *ch, const void *elem);
+/* [CORO] Deadline push. Coroutine-only in v1 (raw OS-thread callers get
+ * COGO_EUNSUPPORTED - needs a real cv timedwait). Full classification:
+ * COGO_OK / COGO_ETIMEDOUT / COGO_ECLOSED (element kept) / COGO_ECANCELED.
+ * COGO_NO_DEADLINE = plain blocking push. */
 COGO_EXPORT cogo_result cogo_chan_push_until(cogo_chan *ch, const void *elem,
                                              cogo_us deadline_us);
 COGO_EXPORT cogo_result cogo_chan_push_for(cogo_chan *ch, const void *elem,
@@ -278,6 +282,8 @@ COGO_EXPORT cogo_result cogo_chan_try_push(cogo_chan *ch, const void *elem);
 
 /* [ANY] Blocking pop into `out` (which must be elem_size bytes). */
 COGO_EXPORT cogo_result cogo_chan_pop(cogo_chan *ch, void *out);
+/* [CORO] Deadline pop. Coroutine-only in v1, same contract as
+ * cogo_chan_push_until (COGO_ECLOSED on close, ETIMEDOUT on the clock). */
 COGO_EXPORT cogo_result cogo_chan_pop_until(cogo_chan *ch, void *out,
                                             cogo_us deadline_us);
 COGO_EXPORT cogo_result cogo_chan_pop_for(cogo_chan *ch, void *out,

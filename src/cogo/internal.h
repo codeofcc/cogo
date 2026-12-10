@@ -41,9 +41,15 @@
 
 #include "context.h"
 #include "cogo/cogo.h"
+#include "cogo/timer.h"
 #include "os.h"
 
 #define COGO_MAX_THREADS 256
+
+/* timer.c: arm a TENTRY_WAKE for the current coroutine on the default
+ * timer (shared by suspend_until and the chan deadline parks). Returns
+ * {0,0} on failure; pair with cogo_timer_cancel and classify. */
+cogo_timer_id cogo_timer_arm_wake(cogo_us deadline_us);
 
 enum cogo_task_state {
     COGO_TASK_READY = 1,     /* in the run queue; handle valid            */

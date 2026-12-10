@@ -8,15 +8,24 @@ void cogo_t_case_begin(const char *name)
 {
     cogo_t.cur_case = name;
     cogo_t.aborted  = 0;
+    cogo_t.failed_at_case_start = cogo_t.failed_checks;
     printf("  [case] %s\n", name);
 }
 
 int cogo_t_case_end(void)
 {
     cogo_t.run_cases++;
+    /* A case whose T_CHECKs failed counts as a failed case even when it
+     * ran to the end: otherwise check-only failures print a FAIL line but
+     * leave failed=0 and exit 0, and the suite looks green (this hole hid
+     * the mixed_soak and chan destroy failures from summary-line greps). */
+    int checks_failed = cogo_t.failed_checks > cogo_t.failed_at_case_start;
     if (cogo_t.aborted) {
         cogo_t.failed_cases++;
         printf("    -> ABORTED\n");
+    } else if (checks_failed) {
+        cogo_t.failed_cases++;
+        printf("    -> CHECKS FAILED\n");
     }
     return cogo_t.aborted;
 }
@@ -27,6 +36,17 @@ void cogo_t_check(int cond, const char *expr, const char *file, int line)
     if (!cond) {
         cogo_t.failed_checks++;
         printf("    FAIL %s:%d: %s\n", file, line, expr);
+    }
+}
+
+void cogo_t_check_eq(int cond, const char *expr, long long av, long long bv,
+                     const char *file, int line)
+{
+    cogo_t.checks++;
+    if (!cond) {
+        cogo_t.failed_checks++;
+        printf("    FAIL %s:%d: %s  (a=%lld, b=%lld)\n", file, line, expr, av,
+               bv);
     }
 }
 

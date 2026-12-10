@@ -215,6 +215,10 @@ T_TEST(chan_consumer_in_coroutine)
     T_REQUIRE(t_wait_flag(&g_flag));
     T_REQUIRE(t_wait_idle());
     T_CHECK_EQ(atomic_load(&g_sum), 3); /* 1+2 */
+    /* destroy refuses an OPEN chan (EBADSTATE) - a waiter could be parked
+     * on it; close first. (Latent FAIL since m14: this case destroyed an
+     * open chan; T_CHECK-only failures left failed=0 and exit 0.) */
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK);
     T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
 }
 
@@ -458,6 +462,182 @@ T_TEST(chan_os_popper_handoff_and_close)
     T_CHECK_EQ(cogo_chan_destroy(s_os_ch), COGO_OK);
 }
 
+/* ---- deadline push/pop (v1: coroutine-only) ------------------------- */
+
+typedef struct dl_arg {
+    cogo_chan  *ch;
+    cogo_us     dur;          /* _for duration in us                    */
+    cogo_result r;            /* what the deadline op returned          */
+    long        elapsed_us;   /* wall time the op took                  */
+    int         saw_canceled; /* cogo_task_canceled() after the op      */
+} dl_arg;
+
+static cogo_result t_dl_push(void *ctx)
+{
+    dl_arg *a = ctx;
+    long v = 7;
+    cogo_us t0 = cogo_now_us();
+    a->r = cogo_chan_push_for(a->ch, &v, a->dur);
+    a->elapsed_us = (long)(cogo_now_us() - t0);
+    a->saw_canceled = cogo_task_canceled();
+    atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+static cogo_result t_dl_pop(void *ctx)
+{
+    dl_arg *a = ctx;
+    long v;
+    cogo_us t0 = cogo_now_us();
+    a->r = cogo_chan_pop_for(a->ch, &v, a->dur);
+    a->elapsed_us = (long)(cogo_now_us() - t0);
+    a->saw_canceled = cogo_task_canceled();
+    atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+/* [CORO] push_for on a full buffered chan times out on the clock, and a
+ * 0-duration wait never parks. */
+T_TEST(chan_deadline_push_timeout)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_chan *ch = cogo_chan_create("unit-dl1", sizeof(long), 1,
+                                     COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    long v = 1;
+    T_REQUIRE_EQ(cogo_chan_push(ch, &v), COGO_OK); /* fill cap 1 */
+    atomic_store(&g_flag, 0);
+    dl_arg a = { ch, 50000, 0, 0, 0 };
+    T_REQUIRE(cogo_go(t_dl_push, &a) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_CHECK_EQ(a.r, COGO_ETIMEDOUT);
+    T_CHECK(a.elapsed_us >= 48000);      /* waited ~the deadline       */
+    T_CHECK(a.elapsed_us <= 2000000);    /* ...and not a spin forever  */
+    T_CHECK_EQ(a.saw_canceled, 0);
+    T_CHECK_EQ(cogo_chan_size(ch), (size_t)1); /* untouched            */
+    /* 0-duration: classified at entry, never parks */
+    atomic_store(&g_flag, 0);
+    dl_arg a0 = { ch, 0, 0, 0, 0 };
+    T_REQUIRE(cogo_go(t_dl_push, &a0) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_CHECK_EQ(a0.r, COGO_ETIMEDOUT);
+    T_CHECK(a0.elapsed_us <= 100000);
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK);
+    T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
+/* [CORO] pop_for on an empty chan times out on the clock. */
+T_TEST(chan_deadline_pop_timeout)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_chan *ch = cogo_chan_create("unit-dl2", sizeof(long), 1,
+                                     COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    atomic_store(&g_flag, 0);
+    dl_arg a = { ch, 50000, 0, 0, 0 };
+    T_REQUIRE(cogo_go(t_dl_pop, &a) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_CHECK_EQ(a.r, COGO_ETIMEDOUT);
+    T_CHECK(a.elapsed_us >= 48000);
+    T_CHECK(a.elapsed_us <= 2000000);
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK);
+    T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
+/* [CORO] a data grant beats the deadline: push_for(2s) completes OK when
+ * a popper arrives at ~30ms. */
+T_TEST(chan_deadline_push_granted)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_chan *ch = cogo_chan_create("unit-dl3", sizeof(long), 1,
+                                     COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    long v = 1;
+    T_REQUIRE_EQ(cogo_chan_push(ch, &v), COGO_OK); /* full */
+    atomic_store(&g_flag, 0);
+    dl_arg a = { ch, 2000000, 0, 0, 0 };
+    T_REQUIRE(cogo_go(t_dl_push, &a) != (cogo_id)0);
+    cogo_sleep_us(30000); /* let the pusher park */
+    long out;
+    T_REQUIRE_EQ(cogo_chan_pop(ch, &out), COGO_OK); /* free the slot */
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_CHECK_EQ(a.r, COGO_OK);            /* granted beats the clock    */
+    T_CHECK(a.elapsed_us <= 1000000);
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK);
+    T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
+/* [CORO] a data grant beats the deadline on the pop side too. */
+T_TEST(chan_deadline_pop_granted)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_chan *ch = cogo_chan_create("unit-dl4", sizeof(long), 1,
+                                     COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    atomic_store(&g_flag, 0);
+    dl_arg a = { ch, 2000000, 0, 0, 0 };
+    T_REQUIRE(cogo_go(t_dl_pop, &a) != (cogo_id)0);
+    cogo_sleep_us(30000); /* let the popper park */
+    long v = 9;
+    T_REQUIRE_EQ(cogo_chan_push(ch, &v), COGO_OK);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_CHECK_EQ(a.r, COGO_OK);
+    T_CHECK(a.elapsed_us <= 1000000);
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK);
+    T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
+/* [CORO] cancel beats the deadline: task_cancel wakes a push_for parked
+ * with a 2s deadline; the op returns ECANCELED with the flag visible. */
+T_TEST(chan_deadline_push_cancel)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_chan *ch = cogo_chan_create("unit-dl5", sizeof(long), 1,
+                                     COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    long v = 1;
+    T_REQUIRE_EQ(cogo_chan_push(ch, &v), COGO_OK); /* full */
+    atomic_store(&g_flag, 0);
+    dl_arg a = { ch, 2000000, 0, 0, 0 };
+    cogo_id id = cogo_go(t_dl_push, &a);
+    T_REQUIRE(id != (cogo_id)0);
+    cogo_sleep_us(30000); /* let the pusher park */
+    T_REQUIRE_EQ(cogo_task_cancel(id), COGO_OK);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_CHECK_EQ(a.r, COGO_ECANCELED);     /* cancel beats the clock     */
+    T_CHECK_EQ(a.saw_canceled, 1);       /* flag visible to the worker */
+    T_CHECK(a.elapsed_us <= 1000000);
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK);
+    T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
+/* [CORO] close beats the deadline: a parked push_for wakes with ECLOSED
+ * and keeps its element. */
+T_TEST(chan_deadline_push_close)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_chan *ch = cogo_chan_create("unit-dl6", sizeof(long), 1,
+                                     COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    long v = 1;
+    T_REQUIRE_EQ(cogo_chan_push(ch, &v), COGO_OK); /* full */
+    atomic_store(&g_flag, 0);
+    dl_arg a = { ch, 2000000, 0, 0, 0 };
+    T_REQUIRE(cogo_go(t_dl_push, &a) != (cogo_id)0);
+    cogo_sleep_us(30000); /* let the pusher park */
+    T_REQUIRE_EQ(cogo_chan_close(ch), COGO_OK);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_CHECK_EQ(a.r, COGO_ECLOSED);
+    T_CHECK(a.elapsed_us <= 1000000);
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
 T_MAIN_BEGIN
 T_CASE(chan_properties)
 T_CASE(chan_buffered_try_roundtrip)
@@ -469,6 +649,12 @@ T_CASE(chan_rendezvous_both_directions)
 T_CASE(chan_multi_waiter_fifo)
 T_CASE(chan_close_wakes_many_waiters)
 T_CASE(chan_os_popper_handoff_and_close)
+T_CASE(chan_deadline_push_timeout)
+T_CASE(chan_deadline_pop_timeout)
+T_CASE(chan_deadline_push_granted)
+T_CASE(chan_deadline_pop_granted)
+T_CASE(chan_deadline_push_cancel)
+T_CASE(chan_deadline_push_close)
 T_CASE(spsc_ring_roundtrip)
 T_CASE(spsc_notify_wakes_blocked_reader)
 T_MAIN_END

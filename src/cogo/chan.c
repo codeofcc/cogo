@@ -393,9 +393,35 @@ static int chan_push_fast(cogo_chan *ch, const void *elem, cogo_result *res,
  * enqueue: unlocking between "fast path said wait" and "node queued"
  * would let a popper arrive, find no pusher, and park too - both sides
  * asleep forever. (Same reason chan_push_os re-checks under the lock.) */
-static cogo_result chan_push_park(cogo_chan *ch, const void *elem)
+static cogo_result chan_push_park(cogo_chan *ch, const void *elem,
+                                  cogo_us deadline_us)
 {
+    /* Deadline wake plumbing (publish-before-suspend, sync invariant 2):
+     * the WAKE entry carries our token into the shared heap BEFORE we
+     * park, so the deadline can never miss us. COGO_NO_DEADLINE parks
+     * bare (blocking push). Classification order on resume: granted >
+     * closed > canceled > deadline - a data grant, a close or a cancel
+     * beats the clock even when they race the dispatch. */
+    cogo_timer_set *dl_ts = NULL;
+    cogo_timer_id wake_tid = {0, 0};
+    int armed = 0;
+    if (deadline_us != COGO_NO_DEADLINE) {
+        wake_tid = cogo_timer_arm_wake(deadline_us);
+        if (wake_tid.id == 0) {
+            return COGO_ERROR;
+        }
+        armed = 1;
+        dl_ts = cogo_default_timer();
+    }
     for (;;) {
+        /* Spurious reruns keep the WAKE armed; a deadline that fired
+         * during a rerun window is caught here (its wakeup_now on a
+         * RUNNING task set wake_flag, so the suspend below would have
+         * returned immediately anyway). */
+        if (armed && cogo_now_us() >= deadline_us) {
+            cogo_timer_cancel(dl_ts, wake_tid);
+            return COGO_ETIMEDOUT;
+        }
         cogo_suspend_token tok = cogo_self_token();
         cogo_os_mu_lock(&ch->mu);
 
@@ -417,6 +443,9 @@ static cogo_result chan_push_park(cogo_chan *ch, const void *elem)
             chan_resume(ch, &ref);
         }
         if (r == PF_DONE) {
+            if (armed) {
+                cogo_timer_cancel(dl_ts, wake_tid);
+            }
             return res;
         }
 
@@ -432,12 +461,21 @@ static cogo_result chan_push_park(cogo_chan *ch, const void *elem)
         if (granted) {
             /* Bytes were moved by the matcher (into its out buffer / the
              * ring); the push completed regardless of cancellation. */
+            if (armed) {
+                cogo_timer_cancel(dl_ts, wake_tid);
+            }
             return COGO_OK;
         }
         if (closedw) {
+            if (armed) {
+                cogo_timer_cancel(dl_ts, wake_tid);
+            }
             return COGO_ECLOSED;
         }
         if (cogo_task_canceled()) {
+            if (armed) {
+                cogo_timer_cancel(dl_ts, wake_tid);
+            }
             return COGO_ECANCELED;
         }
         /* Spurious wake (cancel-requeue race): rerun the whole race. */
@@ -497,7 +535,7 @@ COGO_EXPORT cogo_result cogo_chan_push(cogo_chan *ch, const void *elem)
     }
     if (is_coro) {
         COGO_TP(TP_CHAN_PUSH_PARK);
-        return chan_push_park(ch, elem);
+        return chan_push_park(ch, elem, COGO_NO_DEADLINE);
     }
     COGO_TP(TP_CHAN_PUSH_OS);
     return chan_push_os(ch, elem);
@@ -523,18 +561,49 @@ COGO_EXPORT cogo_result cogo_chan_try_push(cogo_chan *ch, const void *elem)
     return COGO_EAGAIN;                      /* never park in try path    */
 }
 
+/* Deadline waits are COROUTINE-ONLY in v1: a raw OS-thread caller gets
+ * COGO_EUNSUPPORTED (POSIX cogo_os_cv_wait_for drops the timeout; a real
+ * cv timedwait is the v2 shape). Coroutine callers get the full deadline
+ * classification: COGO_OK / COGO_ETIMEDOUT / COGO_ECLOSED / ECANCELED. */
 COGO_EXPORT cogo_result cogo_chan_push_until(cogo_chan *ch, const void *elem,
                                              cogo_us deadline_us)
 {
-    (void)ch; (void)elem; (void)deadline_us;
-    return COGO_EUNSUPPORTED;                /* v1: timers land later     */
+    if (!ch || !elem) {
+        return COGO_EINVAL;
+    }
+    if (deadline_us == COGO_NO_DEADLINE) {
+        return cogo_chan_push(ch, elem);
+    }
+    if (!cogo_in_coroutine()) {
+        return COGO_EUNSUPPORTED;
+    }
+    cogo_result res;
+    chan_resume_ref ref;
+
+    cogo_os_mu_lock(&ch->mu);
+    int r = chan_push_fast(ch, elem, &res, &ref);
+    cogo_os_mu_unlock(&ch->mu);
+    if (ref.is_coro >= 0) {
+        chan_resume(ch, &ref);
+    }
+    if (r == PF_DONE) {
+        return res;
+    }
+    COGO_TP(TP_CHAN_PUSH_PARK);
+    return chan_push_park(ch, elem, deadline_us);
 }
 
 COGO_EXPORT cogo_result cogo_chan_push_for(cogo_chan *ch, const void *elem,
                                            cogo_us duration_us)
 {
-    (void)ch; (void)elem; (void)duration_us;
-    return COGO_EUNSUPPORTED;
+    if (!ch || !elem) {
+        return COGO_EINVAL;
+    }
+    cogo_us now = cogo_now_us();
+    cogo_us at = ((uint64_t)duration_us > UINT64_MAX - (uint64_t)now)
+                     ? (cogo_us)UINT64_MAX
+                     : now + duration_us;
+    return cogo_chan_push_until(ch, elem, at);
 }
 
 /* ------------------------------------------------------------------ */
@@ -582,9 +651,28 @@ static int chan_pop_fast(cogo_chan *ch, void *out, cogo_result *res,
     return ch->closed ? PF_DONE : PF_WAIT;
 }
 
-static cogo_result chan_pop_park(cogo_chan *ch, void *out)
+static cogo_result chan_pop_park(cogo_chan *ch, void *out,
+                                 cogo_us deadline_us)
 {
+    /* Deadline plumbing mirrors chan_push_park: arm the WAKE before the
+     * first park, granted > closed > canceled > deadline on resume,
+     * spurious reruns keep it armed and re-check the clock at the top. */
+    cogo_timer_set *dl_ts = NULL;
+    cogo_timer_id wake_tid = {0, 0};
+    int armed = 0;
+    if (deadline_us != COGO_NO_DEADLINE) {
+        wake_tid = cogo_timer_arm_wake(deadline_us);
+        if (wake_tid.id == 0) {
+            return COGO_ERROR;
+        }
+        armed = 1;
+        dl_ts = cogo_default_timer();
+    }
     for (;;) {
+        if (armed && cogo_now_us() >= deadline_us) {
+            cogo_timer_cancel(dl_ts, wake_tid);
+            return COGO_ETIMEDOUT;
+        }
         cogo_suspend_token tok = cogo_self_token();
         cogo_os_mu_lock(&ch->mu);
 
@@ -612,6 +700,9 @@ static cogo_result chan_pop_park(cogo_chan *ch, void *out)
             if (w.granted) {
                 memcpy(out, w.elem, ch->elem_size);
             }
+            if (armed) {
+                cogo_timer_cancel(dl_ts, wake_tid);
+            }
             return res;
         }
 
@@ -627,12 +718,21 @@ static cogo_result chan_pop_park(cogo_chan *ch, void *out)
             /* The pusher copied its bytes into our node while we were
              * parked (both sides under the channel lock). */
             memcpy(out, w.elem, ch->elem_size);
+            if (armed) {
+                cogo_timer_cancel(dl_ts, wake_tid);
+            }
             return COGO_OK;
         }
         if (closedw) {
+            if (armed) {
+                cogo_timer_cancel(dl_ts, wake_tid);
+            }
             return COGO_ECLOSED;
         }
         if (cogo_task_canceled()) {
+            if (armed) {
+                cogo_timer_cancel(dl_ts, wake_tid);
+            }
             return COGO_ECANCELED;
         }
     }
@@ -692,7 +792,7 @@ COGO_EXPORT cogo_result cogo_chan_pop(cogo_chan *ch, void *out)
     }
     if (is_coro) {
         COGO_TP(TP_CHAN_POP_FAST_PARK);
-        return chan_pop_park(ch, out);
+        return chan_pop_park(ch, out, COGO_NO_DEADLINE);
     }
     COGO_TP(TP_CHAN_POP_OS);
     return chan_pop_os(ch, out);
@@ -721,15 +821,42 @@ COGO_EXPORT cogo_result cogo_chan_try_pop(cogo_chan *ch, void *out)
 COGO_EXPORT cogo_result cogo_chan_pop_until(cogo_chan *ch, void *out,
                                             cogo_us deadline_us)
 {
-    (void)ch; (void)out; (void)deadline_us;
-    return COGO_EUNSUPPORTED;
+    if (!ch || !out) {
+        return COGO_EINVAL;
+    }
+    if (deadline_us == COGO_NO_DEADLINE) {
+        return cogo_chan_pop(ch, out);
+    }
+    if (!cogo_in_coroutine()) {
+        return COGO_EUNSUPPORTED;   /* coroutine-only in v1, see push_until */
+    }
+    cogo_result res;
+    chan_resume_ref ref;
+
+    cogo_os_mu_lock(&ch->mu);
+    int r = chan_pop_fast(ch, out, &res, &ref);
+    cogo_os_mu_unlock(&ch->mu);
+    if (ref.is_coro >= 0) {
+        chan_resume(ch, &ref);
+    }
+    if (r == PF_DONE) {
+        return res;
+    }
+    COGO_TP(TP_CHAN_POP_FAST_PARK);
+    return chan_pop_park(ch, out, deadline_us);
 }
 
 COGO_EXPORT cogo_result cogo_chan_pop_for(cogo_chan *ch, void *out,
                                           cogo_us duration_us)
 {
-    (void)ch; (void)out; (void)duration_us;
-    return COGO_EUNSUPPORTED;
+    if (!ch || !out) {
+        return COGO_EINVAL;
+    }
+    cogo_us now = cogo_now_us();
+    cogo_us at = ((uint64_t)duration_us > UINT64_MAX - (uint64_t)now)
+                     ? (cogo_us)UINT64_MAX
+                     : now + duration_us;
+    return cogo_chan_pop_until(ch, out, at);
 }
 
 /* ------------------------------------------------------------------ */

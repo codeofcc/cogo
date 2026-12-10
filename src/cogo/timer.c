@@ -449,6 +449,22 @@ COGO_EXPORT size_t cogo_timer_pending(cogo_timer_set *ts)
 /* suspension plumbing: suspend_until/for, sleep_*                   */
 /* ---------------------------------------------------------------- */
 
+/* Arm a WAKE entry on the default timer for the CURRENT coroutine and
+ * return its id ({0,0} = no default timer / insert failed). The entry
+ * wakes the caller at deadline_us unless removed first; pair with
+ * cogo_timer_cancel and classify fired/not-fired. Publish-before-suspend
+ * (sync invariant 2): call BEFORE parking so the deadline can never miss
+ * the park. Coroutine context only. */
+cogo_timer_id cogo_timer_arm_wake(cogo_us deadline_us)
+{
+    cogo_timer_set *ts = cogo_default_timer();
+    if (!ts) {
+        return (cogo_timer_id){0, 0};
+    }
+    cogo_suspend_token self = cogo_self_token();
+    return timer_add(ts, deadline_us, TENTRY_WAKE, NULL, NULL, self);
+}
+
 cogo_result cogo_suspend_until(cogo_us deadline_us, cogo_suspend_token *out)
 {
     if (!cogo_in_coroutine()) {
@@ -470,8 +486,7 @@ cogo_result cogo_suspend_until(cogo_us deadline_us, cogo_suspend_token *out)
     /* Publish-before-suspend (sync invariant 2): the WAKE entry carries
      * our token into the shared heap BEFORE we suspend, so the deadline
      * can never miss us. */
-    cogo_suspend_token self = cogo_self_token();
-    cogo_timer_id tid = timer_add(ts, deadline_us, TENTRY_WAKE, NULL, NULL, self);
+    cogo_timer_id tid = cogo_timer_arm_wake(deadline_us);
     if (tid.id == 0) {
         return COGO_ERROR;
     }

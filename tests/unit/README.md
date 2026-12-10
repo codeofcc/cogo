@@ -84,8 +84,8 @@ bash scripts/test_unit.sh --filter rendezvous
 | timer_after_fires_once | after 恰好触发一次；**回调需 scheduler 在跑**（case 用 t_ensure_started） |
 | timer_cancel_drops_pending | cancel 后不再触发 |
 | timer_reschedule_pushes_due | 重排后按新 deadline 触发；**due_us 只读** |
-| deadline_lifecycle | after(NULL)=零 id；deadline_free(NULL)=EINVAL；close 后才可 destroy |
-| pacer_intervals | pacer 间隔稳定 |
+| deadline_lifecycle | 宽窗（5s）生命周期：未到期 reset=OK 移目标；cancel 后 expired=1；**对已失效 deadline reset=ETIMEDOUT（不许复活）** |
+| pacer_intervals | due_us 纯只读查询（到期后也不自己滚动）；**滚动必须显式 `cogo_pacer_advance`**；set_interval 不回写 due |
 | timer_null_args_rejected | NULL 入参拒绝路径 |
 | timer_heap_random_order_fires_sorted | 40 个随机延迟（LCG seed 4242）按 deadline 序触发（压 heap sift-down） |
 | timer_cancel_half_of_many | 40 个 cancel 一半，剩余仍按时触发 |
@@ -144,12 +144,14 @@ ASAN_OPTIONS=detect_leaks=0 timeout 120 /tmp/u_integ --filter echo   # 单 case
 | integ_core | pipeline / fan_in / **echo(IOCP)** 绿；**mixed_soak 双 FAIL（确定性，3/3）**：canceled==0 + g_soak_bad==1 |
 | stress_writable（IOCP，win shim 后）| **1/23 绿**（i_socketpair=loopback TCP 对 + i_wsa_init；POSIX 侧 3 连绿不变）|
 
-**mixed_soak Windows 败（新票据，未修）**：签名=所有 worker 都没观察到
-`cogo_task_canceled()`（canceled==0）且至少一个 worker 在 i<20 时以非 OK 返回
-（g_soak_bad==1）。unit_sched 的 cancel_parked_coroutine 在 MSVC 绿 → 调度器
-级 cancel+wakeup 正常；嫌疑集中在 **chan 阻塞路径 × cancel 的 Windows 分叉**
-（os.h win32 原语或 timer 轮）——Linux 50/50 无此败，非 d6b0e91 回归（盒上
-首次跑 integ 才现形）。
+**mixed_soak（已定谳，2026-12-10 闭环）**：无平台分叉。真因=chan 四个
+deadline API（push/pop_until/for）在 v0.1 全是 `return COGO_EUNSUPPORTED`
+桩——**两平台同败**（Linux 全输出 grep FAIL 复核同签名 :570/:574；此前
+「Linux 50/50 绿」是 T_CHECK 败不计 failed + tail 截窗的假象）。修复=
+协程路径 deadline 实装（`cogo_timer_arm_wake` + park 顶循环墙钟复查 +
+granted>closed>canceled>deadline 恢复分类；OS 线程路径保持 EUNSUPPORTED
+并锁进 sync.h 契约注释）。Linux mixed_soak 3 连绿（4/0/162）；盒上 IOCP
+复测见 m14d 段。
 
 **fclose 钩子地雷（2026-12-10 定谳，产品级）**：netio.c 的同名 `fclose` 包装器
 裸调 weak 别名 `__new_fclose`，而该别名是 GLIBC_PRIVATE、在 glibc 2.43 从可执行
@@ -213,3 +215,72 @@ ASAN_OPTIONS=detect_leaks=0 /tmp/u_<t>
 
 x64 盒（MSVC）：`scripts/msvc_x64.bat unit_<t>` —— 白盒 netio 套件自动走
 `netio_win.c + ws2_32.lib`；unit TU 单行 `if exist` 分支（LF bat 禁括号 if 块）。
+
+## m14d（2026-12-10）：deadline 实装 + testlib 补洞 + 潜伏败清理
+
+**testlib 补洞（两次咬人的教训落锁）**：此前 `T_CHECK` 失败只进
+`failed_checks`，而 `failed=`/exit code 只看 `failed_cases` → 带 FAIL 的套件
+照样报 `failed=0` 退出 0；叠加「只看 RESULT 行/tail 截窗」输出纪律缺口，
+两次掩盖真实失败（mixed_soak :570/:574、chan :218 destroy）。修复=case 起
+快照 `failed_at_case_start`，case_end 聚合 `-> CHECKS FAILED`（真 abort 仍
+`-> ABORTED`），exit=failed_cases?1:0 不变。
+
+**chan :218（两平台自 m14 起潜伏红）**：`chan_consumer_in_coroutine` 不
+close 就 destroy；destroy 对 OPEN 通道返 EBADSTATE 是有意契约（waiter 可能
+parked，微复现实证 `destroy_open=11`）。修测试：case 尾补 close，不修库。
+
+**testlib 收紧后暴露的 4 处潜伏败（原版 5e24ff2 同败，非本批回归）**：
+
+1. `deadline_lifecycle`（:108/:113/:114）：测试把「对已失效 deadline
+   reset」期望成 OK——库契约是 expired 时 reset 返 ETIMEDOUT 且不更新
+   at_us（不许复活）。另 :108 在紧邻语句间要求 <50µs，ASan 下确定性拉爆。
+   改：宽窗 5s + reset-before-expiry=OK + cancel→expired=1 + reset-after=
+   ETIMEDOUT（把契约钉进测试）。
+2. `pacer_intervals`（:132）：测试期望「到期后查询自己滚动」——契约是
+   `cogo_pacer_due_us` 纯只读，滚动必须显式 `cogo_pacer_advance`。改：
+   d3==d1（只读）→ advance → d4>d1（提交）。
+3. `netio_fd_wait_*`（:148）：`cogo_fd_get_recv_timeout` 不往返（内部把
+   0 折叠成 NO_DEADLINE 返回）。**库修**：getter 直读存储值（0 留 0），
+   内部 `fd_timeout_get` 折叠保留给 wait 路径；netio.h 锁「getter 逐字
+   往返」契约。
+4. `netio_fd_wait_readable_wakes`（:197）/`busy_rejects_second`（:197/
+   :289/:294）：前者把时长 1500ms 当绝对 deadline 传（→立刻 ETIMEDOUT）；
+   后者在 OS 线程路径断言 EBUSY——「one waiter per fd」契约只在协程/
+   reactor 路径强制（fd_wait_os 是纯 poll 不占 slot），且 task 存的是
+   结果码不是字节数（期望 2 恒败）。改：绝对 deadline + 第二协程探针 +
+   期望 COGO_OK；契约边界（协程路径强制）写进注释。
+
+**新基线（本机 clang，2026-12-10）**：unit asan 66/781、tsan 66/781、
+trace 70/829（全绿，全输出 grep FAIL 复核）；integ mixed_soak 3×4/0/162 绿。
+判定纪律：任何回归结论必须全输出 `grep FAIL`，禁止只看 RESULT/tail。
+
+**盒上终态（m14d 收口，x64 MSVC /O2）**：unit_chan 18/0/213、unit_timer
+8/0/277、unit_netio 10/0/81；**integ 4/0/162 三连绿（161/162 抖动 = SOAK_N
+环境差异）——mixed_soak 在 IOCP 上复测通过，「Windows 分叉」票据关闭**。
+
+**Windows 侧修复（盒上 unit_netio 10/3/81 → 10/0/81）**：
+
+1. `netio_win.c fd_wait_os`：COGO_EV_* 数值 = **Linux** poll 位（netio.h
+   契约注释），而 Winsock 复用 0x0001=POLLERR、0x0004=POLLNVAL——把 cogo 位
+   直接喂 WSAPoll → 输入事件非法 → WSAEINVAL → OS 线程路径每个 event 等待
+   必返 COGO_ERROR（:232 deadline_times_out a=1、:326/:329 writable_and_for
+   同签名）。修：`ev_to_poll`（READ→POLLRDNORM、WRITE→POLLWRNORM）+
+   `ev_from_poll`（HUP 归入 READ-EOF、ERR/NVAL→ERROR）双向映射，与 POSIX
+   netio.c 的 `ev_to_epoll` 对称。getter 同款折叠一并修（round-trip 契约
+   镜像 netio.c）。
+2. testlib `T_CHECK_EQ/T_CHECK_NE` 带值打印（失败行附 `(a=..., b=...)`）。
+
+**testlib 宏多次求值地雷（m14d 最重教训，Windows 堆损坏 0xC0000374）**：
+sync7 给 T_CHECK_EQ 加值打印时把宏参数求值从 1 次变成 3 次（比较 + a 值 +
+b 值）——`T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK)` 这类**带副作用参数**
+变成 destroy 调 3 次：第 2 次 lock 已 free 的 chan = UAF，MSVC 下 double-
+free → STATUS_HEAP_CORRUPTION，integ_pipeline_stages 无输出死透（缓冲丢失
++静默退出码 116），4+ 连挂且**盒上不是 git 仓库、`git stash` 静默失败**
+（fatal 被过滤）导致第一轮「原版也死」假象。定谳链：真原版 tar（git
+archive 5e24ff2）盒上绿 → 旧 chan+新 timer/internal 绿 → 逐文件恢复后
+**本地 valgrind 抓到**（destroy :324 lock 读已 free 块；asan 没抓到是因为
+/tmp/u_integ 是 sync7 前的陈旧二进制）。修：宏改 do-while 单次求值（与
+T_REQUIRE_EQ 同款）。**两条纪律落锁**：①测试宏参数必须单次求值，凡
+T_CHECK_EQ/NE 里放函数调用先问副作用；②「asan 绿」必须确认二进制是当前
+源码编的（陈旧二进制会把真 UAF 洗白），工作树批量变更后全链路重编再下
+回归结论。

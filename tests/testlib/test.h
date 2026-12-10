@@ -30,6 +30,7 @@ typedef struct {
     int         failed_cases;
     long        checks;
     long        failed_checks;
+    long        failed_at_case_start; /* failed_checks when the case began */
     const char *cur_case;
     jmp_buf     cur_jmp;
     int         aborted; /* last REQUIRE aborted current case */
@@ -42,6 +43,8 @@ void cogo_t_case_begin(const char *name);
 /* returns 0 if the case should continue, 1 if it was aborted */
 int  cogo_t_case_end(void);
 void cogo_t_check(int cond, const char *expr, const char *file, int line);
+void cogo_t_check_eq(int cond, const char *expr, long long av, long long bv,
+                     const char *file, int line);
 void cogo_t_require_fail(const char *expr, const char *file, int line);
 
 #define T_TEST(name)                                                          \
@@ -50,9 +53,19 @@ void cogo_t_require_fail(const char *expr, const char *file, int line);
 #define T_CHECK(cond)                                                         \
     cogo_t_check(!!(cond), #cond, __FILE__, __LINE__)
 #define T_CHECK_EQ(a, b)                                                      \
-    cogo_t_check((long long)(a) == (long long)(b), #a " == " #b, __FILE__, __LINE__)
+    do {                                                                      \
+        long long cogo_t_a_ = (long long)(a);                                 \
+        long long cogo_t_b_ = (long long)(b);                                 \
+        cogo_t_check_eq(cogo_t_a_ == cogo_t_b_, #a " == " #b, cogo_t_a_,      \
+                        cogo_t_b_, __FILE__, __LINE__);                       \
+    } while (0)
 #define T_CHECK_NE(a, b)                                                      \
-    cogo_t_check((long long)(a) != (long long)(b), #a " != " #b, __FILE__, __LINE__)
+    do {                                                                      \
+        long long cogo_t_a_ = (long long)(a);                                 \
+        long long cogo_t_b_ = (long long)(b);                                 \
+        cogo_t_check_eq(cogo_t_a_ != cogo_t_b_, #a " != " #b, cogo_t_a_,      \
+                        cogo_t_b_, __FILE__, __LINE__);                       \
+    } while (0)
 #define T_CHECK_STREQ(a, b)                                                   \
     cogo_t_check(strcmp((a), (b)) == 0, #a " == " #b " (str)", __FILE__, __LINE__)
 #define T_CHECK_NEAR(a, b, tol)                                               \

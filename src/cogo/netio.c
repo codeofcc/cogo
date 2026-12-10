@@ -421,7 +421,7 @@ COGO_EXPORT cogo_us cogo_fd_get_recv_timeout(int fd) {
         return COGO_NO_DEADLINE;
     }
     pthread_mutex_lock(&s_fdmu);
-    cogo_us v = fd_timeout_get(&s_fd[fd], 0);
+    cogo_us v = s_fd[fd].recv_to_us; /* round-trip: 0 stays 0 (header doc) */
     pthread_mutex_unlock(&s_fdmu);
     return v;
 }

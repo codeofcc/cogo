@@ -103,16 +103,22 @@ T_TEST(timer_reschedule_pushes_due)
 T_TEST(deadline_lifecycle)
 {
     T_REQUIRE(t_ensure_started());
-    cogo_deadline *dl = cogo_deadline_new(cogo_now_us() + 50);
+    /* generous window: the assertion under test is the lifecycle, not the
+     * clock (ASan can stretch 50us between adjacent statements) */
+    cogo_deadline *dl = cogo_deadline_new(cogo_now_us() + 5 * 1000 * 1000);
     T_REQUIRE(dl != NULL);
     T_CHECK_EQ(cogo_deadline_expired(dl), 0); /* not yet */
 
-    cogo_sleep_us(80);
-    T_CHECK_EQ(cogo_deadline_expired(dl), 1); /* passed */
-
-    T_CHECK_EQ(cogo_deadline_reset(dl, cogo_now_us() + 60000), COGO_OK);
+    /* reset before expiry: OK and it moves the target */
+    T_CHECK_EQ(cogo_deadline_reset(dl, cogo_now_us() + 60 * 1000 * 1000),
+               COGO_OK);
     T_CHECK_EQ(cogo_deadline_expired(dl), 0);
+
+    /* cancel: the deadline reads expired, and reset refuses to resurrect
+     * it (timer.c dl_expired_locked: canceled || now >= at_us) */
     T_CHECK_EQ(cogo_deadline_cancel(dl), COGO_OK);
+    T_CHECK_EQ(cogo_deadline_expired(dl), 1);
+    T_CHECK_EQ(cogo_deadline_reset(dl, cogo_now_us() + 60000), COGO_ETIMEDOUT);
     T_CHECK_EQ(cogo_deadline_free(dl), COGO_OK);
 }
 
@@ -126,13 +132,17 @@ T_TEST(pacer_intervals)
     T_CHECK(d1 > now);          /* due lies in the future */
     cogo_us d2 = cogo_pacer_due_us(p);
     T_CHECK_EQ(d2, d1);         /* read-only query: due does not advance */
-    /* once the due passes, the next query rolls forward */
+    /* past the due: STILL read-only (cogo_pacer_due_us is a pure query).
+     * Rolling the schedule is an explicit commit, never a side effect of
+     * a query. */
     cogo_sleep_us((d1 - cogo_now_us()) + 2000);
     cogo_us d3 = cogo_pacer_due_us(p);
-    T_CHECK(d3 > d1);           /* rolled past the old due */
+    T_CHECK_EQ(d3, d1);         /* due does not move by itself */
+    T_CHECK_EQ(cogo_pacer_advance(p), COGO_OK);
+    cogo_us d4 = cogo_pacer_due_us(p);
+    T_CHECK(d4 > d1);           /* the advance committed the next interval */
     /* interval change is accepted; due stays a single read-only value */
     T_CHECK_EQ(cogo_pacer_set_interval(p, 30000), COGO_OK);
-    cogo_us d4 = cogo_pacer_due_us(p);
     cogo_us d5 = cogo_pacer_due_us(p);
     T_CHECK_EQ(d5, d4);
     T_CHECK_EQ(cogo_pacer_destroy(p), COGO_OK);

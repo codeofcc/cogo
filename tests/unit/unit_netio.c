@@ -171,7 +171,8 @@ T_TEST(netio_register_unregister_roundtrip)
 static cogo_result t_wait_readable_task(void *ctx)
 {
     (void)ctx;
-    cogo_result r = cogo_fd_wait_readable(g_sv[0], 1500 * 1000);
+    /* fd_wait takes an ABSOLUTE deadline (netio.h) */
+    cogo_result r = cogo_fd_wait_readable(g_sv[0], cogo_now_us() + 1500 * 1000);
     atomic_store(&g_ret, (long)r);
     if (r == COGO_OK) {
         char buf[8];
@@ -267,7 +268,21 @@ T_TEST(netio_fd_wait_cancel_wakes_waiter)
 }
 
 /* busy branch: a second coroutine waiting on the same fd gets COGO_EBUSY
- * on purpose (netio.c:613; netio.h "one waiter per fd") */
+ * on purpose (netio.c:613; netio.h "one waiter per fd"). The contract is
+ * enforced on the coroutine/reactor path, so the probe must run as a
+ * coroutine — an OS-thread wait is a plain poll and does not take a slot. */
+static atomic_long g_ret2;
+static atomic_int  g_flag2;
+
+static cogo_result t_wait_busy_probe(void *ctx)
+{
+    (void)ctx;
+    cogo_result r = cogo_fd_wait_readable(g_sv[0], cogo_now_us() + 10 * 1000);
+    atomic_store(&g_ret2, (long)r);
+    atomic_store(&g_flag2, 1);
+    return COGO_OK;
+}
+
 static cogo_result t_wait_busy_task(void *ctx)
 {
     (void)ctx;
@@ -283,15 +298,18 @@ T_TEST(netio_fd_wait_busy_rejects_second)
     T_REQUIRE(t_managed_pair(g_sv));
     atomic_store(&g_flag, 0);
     atomic_store(&g_ret, 0);
+    atomic_store(&g_flag2, 0);
+    atomic_store(&g_ret2, 0);
     T_REQUIRE(cogo_go(t_wait_busy_task, NULL) != (cogo_id)0);
     cogo_sleep_us(50000); /* first waiter parked */
-    T_CHECK_EQ(cogo_fd_wait_readable(g_sv[0], cogo_now_us() + 10 * 1000),
-               COGO_EBUSY);
+    T_REQUIRE(cogo_go(t_wait_busy_probe, NULL) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&g_flag2));
+    T_CHECK_EQ((cogo_result)atomic_load(&g_ret2), COGO_EBUSY);
     const char *msg = "go";
     T_CHECK_EQ(cogo_net_write(g_sv[1], msg, 2), 2);
     T_REQUIRE(t_wait_flag(&g_flag));
     T_REQUIRE(t_wait_idle());
-    T_CHECK_EQ(atomic_load(&g_ret), 2); /* first waiter delivered */
+    T_CHECK_EQ((cogo_result)atomic_load(&g_ret), COGO_OK); /* first waiter woke */
     T_CHECK_EQ(cogo_fd_on_close(g_sv[0]), COGO_OK);
     T_CHECK_EQ(cogo_fd_on_close(g_sv[1]), COGO_OK);
     x_close(g_sv[0]); x_close(g_sv[1]);
