@@ -707,3 +707,23 @@ fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm—�
   2s 超时内必中）——不动公开 one-shot 契约（定版，场景 12/13 锁定）；
   库侧 zero diff。修复后：MSVC x64 20 连绿（原 12 跑 1 挂）、Linux
   O2×2 + TSan 0 warnings、0.12 ARM64 绿。
+
+## 2026-12-10 — m14d 定版（074189c 已推）：chan deadline 实装 + testlib 补洞 + Windows netio 修复 ✅
+- **chan 四 deadline API 实装**（push_until/for、pop_until/for，仅协程路径；
+  OS 线程保持 EUNSUPPORTED 锁 sync.h）：cogo_timer_arm_wake + park 顶循环
+  墙钟复查 + 恢复分类 granted>closed>canceled>deadline（各出口先 cancel）。
+  timer 语义：expired 后 reset=ETIMEDOUT 不复活。
+- **netio getter round-trip 契约**：get 逐字返回存储值（0 留 0）；内部
+  fd_timeout_get 折叠保留给 wait 路径；netio_win.c 镜像。
+- **netio_win fd_wait_os 事件位映射**：COGO_EV_*=Linux poll 位，Winsock
+  0x0001=POLLERR/0x0004=POLLNVAL → 直喂 WSAPoll=WSAEINVAL（OS 路径等待恒
+  COGO_ERROR）；修=ev_to_poll/ev_from_poll 双向映射。
+- **testlib**：T_CHECK 败计入 failed_cases（-> CHECKS FAILED）；T_CHECK_EQ/NE
+  带值打印。**教训（最重）**：值打印首版把宏参数求值变 3 次，
+  `T_CHECK_EQ(cogo_chan_destroy(ch), OK)` 变 destroy×3 → UAF，MSVC 下
+  0xC0000374 堆损坏、integ_pipeline 无输出死透；修=do-while 单求值。asan 没
+  抓到是因 /tmp 旧二进制（testlib 变更前所编）——testlib/头变更后必须全链路
+  重编再下回归结论。
+- **基线**：本地 asan 66/781、tsan 66/781、trace 70/829；integ 4/0/162 ×3；
+  盒 x64 MSVC：unit 18/213、8/277、10/81，integ 4/0/162 ×3（mixed_soak IOCP
+  绿，「Windows 分叉」票据关闭）。台账详情 = tests/unit/README.md m14d 段。
