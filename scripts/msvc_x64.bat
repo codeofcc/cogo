@@ -19,29 +19,41 @@ if errorlevel 1 (
 
 cd /d "%~dp0.."
 
-rem smoke_netio pulls in the IOCP backend (m13) and winsock
+rem unit_* tests live in tests\unit\ and link the shared testlib main
+set TESTDIR=tests
+set TESTLIB_SRC=
+set TESTLIB_OBJ=
+set EXTRA_INC=
+if exist "tests\unit\%TEST%.c" set TESTDIR=tests\unit
+if exist "tests\unit\%TEST%.c" set TESTLIB_SRC=tests\testlib\test_main.c
+if exist "tests\unit\%TEST%.c" set TESTLIB_OBJ=test_main.obj
+if exist "tests\unit\%TEST%.c" set EXTRA_INC=/Itests\testlib
+
+rem the netio tests pull in the IOCP backend (m13) and winsock
 set NETIO_SRC=
 set NETIO_OBJ=
 set NETIO_LIB=
-if "%TEST%"=="smoke_netio" (
-    rem cl /c drops .obj next to the invocation dir, not beside the .c
-    set NETIO_SRC=src\cogo\netio_win.c
-    set NETIO_OBJ=netio_win.obj
-    set NETIO_LIB=ws2_32.lib
-)
+if "%TEST%"=="smoke_netio" set NETIO_SRC=src\cogo\netio_win.c
+if "%TEST%"=="smoke_netio" set NETIO_OBJ=netio_win.obj
+if "%TEST%"=="smoke_netio" set NETIO_LIB=ws2_32.lib
+if "%TEST%"=="unit_netio" set NETIO_SRC=src\cogo\netio_win.c
+if "%TEST%"=="unit_netio" set NETIO_OBJ=netio_win.obj
+if "%TEST%"=="unit_netio" set NETIO_LIB=ws2_32.lib
 
 cl /nologo /std:c11 /experimental:c11atomics /O2 /W3 ^
-   /D_WIN32_WINNT=0x0601 /D_CRT_SECURE_NO_WARNINGS ^
+   /D_WIN32_WINNT=0x0601 /D_CRT_SECURE_NO_WARNINGS %EXTRA_INC% ^
    /Iinclude /Isrc /Isrc\cogo /c ^
-   tests\%TEST%.c src\cogo\context.c src\cogo\scheduler.c src\cogo\sync.c ^
-   src\cogo\chan.c src\cogo\spsc.c src\cogo\timer.c %NETIO_SRC% || exit /b 1
+   %TESTDIR%\%TEST%.c %TESTLIB_SRC% src\cogo\context.c src\cogo\scheduler.c ^
+   src\cogo\sync.c src\cogo\chan.c src\cogo\spsc.c src\cogo\timer.c ^
+   %NETIO_SRC% || exit /b 1
 
 %MINGW%\bin\as.exe --64 -o make.obj src\cogo\asm\make_x86_64_ms_pe_clang_gas.S || exit /b 1
 %MINGW%\bin\as.exe --64 -o jump.obj src\cogo\asm\jump_x86_64_ms_pe_clang_gas.S || exit /b 1
 
 link /nologo /OUT:%TEST%_msvc.exe /SUBSYSTEM:CONSOLE ^
-     %TEST%.obj context.obj scheduler.obj sync.obj chan.obj spsc.obj ^
-     timer.obj %NETIO_OBJ% make.obj jump.obj kernel32.lib winmm.lib %NETIO_LIB% || exit /b 1
+     %TEST%.obj %TESTLIB_OBJ% context.obj scheduler.obj sync.obj chan.obj ^
+     spsc.obj timer.obj %NETIO_OBJ% make.obj jump.obj kernel32.lib winmm.lib ^
+     %NETIO_LIB% || exit /b 1
 
 echo msvc_x64: built %TEST%_msvc.exe
 exit /b 0

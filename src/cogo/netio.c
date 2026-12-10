@@ -451,6 +451,17 @@ static void waiter_finish_locked(int fd, int fired, int ev, int canceled) {
     if (!w) {
         return;
     }
+    /* Stale-fire guard: the epoll mask still holds the PREVIOUS waiter's
+     * interest until the new waiter's EPOLL_CTL_MOD lands, so an event for
+     * the old interest can arrive here and hit the new slot. Delivering it
+     * would wake the waiter with a bogus "ready" (e.g. READ-ready before
+     * any data arrived -> caller reads EAGAIN and drops the connection).
+     * Drop events that match neither the requested interest nor the
+     * always-reported error conditions; level-triggered epoll re-reports,
+     * and the waiter's own MOD brings the mask in line right after. */
+    if (fired && (ev & (w->events | COGO_EV_ERROR | COGO_EV_HUP)) == 0) {
+        return;
+    }
     w->fired = fired;
     w->events_out = ev;
     w->canceled = canceled;
@@ -605,6 +616,7 @@ COGO_EXPORT cogo_result cogo_fd_wait(int fd, int events, cogo_us deadline_us,
     fd_waiter w;
     memset(&w, 0, sizeof(w));
     w.tok = cogo_self_token();
+    w.events = events; /* consumed by the stale-fire guard in finish */
 
     /* Arm: claim the fd's single waiter slot, then make epoll watch. */
     pthread_mutex_lock(&s_fdmu);
@@ -676,6 +688,8 @@ COGO_EXPORT cogo_result cogo_fd_wait_for(int fd, int events, cogo_us dur_us,
                                               : cogo_now_us() + dur_us;
     return cogo_fd_wait(fd, events, dl, events_out);
 }
+
+
 
 COGO_EXPORT cogo_result cogo_fd_wait_readable(int fd, cogo_us deadline_us) {
     int ev = 0;
@@ -1113,6 +1127,13 @@ COGO_EXPORT ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
  * unapplied on Android (table slots NULL) and the calls go straight to
  * bionic. glibc resolves the aliases weakly; when absent (musl etc.) the
  * table stays NULL there too. */
+/* Hooked via the weak-extern __new_fclose alias. Gated: coverage/profile
+ * runtimes (and musl, where the alias is unresolved) call fclose from a
+ * pre-init constructor - before this TU's state exists - so those builds
+ * compile the wrapper out with -DCOGO_ENABLE_LIBC_HOOK=0 and reach real
+ * libc directly. The hook table's `if (__new_fclose)` check already
+ * tolerates the slot being NULL. */
+#if COGO_ENABLE_LIBC_HOOK
 COGO_EXPORT int fclose(FILE *fp) {
     if (atomic_load(&s_installed)) {
         /* glibc declares fp nonnull; fclose(NULL) is UB there too. */
@@ -1123,6 +1144,7 @@ COGO_EXPORT int fclose(FILE *fp) {
     }
     return __new_fclose(fp);
 }
+#endif /* COGO_ENABLE_LIBC_HOOK */
 
 /* DNS: the resolver cannot be parked on the reactor (no fd), and glibc's
  * resolver is not re-entrant. libgo's answer is a process-wide CoMutex

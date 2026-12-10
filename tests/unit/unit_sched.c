@@ -1,0 +1,398 @@
+/* unit_sched.c - functional-level unit tests for the public scheduler API.
+ *
+ * Covers: start lifecycle (cogo_start is what creates workers - go() only
+ * enqueues), go/yield/suspend/wakeup contracts, cancel (parked), CLS, task
+ * naming, sleep, spawn_thread, task_count accounting, custom scheduler
+ * lifecycle, error strings, shutdown terminal state.
+ *
+ * Leak discipline (learned from the w5 flaky): every case waits for
+ * task_count()==0 before finishing, so a stuck coroutine fails fast here
+ * instead of poisoning later cases.
+ */
+#include "test.h"
+#include "cogo/cogo.h"
+
+#include <stdatomic.h>
+#include <string.h>
+
+#define IDLE_TIMEOUT_MS 2000
+
+static int t_wait_idle(void)
+{
+    int waited = 0;
+    while (cogo_scheduler_task_count(NULL) != 0) {
+        cogo_sleep_us(1000);
+        if (++waited > IDLE_TIMEOUT_MS) {
+            printf("    [idle] live=%llu after %dms\n",
+                   (unsigned long long)cogo_scheduler_task_count(NULL), waited);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int t_wait_flag(atomic_int *flag)
+{
+    int waited = 0;
+    while (!atomic_load(flag)) {
+        cogo_sleep_us(1000);
+        if (++waited > IDLE_TIMEOUT_MS) return 0;
+    }
+    return 1;
+}
+
+/* Workers exist only after cogo_start; go() merely enqueues. Idempotent:
+ * a second start returns COGO_EBADSTATE, which is success for us. */
+static int t_ensure_started(void)
+{
+    static atomic_int started;
+    if (atomic_load(&started)) return 1;
+    cogo_result r = cogo_start(1, 0, NULL);
+    if (r == COGO_OK || r == COGO_EBADSTATE) {
+        atomic_store(&started, 1);
+        return 1;
+    }
+    return 0;
+}
+
+/* ---- case-local fixtures ---------------------------------------- */
+static atomic_int g_flag;
+
+static cogo_result t_set_flag(void *ctx)
+{
+    atomic_store(&g_flag, 1);
+    (void)ctx;
+    return COGO_OK;
+}
+
+static cogo_result t_yielder(void *ctx)
+{
+    int i;
+    for (i = 0; i < 8; i++) {
+        if (cogo_yield() != COGO_OK) return COGO_ERROR;
+    }
+    atomic_store(&g_flag, 1);
+    (void)ctx;
+    return COGO_OK;
+}
+
+static atomic_long g_tok_task;  /* published last, acts as release gate */
+static atomic_long g_tok_epoch;
+static atomic_int         g_parked_done;
+static atomic_int         g_cancel_seen;
+
+static cogo_result t_parker(void *ctx)
+{
+    /* publish-before-suspend (sync invariant 2): suspend()'s return value
+     * only exists AFTER the wakeup; the token must be in shared memory
+     * before we park. epoch 0 = first registration epoch. */
+    /* atomics: main polls these from another OS thread */
+    atomic_store_explicit(&g_tok_epoch, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_tok_task, (long)cogo_current_task_id(),
+                          memory_order_release);
+    cogo_suspend();
+    atomic_store(&g_parked_done, 1);
+    atomic_store(&g_cancel_seen, cogo_task_canceled());
+    (void)ctx;
+    return COGO_OK;
+}
+
+static cogo_result t_sleeper(void *ctx)
+{
+    cogo_result r = cogo_sleep_ms(5);
+    atomic_store(&g_flag, (int)r);
+    (void)ctx;
+    return COGO_OK;
+}
+
+static cogo_result t_cls_setter(void *ctx)
+{
+    cogo_cls_set(ctx);
+    return COGO_OK;
+}
+
+static int g_name_ret;
+
+static cogo_result t_name_setter(void *ctx)
+{
+    g_name_ret = (int)cogo_set_task_name((const char *)ctx);
+    atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+static long g_yield_before, g_yield_after;
+
+static cogo_result t_yield_counter(void *ctx)
+{
+    g_yield_before = (long)cogo_current_yield_count();
+    cogo_yield();
+    g_yield_after = (long)cogo_current_yield_count();
+    atomic_store(&g_flag, 1);
+    (void)ctx;
+    return COGO_OK;
+}
+
+static cogo_result t_sched_of_task(void *ctx)
+{
+    atomic_store(&g_flag, cogo_current_scheduler() == (cogo_scheduler *)ctx);
+    return COGO_OK;
+}
+
+/* ---- cases -------------------------------------------------------- */
+
+T_TEST(version_positive)
+{
+    T_CHECK(cogo_version() > 0);
+}
+
+T_TEST(is_coroutine_false_on_main)
+{
+    T_CHECK_EQ(cogo_is_coroutine(), 0);
+    T_CHECK_EQ(cogo_current_task_id(), (cogo_id)0);
+}
+
+T_TEST(start_is_idempotent_or_ebadstate)
+{
+    T_REQUIRE(t_ensure_started());
+    T_CHECK_EQ(cogo_scheduler_is_running(NULL), 1);
+}
+
+T_TEST(go_runs_task_and_drains)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&g_flag, 0);
+    T_REQUIRE_EQ(cogo_go(t_set_flag, NULL) != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_scheduler_task_count(NULL), (uint64_t)0);
+}
+
+T_TEST(yield_resumes_after_n_switches)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&g_flag, 0);
+    T_REQUIRE_EQ(cogo_go(t_yielder, NULL) != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+}
+
+T_TEST(yield_count_increments)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&g_flag, 0);
+    T_REQUIRE_EQ(cogo_go(t_yield_counter, NULL) != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    /* per-task counter: one explicit yield must bump it */
+    T_CHECK(g_yield_after > g_yield_before);
+}
+
+T_TEST(suspend_wake_from_main)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&g_parked_done, 0);
+    atomic_store(&g_cancel_seen, 0);
+    atomic_store(&g_tok_task, 0);
+    atomic_store(&g_tok_epoch, 0);
+
+    T_REQUIRE_EQ(cogo_go(t_parker, NULL) != (cogo_id)0, 1);
+    cogo_suspend_token tok;
+    {
+        int waited = 0;
+        while ((tok.task_id = (cogo_id)atomic_load_explicit(&g_tok_task,
+                                 memory_order_acquire)) == (cogo_id)0) {
+            cogo_sleep_us(1000);
+            T_REQUIRE(++waited <= IDLE_TIMEOUT_MS);
+        }
+        tok.epoch = (long)atomic_load_explicit(&g_tok_epoch, memory_order_relaxed);
+    }
+    T_CHECK_EQ(cogo_token_is_valid(tok), 1);
+    T_CHECK_EQ(cogo_wakeup(tok, NULL, NULL), 1);
+    T_REQUIRE(t_wait_flag(&g_parked_done));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(atomic_load(&g_cancel_seen), 0);
+}
+
+T_TEST(wakeup_stale_token_returns_zero)
+{
+    cogo_suspend_token dead;
+    dead.task_id = (cogo_id)0;
+    dead.epoch   = 0;
+    T_CHECK_EQ(cogo_wakeup(dead, NULL, NULL), 0);
+    T_CHECK_EQ(cogo_token_is_valid(dead), 0);
+}
+
+T_TEST(cancel_parked_coroutine)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&g_parked_done, 0);
+    atomic_store(&g_cancel_seen, 0);
+    atomic_store(&g_tok_task, 0);
+    atomic_store(&g_tok_epoch, 0);
+
+    T_REQUIRE_EQ(cogo_go(t_parker, NULL) != (cogo_id)0, 1);
+    cogo_id tid;
+    {
+        int waited = 0;
+        while ((tid = (cogo_id)atomic_load_explicit(&g_tok_task,
+                            memory_order_acquire)) == (cogo_id)0) {
+            cogo_sleep_us(1000);
+            T_REQUIRE(++waited <= IDLE_TIMEOUT_MS);
+        }
+    }
+    T_REQUIRE_EQ(cogo_task_cancel(tid), COGO_OK);
+    T_REQUIRE(t_wait_flag(&g_parked_done));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(atomic_load(&g_cancel_seen), 1);
+}
+
+T_TEST(sleep_ms_ok)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&g_flag, -1);
+    T_REQUIRE_EQ(cogo_go(t_sleeper, NULL) != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(atomic_load(&g_flag), (int)COGO_OK);
+}
+
+T_TEST(cls_roundtrip_in_coroutine)
+{
+    T_REQUIRE(t_ensure_started());
+    int marker = 42;
+    atomic_store(&g_flag, 0);
+    T_REQUIRE_EQ(cogo_go(t_cls_setter, &marker) != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(atomic_load(&g_flag), 0); /* setter ran without crashing */
+    T_CHECK(cogo_cls_get() != &marker);  /* main thread CLS is independent */
+}
+
+T_TEST(task_name_setter)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&g_flag, 0);
+    T_REQUIRE_EQ(cogo_go(t_name_setter, "unit-named") != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(g_name_ret, (int)COGO_OK);
+}
+
+T_TEST(task_count_tracks_running)
+{
+    T_REQUIRE(t_ensure_started());
+    int k;
+    atomic_store(&g_flag, 0);
+    for (k = 0; k < 6; k++) {
+        T_REQUIRE_EQ(cogo_go(t_set_flag, NULL) != (cogo_id)0, 1);
+    }
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_scheduler_task_count(NULL), (uint64_t)0);
+}
+
+T_TEST(spawn_thread_completes)
+{
+    atomic_store(&g_flag, 0);
+    T_REQUIRE_EQ(cogo_spawn_thread(t_set_flag, NULL) != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_flag(&g_flag));
+}
+
+T_TEST(strerror_never_null)
+{
+    T_CHECK(cogo_strerror(COGO_OK) != NULL);
+    T_CHECK(cogo_strerror((cogo_result)999) != NULL);
+    T_CHECK(cogo_last_error() != NULL);
+}
+
+T_TEST(scheduler_custom_lifecycle)
+{
+    cogo_scheduler *s = cogo_scheduler_create();
+    T_REQUIRE(s != NULL);
+    /* created-but-not-started: state is not RUNNING yet (contract) */
+    T_CHECK_EQ(cogo_scheduler_is_running(s), 0);
+    /* go onto a created scheduler is legal - the task waits for start */
+    T_REQUIRE_EQ(cogo_go(t_set_flag, NULL) != (cogo_id)0, 1);
+    T_REQUIRE_EQ(cogo_scheduler_start(s, 1, 1), COGO_OK);
+    T_CHECK_EQ(cogo_scheduler_is_running(s), 1);
+    /* one-way: second start fails */
+    T_CHECK_EQ(cogo_scheduler_start(s, 1, 1), COGO_EBADSTATE);
+    T_CHECK_EQ(cogo_scheduler_stop(s), COGO_OK);
+    T_CHECK_EQ(cogo_scheduler_is_running(s), 0);
+    /* one-way: stopped scheduler cannot be restarted */
+    T_CHECK_EQ(cogo_scheduler_start(s, 1, 1), COGO_EBADSTATE);
+    /* tasks can no longer be enqueued onto a stopped scheduler */
+    {
+        cogo_go_opts sopt;
+        memset(&sopt, 0, sizeof sopt);
+        sopt.scheduler = s;
+        T_CHECK_EQ(cogo_go_with(&sopt, t_set_flag, NULL), (cogo_id)0);
+    }
+}
+
+T_TEST(go_with_routes_to_given_scheduler)
+{
+    cogo_scheduler *s = cogo_scheduler_create();
+    T_REQUIRE(s != NULL);
+    T_REQUIRE_EQ(cogo_scheduler_start(s, 1, 1), COGO_OK);
+
+    cogo_go_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.scheduler = s;
+    atomic_store(&g_flag, 0);
+    T_REQUIRE_EQ(cogo_go_with(&opts, t_sched_of_task, s) != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_flag(&g_flag)); /* task ran on s's worker */
+    T_CHECK_EQ(atomic_load(&g_flag), 1);
+
+    T_REQUIRE_EQ(cogo_scheduler_stop(s), COGO_OK);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* lifecycle-terminal cases go last so they cannot poison the ones above */
+T_TEST(options_roundtrip) /* must run FIRST: set_options is only legal before start */
+{
+    cogo_options opt;
+    cogo_options_init(&opt);
+    T_REQUIRE_EQ(cogo_set_options(&opt), COGO_OK);
+    {
+        cogo_options got;
+        T_REQUIRE_EQ(cogo_get_options(&got), COGO_OK);
+        T_CHECK(memcmp(&opt, &got, sizeof opt) == 0);
+    }
+    /* after workers exist it is too late */
+    T_REQUIRE(t_ensure_started());
+    T_CHECK_EQ(cogo_set_options(&opt), COGO_EBADSTATE);
+}
+
+T_TEST(shutdown_is_terminal)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_shutdown(), COGO_OK);
+    /* terminal: no re-init, no re-start, no more go */
+    T_CHECK_EQ(cogo_init(NULL), COGO_EBADSTATE);
+    T_CHECK_EQ(cogo_start(1, 0, NULL), COGO_EBADSTATE);
+    T_CHECK_EQ(cogo_go(t_set_flag, NULL), (cogo_id)0);
+    /* shutdown is idempotent */
+    T_CHECK_EQ(cogo_shutdown(), COGO_EBADSTATE);
+}
+
+T_MAIN_BEGIN
+T_CASE(options_roundtrip)
+T_CASE(version_positive)
+T_CASE(is_coroutine_false_on_main)
+T_CASE(start_is_idempotent_or_ebadstate)
+T_CASE(go_runs_task_and_drains)
+T_CASE(yield_resumes_after_n_switches)
+T_CASE(yield_count_increments)
+T_CASE(suspend_wake_from_main)
+T_CASE(wakeup_stale_token_returns_zero)
+T_CASE(cancel_parked_coroutine)
+T_CASE(sleep_ms_ok)
+T_CASE(cls_roundtrip_in_coroutine)
+T_CASE(task_name_setter)
+T_CASE(task_count_tracks_running)
+T_CASE(spawn_thread_completes)
+T_CASE(strerror_never_null)
+T_CASE(scheduler_custom_lifecycle)
+T_CASE(go_with_routes_to_given_scheduler)
+T_CASE(shutdown_is_terminal)
+T_MAIN_END

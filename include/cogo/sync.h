@@ -51,7 +51,9 @@ COGO_STATIC_ASSERT(sizeof(cogo_once) == 8, "cogo_once blob size is ABI");
  * (that is what COGO_MUTEX_INIT and file-scope statics give you), so these
  * exist mainly so a caller can check for failure and so a non-zero-initialized
  * object can be reset. Calling them on a mutex that is currently held or on a
- * condvar with waiters returns COGO_EBADSTATE. */
+ * condvar with waiters returns COGO_EBADSTATE. Storage MUST be zeroed
+ * before init: the blob doubles as a lazy-impl pointer, so uninitialized
+ * stack garbage reads as a bogus impl and is dereferenced. */
 COGO_EXPORT cogo_result cogo_mutex_init(cogo_mutex *m);
 COGO_EXPORT cogo_result cogo_cond_init(cogo_cond *c);
 COGO_EXPORT cogo_result cogo_waitgroup_init(cogo_waitgroup *wg);

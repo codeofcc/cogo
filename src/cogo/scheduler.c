@@ -1215,3 +1215,10 @@ const char *cogo_last_error(void)
 {
     return tls_err[0] ? tls_err : "no error";
 }
+
+/* ---- white-box path probes (test builds only, see cogo/trace.h) ---- */
+#if COGO_TEST_TRACE
+#include "cogo/trace.h"
+unsigned long cogo_tp[COGO_TP_MAX];
+#endif
+

@@ -1,0 +1,446 @@
+/* unit_sync.c - functional-level unit tests for sync primitives:
+ * mutex, cond, waitgroup, once, rwmutex (sync.h).
+ *
+ * Contracts locked here:
+ *   mutex_lock from a coroutine suspends instead of spinning the worker;
+ *   cond notify_one wakes exactly one parked waiter;
+ *   wg waits until every cogo_waitgroup_go task finishes;
+ *   once_run runs the body exactly once.
+ */
+#include "test.h"
+#include "cogo/cogo.h"
+#include "cogo/sync.h"
+
+#include <stdatomic.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOGDI
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
+#define IDLE_TIMEOUT_MS 2000
+
+/* check helper usable inside coroutines (records via return, no longjmp) */
+#define T_REQUIRE_C(c) do { if (!(c)) { return COGO_ERROR; } } while (0)
+
+static atomic_int  g_flag;
+static atomic_long g_val;
+static atomic_long g_ret;
+static atomic_int  g_workers_done;
+
+static int t_wait_flag(atomic_int *flag)
+{
+    int waited = 0;
+    while (!atomic_load(flag)) {
+        cogo_sleep_us(1000);
+        if (++waited > IDLE_TIMEOUT_MS) return 0;
+    }
+    return 1;
+}
+
+static int t_wait_idle(void)
+{
+    int waited = 0;
+    while (cogo_scheduler_task_count(NULL) != 0) {
+        cogo_sleep_us(1000);
+        if (++waited > IDLE_TIMEOUT_MS) return 0;
+    }
+    return 1;
+}
+
+static int t_ensure_started(void)
+{
+    static atomic_int started;
+    if (atomic_load(&started)) return 1;
+    cogo_result r = cogo_start(1, 0, NULL);
+    if (r == COGO_OK || r == COGO_EBADSTATE) {
+        atomic_store(&started, 1);
+        return 1;
+    }
+    return 0;
+}
+
+/* ---- mutex ---------------------------------------------------------- */
+
+static cogo_mutex g_mtx;
+static atomic_int g_mtx_cs;      /* critical-section occupancy flag */
+
+static cogo_result t_mtx_hammer(void *ctx)
+{
+    (void)ctx;
+    int i;
+    for (i = 0; i < 200; i++) {
+        T_REQUIRE_C(cogo_mutex_lock(&g_mtx) == COGO_OK);
+        if (atomic_fetch_add(&g_mtx_cs, 1) != 0) {
+            atomic_store(&g_flag, 0); /* mutual exclusion violated */
+            atomic_fetch_sub(&g_mtx_cs, 1);
+            cogo_mutex_unlock(&g_mtx);
+            return COGO_ERROR;
+        }
+        cogo_yield();
+        atomic_fetch_sub(&g_mtx_cs, 1);
+        cogo_mutex_unlock(&g_mtx);
+    }
+    atomic_fetch_add(&g_workers_done, 1);
+    if (atomic_load(&g_workers_done) == 3) atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(mutex_lock_unlock_try)
+{
+    T_CHECK_EQ(cogo_mutex_init(&g_mtx), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_is_locked(&g_mtx), 0);
+    T_CHECK_EQ(cogo_mutex_try_lock(&g_mtx), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_is_locked(&g_mtx), 1);
+    T_CHECK_EQ(cogo_mutex_try_lock(&g_mtx), COGO_EBUSY); /* already held */
+    T_CHECK_EQ(cogo_mutex_unlock(&g_mtx), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_is_locked(&g_mtx), 0);
+    T_CHECK_EQ(cogo_mutex_destroy(&g_mtx), COGO_OK);
+}
+
+T_TEST(mutex_exclusion_across_coroutines)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_mutex_init(&g_mtx), COGO_OK);
+    atomic_store(&g_flag, 0);
+    atomic_store(&g_workers_done, 0);
+    atomic_store(&g_mtx_cs, 0);
+    int k;
+    for (k = 0; k < 3; k++) {
+        T_REQUIRE_EQ(cogo_go(t_mtx_hammer, NULL) != (cogo_id)0, 1);
+    }
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(atomic_load(&g_flag), 1); /* no violation recorded */
+    T_CHECK_EQ(cogo_mutex_destroy(&g_mtx), COGO_OK);
+}
+
+/* ---- cond ----------------------------------------------------------- */
+
+static cogo_cond g_cond;
+static cogo_mutex g_cmtx;
+
+static cogo_result t_cond_waiter(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_mutex_lock(&g_cmtx) == COGO_OK);
+    T_REQUIRE_C(cogo_cond_wait(&g_cond, &g_cmtx) == COGO_OK);
+    cogo_mutex_unlock(&g_cmtx);
+    atomic_fetch_add(&g_val, 1);
+    if (atomic_load(&g_val) == 2) atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(cond_notify_all_wakes_waiters)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_mutex_init(&g_cmtx), COGO_OK);
+    T_REQUIRE_EQ(cogo_cond_init(&g_cond), COGO_OK);
+    atomic_store(&g_flag, 0);
+    atomic_store(&g_val, 0);
+
+    T_REQUIRE_EQ(cogo_go(t_cond_waiter, NULL) != (cogo_id)0, 1);
+    T_REQUIRE_EQ(cogo_go(t_cond_waiter, NULL) != (cogo_id)0, 1);
+    {
+        int waited = 0;
+        while (cogo_cond_waiter_count(&g_cond) < 2) {
+            cogo_sleep_us(1000);
+            T_REQUIRE(++waited <= IDLE_TIMEOUT_MS);
+        }
+    }
+    T_CHECK_EQ(cogo_cond_notify_all(&g_cond), 2); /* both woken */
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(atomic_load(&g_val), 2);
+    T_CHECK_EQ(cogo_cond_destroy(&g_cond), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_destroy(&g_cmtx), COGO_OK);
+}
+
+static cogo_result t_cond_timeout_waiter(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_mutex_lock(&g_cmtx) == COGO_OK);
+    /* nobody ever notifies: wait_for must return ETIMEDOUT-ish, not hang */
+    cogo_result r = cogo_cond_wait_for_ms(&g_cond, &g_cmtx, 50, NULL, NULL);
+    cogo_mutex_unlock(&g_cmtx);
+    atomic_store(&g_ret, (long)r);
+    atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(cond_wait_for_times_out)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_mutex_init(&g_cmtx), COGO_OK);
+    T_REQUIRE_EQ(cogo_cond_init(&g_cond), COGO_OK);
+    atomic_store(&g_flag, 0);
+    atomic_store(&g_ret, 0);
+    T_REQUIRE_EQ(cogo_go(t_cond_timeout_waiter, NULL) != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK(atomic_load(&g_ret) != (long)COGO_OK); /* timed out, no notify */
+    T_CHECK_EQ(cogo_cond_destroy(&g_cond), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_destroy(&g_cmtx), COGO_OK);
+}
+
+/* ---- waitgroup ------------------------------------------------------ */
+
+static cogo_waitgroup g_wg;
+static atomic_int     g_wg_done;
+
+static cogo_result t_wg_task(void *ctx)
+{
+    (void)ctx;
+    cogo_yield();
+    atomic_fetch_add(&g_wg_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(wg_go_waits_for_all)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_waitgroup_init(&g_wg), COGO_OK);
+    atomic_store(&g_wg_done, 0);
+    int k;
+    for (k = 0; k < 5; k++) {
+        T_REQUIRE_EQ(cogo_waitgroup_go(&g_wg, t_wg_task, NULL), COGO_OK);
+    }
+    T_CHECK_EQ(cogo_waitgroup_wait(&g_wg), COGO_OK); /* blocks main in sched */
+    T_CHECK_EQ(atomic_load(&g_wg_done), 5);
+    /* reuse: another round of 3 */
+    for (k = 0; k < 3; k++) {
+        T_REQUIRE_EQ(cogo_waitgroup_go(&g_wg, t_wg_task, NULL), COGO_OK);
+    }
+    T_CHECK_EQ(cogo_waitgroup_wait(&g_wg), COGO_OK);
+    T_CHECK_EQ(atomic_load(&g_wg_done), 8);
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_waitgroup_destroy(&g_wg), COGO_OK);
+}
+
+/* ---- once ----------------------------------------------------------- */
+
+static cogo_once  g_once;
+static atomic_int g_once_runs;
+
+static cogo_result t_once_body(void *ctx)
+{
+    (void)ctx;
+    atomic_fetch_add(&g_once_runs, 1);
+    return COGO_OK;
+}
+
+static cogo_result t_once_task(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_once_run(&g_once, t_once_body, NULL) == COGO_OK);
+    atomic_fetch_add(&g_val, 1);
+    if (atomic_load(&g_val) == 3) atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(once_runs_exactly_once)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_once_init(&g_once), COGO_OK);
+    atomic_store(&g_flag, 0);
+    atomic_store(&g_val, 0);
+    atomic_store(&g_once_runs, 0);
+    int k;
+    for (k = 0; k < 3; k++) {
+        T_REQUIRE_EQ(cogo_go(t_once_task, NULL) != (cogo_id)0, 1);
+    }
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(atomic_load(&g_once_runs), 1); /* body ran exactly once */
+    T_CHECK_EQ(atomic_load(&g_val), 3);       /* all 3 tasks completed */
+}
+
+/* ---- rwmutex -------------------------------------------------------- */
+
+static cogo_rwmutex g_rw;
+
+static cogo_result t_rwlock_holder(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_rwmutex_rlock(&g_rw) == COGO_OK);
+    cogo_yield();
+    cogo_rwmutex_runlock(&g_rw);
+    atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(rwmutex_rlock_wlock)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_rwmutex_init(&g_rw), COGO_OK);
+    T_CHECK_EQ(cogo_rwmutex_try_rlock(&g_rw), COGO_OK);
+    T_CHECK_EQ(cogo_rwmutex_try_rlock(&g_rw), COGO_OK);  /* readers share */
+    T_CHECK_EQ(cogo_rwmutex_try_wlock(&g_rw), COGO_EBUSY);
+    T_CHECK_EQ(cogo_rwmutex_runlock(&g_rw), COGO_OK);
+    T_CHECK_EQ(cogo_rwmutex_runlock(&g_rw), COGO_OK);
+    T_CHECK_EQ(cogo_rwmutex_try_wlock(&g_rw), COGO_OK);
+    T_CHECK_EQ(cogo_rwmutex_try_rlock(&g_rw), COGO_EBUSY); /* writer excludes */
+    T_CHECK_EQ(cogo_rwmutex_wunlock(&g_rw), COGO_OK);
+
+    /* coroutine path */
+    atomic_store(&g_flag, 0);
+    T_REQUIRE_EQ(cogo_go(t_rwlock_holder, NULL) != (cogo_id)0, 1);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_rwmutex_destroy(&g_rw), COGO_OK);
+}
+
+/* ---- white-box: error paths, OS-thread contention, waiter-chain ----- */
+
+T_TEST(sync_null_args_reject)
+{
+    cogo_mutex m;
+    memset(&m, 0, sizeof m); /* sync objects must be zero-initialized */
+    T_REQUIRE_EQ(cogo_mutex_init(&m), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_lock(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_mutex_unlock(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_cond_wait(NULL, &m), COGO_EINVAL);
+    T_CHECK_EQ(cogo_mutex_destroy(&m), COGO_OK);
+}
+
+/* OS thread and coroutine contend on one mutex, both directions:
+ * co waits on an OS-held lock, then an OS thread waits on a co-held
+ * lock (cv_wait) and is released by the coroutine's unlock (cv_signal). */
+static cogo_mutex g_wb_mu;
+static atomic_long g_wb_seq;
+static atomic_long g_os_rc;
+
+static cogo_result t_wb_co_locker(void *ctx)
+{
+    cogo_mutex *m = ctx;
+    T_REQUIRE_C(cogo_mutex_lock(m) == COGO_OK);
+    atomic_fetch_add(&g_wb_seq, 1);
+    T_REQUIRE_C(cogo_mutex_unlock(m) == COGO_OK);
+    atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+static void *t_wb_os_locker(void *arg)
+{
+    (void)arg;
+    cogo_result r = cogo_mutex_lock(&g_wb_mu);
+    if (r == COGO_OK) {
+        atomic_fetch_add(&g_wb_seq, 100); /* big offset: OS went second */
+        r = cogo_mutex_unlock(&g_wb_mu);
+    }
+    atomic_store(&g_os_rc, (long)r);
+    return NULL;
+}
+
+#if defined(_WIN32)
+static HANDLE s_wb_thread;
+static int t_wb_spawn(void) { s_wb_thread = CreateThread(NULL, 0, t_wb_os_locker, NULL, 0, NULL); return s_wb_thread != NULL; }
+static void t_wb_join(void) { WaitForSingleObject(s_wb_thread, INFINITE); CloseHandle(s_wb_thread); }
+#else
+static pthread_t s_wb_thread;
+static int t_wb_spawn(void) { return pthread_create(&s_wb_thread, NULL, t_wb_os_locker, NULL) == 0; }
+static void t_wb_join(void) { pthread_join(s_wb_thread, NULL); }
+#endif
+
+T_TEST(sync_mutex_os_thread_contention)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_mutex_init(&g_wb_mu), COGO_OK);
+
+    /* direction A: OS thread holds; coroutine suspends on lock until unlock */
+    atomic_store(&g_os_rc, -1);
+    atomic_store(&g_wb_seq, 0);
+    atomic_store(&g_flag, 0);
+    T_REQUIRE(t_wb_spawn());
+    cogo_sleep_us(50000); /* OS thread now holds the mutex */
+    T_REQUIRE_EQ(cogo_go(t_wb_co_locker, &g_wb_mu) != (cogo_id)0, 1);
+    cogo_sleep_us(30000); /* coroutine parks on the contended lock */
+    t_wb_join();
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(atomic_load(&g_os_rc), (long)COGO_OK);
+    T_CHECK_EQ(atomic_load(&g_wb_seq), 101); /* OS first (100), co second (1) */
+
+    /* direction B: coroutine holds; OS thread blocks in cv_wait until the
+     * coroutine's unlock signals it */
+    atomic_store(&g_os_rc, -1);
+    atomic_store(&g_wb_seq, 0);
+    T_REQUIRE_EQ(cogo_mutex_lock(&g_wb_mu), COGO_OK);
+    atomic_fetch_add(&g_wb_seq, 1); /* co holds */
+    T_REQUIRE(t_wb_spawn());
+    cogo_sleep_us(80000); /* OS thread parks inside lock (cv_wait) */
+    T_REQUIRE_EQ(cogo_mutex_unlock(&g_wb_mu), COGO_OK); /* cv_signal wake */
+    t_wb_join();
+    T_CHECK_EQ(atomic_load(&g_os_rc), (long)COGO_OK);
+    T_CHECK_EQ(atomic_load(&g_wb_seq), 101); /* co first (1), OS second (100) */
+    T_CHECK_EQ(cogo_mutex_destroy(&g_wb_mu), COGO_OK);
+}
+
+/* three cond waiters wake strictly in park order; the last notify_one
+ * unlinks the tail node, exercising the tail-recompute branch */
+static cogo_cond g_wb_cv;
+static cogo_mutex g_wb_cmu;
+static atomic_long g_wake_order[3]; /* slot -> wake sequence number */
+static atomic_int g_slot_i;
+static atomic_long g_wake_ctr;
+
+static cogo_result t_wb_cond_waiter(void *ctx)
+{
+    (void)ctx;
+    int slot = atomic_fetch_add(&g_slot_i, 1);
+    T_REQUIRE_C(cogo_mutex_lock(&g_wb_cmu) == COGO_OK);
+    T_REQUIRE_C(cogo_cond_wait(&g_wb_cv, &g_wb_cmu) == COGO_OK);
+    cogo_mutex_unlock(&g_wb_cmu);
+    atomic_store(&g_wake_order[slot], atomic_fetch_add(&g_wake_ctr, 1) + 1);
+    return COGO_OK;
+}
+
+T_TEST(sync_cond_notify_one_fifo_tail)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_mutex_init(&g_wb_cmu), COGO_OK);
+    T_REQUIRE_EQ(cogo_cond_init(&g_wb_cv), COGO_OK);
+    atomic_store(&g_slot_i, 0);
+    atomic_store(&g_wake_ctr, 0);
+    int i;
+    for (i = 0; i < 3; i++) {
+        atomic_store(&g_wake_order[i], 0);
+        T_REQUIRE_EQ(cogo_go(t_wb_cond_waiter, NULL) != (cogo_id)0, 1);
+    }
+    int waited = 0;
+    while (cogo_cond_waiter_count(&g_wb_cv) < 3) {
+        cogo_sleep_us(1000);
+        if (++waited > IDLE_TIMEOUT_MS) T_REQUIRE(0);
+    }
+    for (i = 0; i < 3; i++) {
+        T_CHECK_EQ(cogo_cond_notify_one(&g_wb_cv), 1); /* exactly one each */
+        waited = 0;
+        while (atomic_load(&g_wake_ctr) < (long)(i + 1)) {
+            cogo_sleep_us(1000);
+            if (++waited > IDLE_TIMEOUT_MS) T_REQUIRE(0);
+        }
+    }
+    T_REQUIRE(t_wait_idle());
+    for (i = 0; i < 3; i++) {
+        T_CHECK_EQ(atomic_load(&g_wake_order[i]), (long)(i + 1)); /* FIFO */
+    }
+    T_CHECK_EQ(cogo_cond_destroy(&g_wb_cv), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_destroy(&g_wb_cmu), COGO_OK);
+}
+
+T_MAIN_BEGIN
+T_CASE(mutex_lock_unlock_try)
+T_CASE(mutex_exclusion_across_coroutines)
+T_CASE(cond_notify_all_wakes_waiters)
+T_CASE(cond_wait_for_times_out)
+T_CASE(wg_go_waits_for_all)
+T_CASE(once_runs_exactly_once)
+T_CASE(rwmutex_rlock_wlock)
+T_CASE(sync_null_args_reject)
+T_CASE(sync_mutex_os_thread_contention)
+T_CASE(sync_cond_notify_one_fifo_tail)
+T_MAIN_END

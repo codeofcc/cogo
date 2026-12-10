@@ -1,0 +1,187 @@
+# cogo 单元测试台账
+
+> 用途：改了库功能后按本表复测。每个 case 锁定一个契约或一条代码路径；
+> 断言写在 case 内部，本表只做索引。全部基于 `tests/testlib/test.h` harness
+> （机器可读尾行 `## TEST RESULT: cases=N failed=K checks=M`）。
+
+## 复测速查
+
+```bash
+# 本地一键：五套件 ASan+UBSan（改功能后必跑）
+bash scripts/test_unit.sh
+
+# 本地一键：TSan（动了并发/OS 线程路径后必跑）
+bash scripts/test_unit.sh --tsan
+
+# 只跑某个 case / 名字含关键字的 case
+bash scripts/test_unit.sh --filter rendezvous
+
+# x64 盒 MSVC（改动涉及平台分叉后跑；单套件单命令，防批量超时）
+# 见 scripts/msvc_x64.bat unit_<t>；盒路径 C:\Users\yanfa\cogo
+```
+
+判定标准：`cases=60 failed=0`，五套件 checks 合计 705（本地 clang；盒上 MSVC 为
+59/700，netio 的 HUP case 是 POSIX-only `#if !defined(_WIN32)`，平台分叉处差异见各 case 注释）。
+
+## 套件 × case 台账
+
+### unit_sched（19 case）—— scheduler / context / wakeup / cancel
+| case | 锁定的契约 |
+|---|---|
+| options_roundtrip | cogo_options 字段默认值与 setter 往返 |
+| version_positive | cogo_version() 非空且非零 |
+| is_coroutine_false_on_main | 主线程 cogo_is_coroutine()==0（context asm 路径健康） |
+| start_is_idempotent_or_ebadstate | 二次 cogo_start 返 OK 或 EBADSTATE，不崩 |
+| go_runs_task_and_drains | go 后 drain 保证任务跑完 |
+| yield_resumes_after_n_switches | yield 语义：让出后从断点续跑 |
+| yield_count_increments | 计数器跨 yield 累加（栈/寄存器保存正确） |
+| suspend_wake_from_main | **suspend 前必须把数据发布到共享内存**（token 语义） |
+| wakeup_stale_token_returns_zero | wakeup one-shot：旧 epoch token 返 0，不误醒 |
+| cancel_parked_coroutine | cancel 唤醒 park 中的协程，canceled 标志可见 |
+| sleep_ms_ok | cogo_sleep_ms 时序下界 |
+| cls_roundtrip_in_coroutine | 协程本地存储 set/get 往返；跨 jump 状态不得放 TLS |
+| task_name_setter | 任务命名 setter |
+| task_count_tracks_running | 运行计数与任务生命周期同步 |
+| spawn_thread_completes | spawn 到 OS 线程的任务完整跑完并 join |
+| strerror_never_null | 错误码→字符串永不返回 NULL |
+| scheduler_custom_lifecycle | 自定义 scheduler 创建/启动/关闭全周期 |
+| go_with_routes_to_given_scheduler | go 指定 scheduler 的路由 |
+| shutdown_is_terminal | shutdown 后 go 拒绝新任务（终态不可逆） |
+
+### unit_chan（12 case）—— chan / spsc
+| case | 锁定的契约 |
+|---|---|
+| chan_properties | 容量/elem_size/name 只读属性回读 |
+| chan_buffered_try_roundtrip | 缓冲 try push/pop 往返与满/空返回值 |
+| chan_producer_closes_then_pop_eof | close 后 pop 得 ECLOSED（**close 立即作废缓冲，≠Go drain**） |
+| chan_push_after_close_fails | close 后 push 拒绝 |
+| chan_consumer_in_coroutine | 消费协程经 ctx 拿 chan 句柄（不许依赖全局） |
+| chan_create_rejects_bad_args | elem 0 / >MAX_ELEM / SHARE 无 destroy_fn → NULL |
+| chan_rendezvous_both_directions | cap=0  rendezvous：pusher park、主线程 pop 交付、反向同 |
+| chan_multi_waiter_fifo | 多 popper 排队按 FIFO 交付 |
+| chan_close_wakes_many_waiters | close 唤醒全部 waiter（12 个，覆盖 waiter 队列扩容） |
+| chan_os_popper_handoff_and_close | OS 线程消费：跨线程交付 + close 收尾 |
+| spsc_ring_roundtrip | spsc 环形缓冲写读往返 |
+| spsc_notify_wakes_blocked_reader | **notify 允许 spurious wake：读者醒后须复查条件** |
+
+### unit_sync（10 case）—— mutex / cond / waitgroup / once / rwmutex
+| case | 锁定的契约 |
+|---|---|
+| mutex_lock_unlock_try | lock/unlock/try 语义与 EBUSY |
+| mutex_exclusion_across_coroutines | 互斥跨协程成立 |
+| cond_notify_all_wakes_waiters | notify_all 全量唤醒 |
+| cond_wait_for_times_out | timed wait 超时返 EUNSUPPORTED/stub 契约 |
+| wg_go_waits_for_all | waitgroup：go 内部自动 add，**禁止手动 done** |
+| once_runs_exactly_once | once 恰好一次 |
+| rwmutex_rlock_wlock | 读写锁读共享/写互斥 |
+| sync_null_args_reject | NULL 入参返 EINVAL；**sync 对象必须零初始化**（栈对象 memset） |
+| sync_mutex_os_thread_contention | OS 线程与协程争用同一 mutex，双方都能拿到 |
+| sync_cond_notify_one_fifo_tail | notify_one ×3 按 FIFO 唤醒，tail 指针重算正确 |
+
+### unit_timer（8 case）—— timer heap / deadline / pacer
+| case | 锁定的契约 |
+|---|---|
+| timer_after_fires_once | after 恰好触发一次；**回调需 scheduler 在跑**（case 用 t_ensure_started） |
+| timer_cancel_drops_pending | cancel 后不再触发 |
+| timer_reschedule_pushes_due | 重排后按新 deadline 触发；**due_us 只读** |
+| deadline_lifecycle | after(NULL)=零 id；deadline_free(NULL)=EINVAL；close 后才可 destroy |
+| pacer_intervals | pacer 间隔稳定 |
+| timer_null_args_rejected | NULL 入参拒绝路径 |
+| timer_heap_random_order_fires_sorted | 40 个随机延迟（LCG seed 4242）按 deadline 序触发（压 heap sift-down） |
+| timer_cancel_half_of_many | 40 个 cancel 一半，剩余仍按时触发 |
+
+### unit_netio（11 case，MSVC 10）—— netio fd / fd_wait / install
+| case | 锁定的契约 |
+|---|---|
+| netio_fd_state_helpers | fd 状态 helper 往返（Windows: closesocket；POSIX: close） |
+| netio_register_unregister_roundtrip | register/unregister/on_close 纪律（幂等） |
+| netio_fd_wait_readable_wakes | 协程 park 在 fd_wait，主线程写唤醒（epoll/WSAPoll 双平台） |
+| netio_fd_wait_deadline_times_out | 无数据 + deadline → COGO_ETIMEDOUT（deadline 折算分支） |
+| netio_fd_wait_cancel_wakes_waiter | cancel 唤醒 park 中的 waiter → COGO_ECANCELED（挂起于 wait 的取消语义） |
+| netio_fd_wait_busy_rejects_second | 同 fd 第二个 waiter → COGO_EBUSY（一 fd 一 waiter，故意为之） |
+| netio_fd_wait_writable_and_for | fd_wait_writable / fd_wait_for 包装路径 |
+| netio_fd_wait_einval_and_stubs | 坏 fd → EINVAL；set_connect_timeout = v0.1 EUNSUPPORTED stub |
+| netio_fd_wait_sees_hup | 对端 close → READ\|HUP 事件映射（POSIX-only；Windows 走 loopback TCP 路径） |
+| netio_read_write_full | read_full/write_full 语义 |
+| netio_install_none_and_describe | **install(NONE) 平台分叉**：POSIX 不置 installed=0；Windows IOCP 置 1（netio_win.c:1063） |
+
+### integ（tests/integ/integ_core.c，4 case）—— 端到端：pipeline / fan_in / echo / soak
+
+```bash
+# 构建运行（ASan+UBSan；ASAN_OPTIONS=detect_leaks=0）
+clang -std=c11 -O1 -g -fsanitize=address,undefined -Iinclude -Isrc -Isrc/cogo \
+  -Itests/testlib -o /tmp/u_integ tests/integ/integ_core.c tests/testlib/test_main.c \
+  src/cogo/{context,scheduler,sync,chan,spsc,timer,netio}.c \
+  src/cogo/asm/{make,jump}_x86_64_sysv_elf_gas.S -lpthread -ldl
+ASAN_OPTIONS=detect_leaks=0 timeout 120 /tmp/u_integ   # 全量 4 case
+ASAN_OPTIONS=detect_leaks=0 timeout 120 /tmp/u_integ --filter echo   # 单 case
+```
+
+| case | 锁定的路径 |
+|---|---|
+| integ_pipeline_stages | chan 流水线多级衔接 + wg 收尾 |
+| integ_fan_in_fan_out | 多生产者→chan→多消费者 fan 拓扑 |
+| integ_echo_loopback | netio TCP loopback：server accept + 4 client × 50 轮逐字节回显（fd_wait 读写路径） |
+| integ_mixed_soak | 混合负载 soak：chan + timer + cancel 三方记账（done+canceled+never_ran=SOAK_N） |
+
+另 `stress_writable.c`（独立二进制）：stale-fire 修复的正名压测——修复前 100%
+复现 connwrote<conngot 字节丢失，修复后 8/8 绿。
+
+**echo 停顿排查定谳（2026-12-10）**：此前数日观察到的「echo 间歇 5s+ 调度停顿」
+实为**测试等待逻辑 bug**——`i_wait_flag` 在 flag≠0 时立即返回，而
+`g_echo_clients_done` 是逐 client 递增的计数器；4 个 client 完成时刻错开超过
+1ms 轮询周期时秒败（0.3s，FAIL :438 T_CHECK(0) + :441 REQUIRE_EQ，伪装成停顿）。
+零扰动采样（/proc wchan 10ms）证实失败窗口内全线程空闲、无 worker 活动，
+排除调度停顿。修复：echo case 改为直接轮询 `done == ECHO_CLIENTS`（5s 上限）。
+修后 50/50 连绿（原同构建 50% 失败率）；插桩构建 152 连绿系仪器把 client 完成
+时刻重新聚拢到同一 tick 的 Heisenbug 效应。
+
+## 锁死的设计契约（改动时先看这里）
+
+1. **chan close 立即作废缓冲**（chan.c:300）——≠ Go 的 drain；测试 `chan_producer_closes_then_pop_eof`。
+2. **wakeup token one-shot**（旧 epoch 返 0）——测试 `wakeup_stale_token_returns_zero`；**suspend 前必须发布数据到共享内存**。
+3. **install(NONE) 平台分叉**——POSIX 只记录模式不置标志；Windows IOCP 无预载机制置 1。测试断言按 `#if !defined(_WIN32)` 分叉。
+4. **timer 回调需要 scheduler 在跑**——testlib case 用 `t_ensure_started()`（COGO_OK||COGO_EBADSTATE 均视为已启动）。
+5. **spsc notify 容忍 spurious wake**——读者醒后复查条件。
+6. **wg 由 go 自动 add，禁手动 done**。
+7. **sync 对象必须零初始化**（blob 兼惰性 impl 指针，垃圾被当指针解引用）——`sync_null_args_reject` 演示栈对象 memset。
+8. **跨 jump 协程状态禁放 TLS**；Windows 走 fcontext ms_pe asm（Win32 Fiber 已删）。
+9. **netio.c 禁 RTLD_NEXT**（静态链接炸）；libc hook 由 `COGO_ENABLE_LIBC_HOOK` 编译期门控（默认 =NETIO）。
+10. **i_wait_flag 只接受「一次置位」的 flag，禁传逐项递增计数器**——它在 flag≠0 时立即返回；echo case 曾因传 done 计数器、client 错峰完成 >1ms 而秒败（伪装成调度停顿，见上方定谳段）。等待 N 项全部完成须直接轮询计数器到目标值。
+
+## 覆盖度量（llvm-cov，改库后可重跑对比）
+
+```bash
+# 已验证配方（工作目录 /tmp/cov；模块插桩 + context.c/test_main.c 不插桩混链）
+CG="-std=c11 -O0 -g -DCOGO_ENABLE_LIBC_HOOK=0 -Iinclude -Isrc -Isrc/cogo -Itests/testlib"
+PI="-fprofile-instr-generate -fcoverage-mapping"
+# 模块：clang $CG $PI -c -o i_<m>.o src/cogo/<m>.c        （scheduler sync chan spsc timer netio）
+# 特例：clang $CG    -c -o n_ctx.o src/cogo/context.c      （不插桩）
+#       clang $CG    -c -o n_main.o tests/testlib/test_main.c
+#       clang $CG $PI -c -o i_unit_<t>.o tests/unit/unit_<t>.c
+# 链接 + src/cogo/asm/{make,jump}_x86_64_sysv_elf_gas.S -lpthread -ldl
+# 跑：LLVM_PROFILE_FILE=u_<t>.profraw ./u_<t>
+# 合并：/usr/lib/llvm-21/bin/llvm-profdata merge -o all.profdata u_*.profraw
+# 报告：/usr/lib/llvm-21/bin/llvm-cov report u_sched -instr-profile=all.profdata src/cogo/<f>.c
+```
+
+基线（2026-12-10，白盒补测后）：总行 50.65%、分支 37.95%；
+chan 67.81%、timer 62.05%、spsc 67.54%、sync 59.68%、sched 67.32%、netio 27.41%。
+剩余未覆盖大头 = libc hook 路径（插桩构建 LIBC_HOOK=0，已知低估）与 reactor
+启动失败清理分支（需 mock epoll_create1，不可注入，暂跳过）。
+
+## 构建配方
+
+本地（clang，ASan+UBSan）：
+```bash
+clang -std=c11 -O1 -g -Wall -Wextra -fsanitize=address,undefined \
+  -Iinclude -Isrc -Isrc/cogo -Itests/testlib \
+  -o /tmp/u_<t> tests/unit/unit_<t>.c tests/testlib/test_main.c \
+  src/cogo/{context,scheduler,sync,chan,spsc,timer,netio}.c \
+  src/cogo/asm/{make,jump}_x86_64_sysv_elf_gas.S -lpthread -ldl
+ASAN_OPTIONS=detect_leaks=0 /tmp/u_<t>
+```
+（TSan：把 `-fsanitize=address,undefined` 换成 `-fsanitize=thread`，去掉 ASAN_OPTIONS。）
+
+x64 盒（MSVC）：`scripts/msvc_x64.bat unit_<t>` —— 白盒 netio 套件自动走
+`netio_win.c + ws2_32.lib`；unit TU 单行 `if exist` 分支（LF bat 禁括号 if 块）。

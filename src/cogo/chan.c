@@ -48,6 +48,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "os.h"
+#include "cogo/trace.h"
 
 /* One wait node, stack-allocated by the waiter. Element storage is
  * always COGO_CHAN_MAX_ELEM bytes: the node is ~300 bytes, cheap even on
@@ -289,12 +290,17 @@ COGO_EXPORT cogo_result cogo_chan_close(cogo_chan *ch)
         }
     }
 
-    /* Buffered leftovers: destroyed iff the channel owns them. */
-    if (ch->count && (ch->own == COGO_OWN_TAKE || ch->own == COGO_OWN_SHARE)
-        && ch->elem_destroy) {
-        for (size_t i = 0; i < ch->count; i++) {
-            ch->elem_destroy(ch->ring + ((ch->head + i) % ch->capacity)
-                                    * ch->elem_size, ch->destroy_ctx);
+    /* Buffered leftovers: destroyed iff the channel owns them.
+     * Contract note (unit_chan locks this): close discards buffered data
+     * immediately - unlike Go's drain-on-close semantics. */
+    if (ch->count) {
+        COGO_TP(TP_CHAN_CLOSE_DRAIN);
+        if ((ch->own == COGO_OWN_TAKE || ch->own == COGO_OWN_SHARE)
+            && ch->elem_destroy) {
+            for (size_t i = 0; i < ch->count; i++) {
+                ch->elem_destroy(ch->ring + ((ch->head + i) % ch->capacity)
+                                        * ch->elem_size, ch->destroy_ctx);
+            }
         }
     }
     ch->count = 0;
@@ -362,6 +368,7 @@ static int chan_push_fast(cogo_chan *ch, const void *elem, cogo_result *res,
         return PF_DONE;
     }
     if (ch->count < ch->capacity) {
+        COGO_TP(TP_CHAN_PUSH_RING);
         memcpy(ring_push_slot(ch), elem, ch->elem_size);
         ch->count++;
         /* Hand the oldest buffered element to the oldest parked popper
@@ -488,7 +495,12 @@ COGO_EXPORT cogo_result cogo_chan_push(cogo_chan *ch, const void *elem)
     if (r == PF_DONE) {
         return res;
     }
-    return is_coro ? chan_push_park(ch, elem) : chan_push_os(ch, elem);
+    if (is_coro) {
+        COGO_TP(TP_CHAN_PUSH_PARK);
+        return chan_push_park(ch, elem);
+    }
+    COGO_TP(TP_CHAN_PUSH_OS);
+    return chan_push_os(ch, elem);
 }
 
 COGO_EXPORT cogo_result cogo_chan_try_push(cogo_chan *ch, const void *elem)
@@ -552,6 +564,7 @@ static int chan_pop_fast(cogo_chan *ch, void *out, cogo_result *res,
         return ch->closed ? PF_DONE : PF_WAIT;
     }
     if (ch->count > 0) {
+        COGO_TP(TP_CHAN_POP_RING);
         memcpy(out, ring_head_slot(ch), ch->elem_size);
         ring_advance(ch);
         /* Pull the oldest parked pusher's element into the freed slot. */
@@ -677,7 +690,12 @@ COGO_EXPORT cogo_result cogo_chan_pop(cogo_chan *ch, void *out)
     if (r == PF_DONE) {
         return res;
     }
-    return is_coro ? chan_pop_park(ch, out) : chan_pop_os(ch, out);
+    if (is_coro) {
+        COGO_TP(TP_CHAN_POP_FAST_PARK);
+        return chan_pop_park(ch, out);
+    }
+    COGO_TP(TP_CHAN_POP_OS);
+    return chan_pop_os(ch, out);
 }
 
 COGO_EXPORT cogo_result cogo_chan_try_pop(cogo_chan *ch, void *out)
