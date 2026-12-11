@@ -64,6 +64,12 @@ static COGO_THREAD_LOCAL cogo_suspend_token tls_token = {0, 0};
 /* cogo_cls slot for non-coroutine (plain OS thread) contexts. */
 static COGO_THREAD_LOCAL void           *tls_cls_os = NULL;
 static COGO_THREAD_LOCAL cogo_scheduler *tls_sched = NULL;
+/* This thread's worker identity, if it runs a scheduler worker: the queue
+ * index inside tls_worker_sch. Affinity-follow-waker pushes (wakeups and
+ * requeues land on the waker's own queue, lane first) read these instead
+ * of any per-task home - tasks have no home by design. -1/NULL outside. */
+static COGO_THREAD_LOCAL int             tls_worker_id = -1;
+static COGO_THREAD_LOCAL cogo_scheduler *tls_worker_sch = NULL;
 #if defined(COGO_TSAN)
 /* This worker's own TSan fiber handle.  Adopted on thread entry via
  * cogo_tsan_fiber_current() (the OS thread's implicit fiber): lock/alloc
@@ -169,36 +175,191 @@ static void reg_remove_locked(cogo_task *t)
 }
 
 /* ------------------------------------------------------------------ */
-/* run queue (g_lock held)                                             */
+/* run queues (g_lock -> qs[].mu, one-way)                             */
 /* ------------------------------------------------------------------ */
 
-void cogo_sched_signal(cogo_scheduler *s)
-{
-    cogo_os_cv_signal(&s->cv);
-}
-
-static void queue_push_locked(cogo_scheduler *s, cogo_task *t)
+/* FIFO ops, q->mu held. */
+static void runq_fifo_push(cogo_runq *q, cogo_task *t)
 {
     t->qnext = NULL;
-    if (s->qtail) {
-        s->qtail->qnext = t;
+    if (q->tail) {
+        q->tail->qnext = t;
     } else {
-        s->qhead = t;
+        q->head = t;
     }
-    s->qtail = t;
+    q->tail = t;
 }
 
-static cogo_task *queue_pop_locked(cogo_scheduler *s)
+static cogo_task *runq_fifo_pop(cogo_runq *q)
 {
-    cogo_task *t = s->qhead;
+    cogo_task *t = q->head;
     if (!t) {
         return NULL;
     }
-    s->qhead = t->qnext;
-    if (!s->qhead) {
-        s->qtail = NULL;
+    q->head = t->qnext;
+    if (!q->head) {
+        q->tail = NULL;
     }
     t->qnext = NULL;
+    return t;
+}
+
+/* queue index to push to on scheduler s: the caller's own worker queue
+ * when the caller runs on one of s's workers (affinity-follow-waker, the
+ * Go runqput/runnext model - ping-pong pairs settle onto one worker and
+ * hand off through the lock-free lane), else a round-robin pick for
+ * foreign OS threads. Callers hold g_lock. */
+static int runq_waker(cogo_scheduler *s)
+{
+    return (tls_worker_sch == s) ? tls_worker_id : -1;
+}
+
+/* push a READY task. g_lock held. lane_ok=0 forces the FIFO: used by
+ * go() - a lane-resident task must be started, so cancel's scan of
+ * never-started tasks only has to walk FIFOs. */
+static void runq_push_locked(cogo_scheduler *s, int waker, cogo_task *t,
+                             int lane_ok)
+{
+    int nt = s->nthreads;
+    int me = (waker >= 0 && waker < nt) ? waker
+             : (nt > 0 ? (s->rr++ % nt) : 0);
+    cogo_runq *q = &s->qs[me];
+
+    if (lane_ok) {
+#ifndef COGO_RUNQ_NO_LANE
+        cogo_task *old = NULL;
+        if (atomic_compare_exchange_strong_explicit(&q->lane, &old, t,
+                memory_order_release, memory_order_relaxed)) {
+            /* the task sits in the lane; only a parked popper needs
+             * waking, and it exchanges the lane first thing after
+             * wakeup. sleepers is bumped before the parked popper's
+             * final empty check (both under q->mu), so a push that
+             * reads 0 knows nobody is between check and sleep. */
+            if (atomic_load_explicit(&q->sleepers, memory_order_acquire)
+                    > 0) {
+                cogo_os_mu_lock(&q->mu);
+                cogo_os_cv_signal(&q->cv);
+                cogo_os_mu_unlock(&q->mu);
+            }
+            return;
+        }
+#endif /* COGO_RUNQ_NO_LANE */
+    }
+    cogo_os_mu_lock(&q->mu);
+    runq_fifo_push(q, t);
+    /* signal only when someone is actually parked: sleepers changes under
+     * mu, so this read is race-free and a signal with no sleeper (the
+     * common spawn-style case) never costs a futex syscall. */
+    if (atomic_load_explicit(&q->sleepers, memory_order_relaxed) > 0) {
+        cogo_os_cv_signal(&q->cv);
+    }
+    cogo_os_mu_unlock(&q->mu);
+}
+
+/* non-blocking pop: lane -> own FIFO -> one steal pass. Never parks,
+ * never takes g_lock (safe to call with g_lock held: g_lock -> qs[].mu
+ * is the legal order). Returns NULL when nothing is immediately
+ * available - the caller decides between park and retry. */
+static cogo_task *runq_try_pop(cogo_scheduler *s, int me, int nt)
+{
+    cogo_runq *q = &s->qs[me];
+    cogo_task *t = NULL;
+#ifndef COGO_RUNQ_NO_LANE
+    t = atomic_exchange_explicit(&q->lane, NULL, memory_order_acquire);
+    if (t) {
+        return t;
+    }
+#endif
+    t = NULL;
+    cogo_os_mu_lock(&q->mu);
+    t = runq_fifo_pop(q);
+    cogo_os_mu_unlock(&q->mu);
+    if (t) {
+        return t;
+    }
+#ifndef COGO_RUNQ_NO_STEAL
+    for (int k = 1; k < nt; k++) {
+        cogo_runq *o = &s->qs[(me + k) % nt];
+        /* mu mandatory: our lockless fast path below (and a peer's steal)
+         * races this same FIFO otherwise - two poppers could both return
+         * the same task (double-run). */
+        cogo_os_mu_lock(&o->mu);
+        t = runq_fifo_pop(o);
+        cogo_os_mu_unlock(&o->mu);
+        if (t) {
+            return t;
+        }
+    }
+#endif
+    return NULL;
+}
+
+/* pop for worker `me` (nt = worker count snapshot taken at start).
+ * Lane first, then own FIFO, then one steal pass over peer FIFOs (never
+ * a peer's lane - that belongs to its next wakeup), then park on the cv
+ * until a push lands or the scheduler stops. Never takes g_lock.
+ * Returns NULL only when the scheduler is stopped and everything this
+ * worker can reach has been drained. */
+static cogo_task *runq_pop(cogo_scheduler *s, int me, int nt)
+{
+    cogo_runq *q = &s->qs[me];
+    cogo_task *t = runq_try_pop(s, me, nt);
+    if (t) {
+        return t;
+    }
+
+    cogo_os_mu_lock(&q->mu);
+    atomic_fetch_add_explicit(&q->sleepers, 1, memory_order_relaxed);
+    /* Park loop: re-check lane + FIFO under mu every wakeup and only
+     * leave with a task or a stopped scheduler. Returning NULL while
+     * running would make the worker break with tasks still queued
+     * (spurious wakeups and cancel's queue-side unlink both land here). */
+    for (;;) {
+#ifndef COGO_RUNQ_NO_LANE
+        t = atomic_exchange_explicit(&q->lane, NULL, memory_order_acquire);
+        if (t) {
+            break;
+        }
+#endif
+        t = runq_fifo_pop(q);
+        if (t) {
+            break;
+        }
+        if (atomic_load_explicit(&s->state, memory_order_acquire)
+                == COGO_SCHED_STOPPED) {
+            break;
+        }
+        cogo_os_cv_wait(&q->cv, &q->mu); /* releases mu while parked */
+    }
+    atomic_fetch_sub_explicit(&q->sleepers, 1, memory_order_relaxed);
+    cogo_os_mu_unlock(&q->mu);
+
+    if (!t && atomic_load_explicit(&s->state, memory_order_acquire)
+              == COGO_SCHED_STOPPED) {
+        /* stopped: peers may have exited already - one last drain pass
+         * over their lanes and FIFOs so nothing queued is abandoned */
+#ifndef COGO_RUNQ_NO_LANE
+        for (int k = 0; k < nt; k++) {
+            cogo_runq *o = &s->qs[(me + k) % nt];
+            t = atomic_exchange_explicit(&o->lane, NULL,
+                                         memory_order_acquire);
+            if (t) {
+                return t;
+            }
+        }
+#endif
+#ifndef COGO_RUNQ_NO_STEAL
+        for (int k = 1; k < nt; k++) {
+            cogo_runq *o = &s->qs[(me + k) % nt];
+            cogo_os_mu_lock(&o->mu);
+            t = runq_fifo_pop(o);
+            cogo_os_mu_unlock(&o->mu);
+            if (t) {
+                return t;
+            }
+        }
+#endif
+    }
     return t;
 }
 
@@ -272,9 +433,24 @@ static void task_tramp(cogo_transfer t)
 /* worker threads                                                      */
 /* ------------------------------------------------------------------ */
 
+/* Per-worker worker context: queue index + worker-count snapshot (nthreads
+ * is written under g_lock after the threads spawn, so workers take it from
+ * here rather than racing the read). */
+typedef struct {
+    cogo_scheduler *s;
+    int idx;
+    int nt;
+} worker_arg;
+
 static void *worker_main(void *arg)
 {
-    cogo_scheduler *s = arg;
+    /* arg points into the start-owned worker_arg[] (s->worker_args);
+     * the array is freed in scheduler_stop / the start rollback path
+     * after every worker has been joined - never here. */
+    worker_arg wa = *(worker_arg *)arg;
+    cogo_scheduler *s = wa.s;
+    tls_worker_id = wa.idx;
+    tls_worker_sch = s;
 #if defined(COGO_TSAN)
     /* Adopt THIS OS stack's implicit fiber as the jump-back target.
      * Lock/alloc metadata for the worker's own execution is recorded in
@@ -285,58 +461,68 @@ static void *worker_main(void *arg)
 #endif
 
     /* The task jumped back from on the previous iteration, carried into
-     * the loop-top settle pass. Settle and pop now share ONE g_lock
-     * window (previously: lock/settle/unlock, lock/pop/unlock - two
-     * round trips per handoff). Same operations, same ordering, fewer
-     * global-lock admissions; between settle and pop no other worker
-     * can interleave anymore. */
+     * the loop-top settle pass. Settle runs under g_lock (the state
+     * machine invariants are all g_lock-protected, exactly as before);
+     * only the requeue destination changed: the settling worker's own
+     * queue, lane-first, instead of the shared FIFO. Pop runs lockless:
+     * lane -> own FIFO -> steal a peer's FIFO -> park on the per-worker
+     * cv. A ping-pong pair converges onto one worker and hands off
+     * through the lane with no global-lock admission at all. */
     cogo_task *settled = NULL;
     cogo_transfer back;
 
     for (;;) {
-        cogo_os_mu_lock(&cogo_g_lock);
+        /* pop OUTSIDE g_lock: the queues are the per-worker runqs (lane
+         * CAS + own-FIFO mu + steal), none of which need g_lock. Keeping
+         * the g_lock window to settle+assemble only minimizes hold time
+         * and therefore contention with the producers' go() path. */
+        cogo_task *T = runq_try_pop(s, wa.idx, wa.nt);
+        if (!T) {
+            T = runq_pop(s, wa.idx, wa.nt);
+            if (!T) {
+                /* NULL only when stopped and drained (runq_pop parks
+                 * internally otherwise) */
+                break;
+            }
+        }
 
+        cogo_os_mu_lock(&cogo_g_lock);
         if (settled) {
-            cogo_task *T = settled;
+            cogo_task *S = settled;
             tls_task = NULL;
             tls_sched = NULL;
             tls_token.task_id = 0;
             tls_token.epoch = 0;
 
-            if (T->state == COGO_TASK_DONE) {
+            if (S->state == COGO_TASK_DONE) {
 #if defined(COGO_TSAN)
-                cogo_tsan_fiber_free(T->tsan_fiber);
+                cogo_tsan_fiber_free(S->tsan_fiber);
 #endif
-                free(T->stack);
-                free(T);
+                free(S->stack);
+                free(S);
             } else {
-                T->handle = back.fctx; /* the only place a handle is written */
+                S->handle = back.fctx; /* the only place a handle is written */
                 /* a canceled task must resume so its waiter can observe it */
-                if (T->requeue_hint || T->wake_flag || T->canceled) {
-                    T->requeue_hint = 0;
-                    T->wake_flag = 0;
-                    T->state = COGO_TASK_READY;
-                    queue_push_locked(s, T);
-                    cogo_sched_signal(s);
+                if (S->requeue_hint || S->wake_flag || S->canceled) {
+                    S->requeue_hint = 0;
+                    S->wake_flag = 0;
+                    S->state = COGO_TASK_READY;
+                    runq_push_locked(s, tls_worker_id, S, 1);
                 } else {
-                    T->state = COGO_TASK_PARKED;
+                    S->state = COGO_TASK_PARKED;
                 }
             }
             settled = NULL;
         }
 
-        while (!s->qhead && s->state != COGO_SCHED_STOPPED) {
-            cogo_os_cv_wait(&s->cv, &cogo_g_lock);
+#ifdef COGO_RUNQ_PROBE
+        if (T->state != COGO_TASK_READY) {
+            fprintf(stderr, "PROBE: pop task state=%d (expected READY=%d), "
+                            "worker=%d\n", T->state, COGO_TASK_READY,
+                            wa.idx);
+            abort();
         }
-        if (s->state == COGO_SCHED_STOPPED && !s->qhead) {
-            cogo_os_mu_unlock(&cogo_g_lock);
-            break; /* stopped and drained */
-        }
-        cogo_task *T = queue_pop_locked(s);
-        if (!T) {
-            cogo_os_mu_unlock(&cogo_g_lock);
-            continue;
-        }
+#endif
         T->state = COGO_TASK_RUNNING;
         T->started = 1;
 
@@ -402,7 +588,8 @@ cogo_scheduler *cogo_scheduler_create(void)
         set_errf("scheduler_create: out of memory");
         return NULL;
     }
-    cogo_os_cv_init(&s->cv);
+    /* qs[] mutexes/cvs come up zero-initialized (calloc), matching the
+     * static default scheduler; nothing to init explicitly. */
     cogo_os_mu_lock(&cogo_g_lock);
     lazy_init_locked();
     cogo_os_mu_unlock(&cogo_g_lock);
@@ -473,18 +660,36 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
         set_errf("scheduler_start: out of memory");
         return COGO_ENOMEM;
     }
-
+    worker_arg *wargs = calloc((size_t)min_threads, sizeof *wargs);
+    if (!wargs) {
+        free(s->threads);
+        s->threads = NULL;
+        cogo_os_mu_unlock(&cogo_g_lock);
+        set_errf("scheduler_start: out of memory");
+        return COGO_ENOMEM;
+    }
     int spawned = 0;
     for (; spawned < min_threads; spawned++) {
-        if (cogo_os_thread_create(&s->threads[spawned], worker_main, s) != 0) {
+        wargs[spawned].s = s;
+        wargs[spawned].idx = spawned;
+        wargs[spawned].nt = min_threads;
+        if (cogo_os_thread_create(&s->threads[spawned], worker_main,
+                                  &wargs[spawned]) != 0) {
             break;
         }
     }
     if (spawned < min_threads) {
-        /* roll back: wake and join what we spawned, leave state CREATED so
-         * the caller may retry with a smaller bound */
+        /* roll back: stop what we spawned (workers exit when their queue
+         * and every peer FIFO drain), join, then restore CREATED so the
+         * caller may retry with a smaller bound. The previous code only
+         * broadcast the cv while leaving state CREATED - the woken
+         * worker re-checked the loop condition and went right back to
+         * sleep, hanging the join below. */
         s->nthreads = spawned;
-        cogo_os_cv_bcast(&s->cv);
+        s->state = COGO_SCHED_STOPPED;
+        for (int i = 0; i < spawned; i++) {
+            cogo_os_cv_bcast(&s->qs[i].cv);
+        }
         cogo_os_thread *threads = s->threads;
         s->threads = NULL;
         cogo_os_mu_unlock(&cogo_g_lock);
@@ -492,12 +697,17 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
             cogo_os_thread_join(threads[i]);
         }
         free(threads);
+        free(wargs); /* joined workers no longer touch it */
+        cogo_os_mu_lock(&cogo_g_lock);
+        s->state = COGO_SCHED_CREATED; /* retryable again */
+        cogo_os_mu_unlock(&cogo_g_lock);
         set_errf("scheduler_start: thread create failed at %d", spawned);
         return COGO_ERROR;
     }
 
     s->nthreads = min_threads;
     s->max_threads = max_threads;
+    s->worker_args = wargs; /* freed in scheduler_stop after the joins */
     s->state = COGO_SCHED_RUNNING;
     g_any_started = 1;
     cogo_os_mu_unlock(&cogo_g_lock);
@@ -526,8 +736,10 @@ cogo_result cogo_scheduler_stop(cogo_scheduler *s)
         return COGO_EBADSTATE;
     }
     s->state = COGO_SCHED_STOPPED;
-    cogo_os_cv_bcast(&s->cv);
     int n = s->nthreads;
+    for (int i = 0; i < n; i++) {
+        cogo_os_cv_bcast(&s->qs[i].cv);
+    }
     cogo_os_thread *threads = s->threads;
     s->threads = NULL;
     s->nthreads = 0;
@@ -539,6 +751,8 @@ cogo_result cogo_scheduler_stop(cogo_scheduler *s)
         cogo_os_thread_join(threads[i]);
     }
     free(threads);
+    free(s->worker_args); /* worker_arg[] owned since start; joined now */
+    s->worker_args = NULL;
 #if defined(_WIN32)
     timeEndPeriod(1); /* symmetric with timeBeginPeriod in start */
 #endif
@@ -700,10 +914,11 @@ static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
     reg_insert_locked(t);
     s->live++;
     atomic_fetch_add(&g_stat_created, 1);
-    queue_push_locked(s, t);
-    if (s->state == COGO_SCHED_RUNNING) {
-        cogo_sched_signal(s);
-    }
+    /* Lane-first, like every other push. A never-started task CAN now sit
+     * in a lane, so cancel's READY scan must check the lane slot (via
+     * CAS) before walking the FIFOs, and the stop-path drain exchanges
+     * the lane too - both are in place. */
+    runq_push_locked(s, runq_waker(s), t, 1);
     cogo_id id = t->id;
     cogo_os_mu_unlock(&cogo_g_lock);
     return id;
@@ -835,32 +1050,67 @@ cogo_result cogo_task_cancel(cogo_id task_id)
             r = COGO_OK;
             break;
         }
-        /* queued, never started: it never runs again */
+        /* queued, never started: hunt it across every lane slot (CAS)
+         * and every worker FIFO. If it is in none, it is mid-handoff:
+         * dequeued by a worker that has
+         * not yet marked it started. Leave that to the worker - the
+         * body will jump in, observe the cancel and unwind; the settle
+         * pass frees it, same as the started branch above. */
         cogo_scheduler *s = T->sched;
-        cogo_task **pp = &s->qhead;
-        while (*pp && *pp != T) {
-            pp = &(*pp)->qnext;
-        }
-        if (*pp) {
-            *pp = T->qnext;
-            if (s->qtail == T) {
-                cogo_task *q = s->qhead;
-                s->qtail = NULL;
-                while (q) {
-                    s->qtail = q;
-                    q = q->qnext;
-                }
+        int nt = s->nthreads;
+        int found = 0;
+        /* A never-started task can sit in a lane (go pushes lane-first):
+         * try to take it out of every lane slot atomically before
+         * walking the FIFOs. CAS expected=T -> NULL wins only if the
+         * task is still parked in that slot; a loss means a worker has
+         * consumed it (mid-handoff) or it was never there. */
+        for (int i = 0; i < nt && !found; i++) {
+            cogo_task *expected = T;
+            if (atomic_compare_exchange_strong_explicit(&s->qs[i].lane,
+                    &expected, NULL, memory_order_acq_rel,
+                    memory_order_acquire)) {
+                found = 1;
             }
         }
-        T->state = COGO_TASK_DONE;
-        T->epoch++;
-        if (!was_canceled) {
-            atomic_fetch_add(&g_stat_canceled, 1);
+        for (int i = 0; i < nt && !found; i++) {
+            cogo_runq *q = &s->qs[i];
+            cogo_os_mu_lock(&q->mu);
+            cogo_task **pp = &q->head;
+            while (*pp && *pp != T) {
+                pp = &(*pp)->qnext;
+            }
+            if (*pp) {
+                *pp = T->qnext;
+                if (q->tail == T) {
+                    cogo_task *qq = q->head;
+                    q->tail = NULL;
+                    while (qq) {
+                        q->tail = qq;
+                        qq = qq->qnext;
+                    }
+                }
+                found = 1;
+            }
+            cogo_os_mu_unlock(&q->mu);
         }
-        T->canceled = 1;
-        reg_remove_locked(T);
-        s->live--;
-        to_free = T;
+        if (found) {
+            T->state = COGO_TASK_DONE;
+            T->epoch++;
+            if (!was_canceled) {
+                atomic_fetch_add(&g_stat_canceled, 1);
+            }
+            T->canceled = 1;
+            reg_remove_locked(T);
+            s->live--;
+            to_free = T;
+        } else {
+            /* mid-handoff: it will run to its first cancel check */
+            T->canceled = 1;
+            T->epoch++;
+            if (!was_canceled) {
+                atomic_fetch_add(&g_stat_canceled, 1);
+            }
+        }
         r = COGO_OK;
         break;
     }
@@ -870,8 +1120,7 @@ cogo_result cogo_task_cancel(cogo_id task_id)
         T->epoch++;
         if (T->state == COGO_TASK_PARKED) {
             T->state = COGO_TASK_READY;
-            queue_push_locked(T->sched, T);
-            cogo_sched_signal(T->sched);
+            runq_push_locked(T->sched, runq_waker(T->sched), T, 1);
         }
         /* SUSPENDING: the worker finishing the park requeues canceled
          * tasks (worker checks T->canceled), so this always resumes. */
@@ -1007,8 +1256,7 @@ int cogo_wakeup(cogo_suspend_token token, cogo_task_fn then, void *then_ctx)
         T->wake_flag = 0;
         if (T->state == COGO_TASK_READY) {
             /* still queued-for-run (cancel of a held task only marks it) */
-            queue_push_locked(T->sched, T);
-            cogo_sched_signal(T->sched);
+            runq_push_locked(T->sched, runq_waker(T->sched), T, 1);
         }
         cogo_os_mu_unlock(&cogo_g_lock);
     }
@@ -1056,8 +1304,7 @@ int cogo_wakeup_now(cogo_suspend_token token)
              * misreads the fake wake as an external wakeup). The flag
              * is only for the SUSPENDING/RUNNING windows below. */
             T->state = COGO_TASK_READY;
-            queue_push_locked(T->sched, T);
-            cogo_sched_signal(T->sched);
+            runq_push_locked(T->sched, runq_waker(T->sched), T, 1);
             resumed = 1;
             break;
         case COGO_TASK_SUSPENDING:

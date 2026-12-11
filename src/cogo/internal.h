@@ -121,21 +121,46 @@ struct cogo_task {
 
 enum cogo_sched_state { COGO_SCHED_CREATED = 0, COGO_SCHED_RUNNING, COGO_SCHED_STOPPED };
 
+/* Per-worker run queue: a CAS single-slot lane (Go's runnext) in front of
+ * a small FIFO, plus the cv its popper idles on. Lock order is strictly
+ * g_lock -> qs[].mu (never the reverse). The lane is the hot handoff: a
+ * push CASes the task in and a pop exchanges it out with no mutex at all;
+ * the FIFO+cv only serve overflow, foreign pushes and idle parking. */
+typedef struct cogo_runq {
+    cogo_os_mu           mu;        /* guards head/tail and cv sleeps     */
+    cogo_os_cv           cv;        /* popper parks here                  */
+    cogo_task           *head, *tail;
+    _Atomic(cogo_task *) lane;      /* runnext slot (CAS in, exchange out)*/
+    _Atomic int          sleepers;  /* poppers parked on cv               */
+} cogo_runq;
+
 struct cogo_scheduler {
-    cogo_task    *qhead, *qtail;  /* FIFO run queue, g_lock held          */
-    cogo_os_cv cv;            /* workers idle here; signaled on push  */
+    cogo_runq      qs[COGO_MAX_THREADS]; /* worker queues. Affinity model
+                                         * (Go-like): a task is pushed to
+                                         * the queue of the worker that
+                                         * waker/creator runs on, lane
+                                         * first - ping-pong pairs settle
+                                         * onto one worker and hand off
+                                         * through the lock-free lane. */
     cogo_os_thread *threads;
+    void          *worker_args;  /* worker_arg[] (scheduler.c), owned */
+                                 /* from start; freed in stop/rollback  */
     int           nthreads;
     int           max_threads;    /* growth beyond nthreads: v0.2         */
-    int           state;          /* cogo_sched_state, g_lock held        */
+    int           rr;             /* foreign-push round-robin, g_lock     */
+    _Atomic int   state;          /* cogo_sched_state; workers read it    */
+                                /* without g_lock (park/break check)      */
     uint64_t      live;           /* live coroutine count, g_lock held    */
     int           is_default;
     void         *timer_set;      /* lazy, owned by timer.c (opaque)      */
 };
 
-/* g_lock ordering: nothing else may be held while taking it. */
+/* g_lock ordering: nothing else may be held while taking it.
+ * Secondary locks: a scheduler's qs[i].mu may be taken while g_lock is
+ * held (pushes), but never the reverse. Workers hold qs[me].mu alone
+ * (pop/steal/park); steal never takes g_lock and never touches a peer's
+ * lane - the lane belongs to that worker's next wakeup. */
 extern cogo_os_mu cogo_g_lock;
-void cogo_sched_signal(cogo_scheduler *s);   /* g_lock held */
 
 /* internal helpers for the sync layer (src/cogo/sync.c) */
 int cogo_in_coroutine(void);              /* nonzero iff running as a coroutine */
