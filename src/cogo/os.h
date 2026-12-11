@@ -142,6 +142,7 @@ static __inline void cogo_os_sleep_us(uint64_t us)
 #include <sched.h>
 #include <time.h>
 #include <errno.h>
+#include <stdint.h>              /* uint64_t: keep this header self-contained */
 
 typedef pthread_mutex_t cogo_os_mu;
 typedef pthread_cond_t  cogo_os_cv;
