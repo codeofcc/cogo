@@ -426,3 +426,52 @@ clang -std=c11 -O2 -Iinclude -Isrc -o /tmp/b_api_v11a tests/bench_api.c $CORE $A
 # 同窗交替（机器漂移防稀释）：
 for i in $(seq 1 10); do /tmp/b_api_v11a mutex_cont; (cd bench/go && go run api_bench.go mutex_cont); done
 ```
+
+## 区块 7 · 压测线：stress_sync 连破 5 库真 bug（2026-12-11，5c0974f）
+
+### 起因
+「单元测试并不全面」疑虑成立：unit_sync（14 case）全绿的同时，新压测件
+`tests/stress_sync.c` 首轮即打出互斥双持丢更新。压测矩阵 = S1 协程互斥 /
+S2 OS 互斥 / S3 混合 cs 不变量 / S4 cond 票务 / S5 cond 产消（2 OS 生产 +
+2 coro + 2 OS 消费），全部 exact 不变量，口径 ≥10 rep + TSan。
+
+### 5 库真 bug + 2 伴生（全部修复于 5c0974f）
+| # | 场景 | 根因 | 修复 |
+|---|---|---|---|
+| S3 | 混合压测丢 cs（300k 少 11/27） | OS 慢路「probe 后盲 fetch_or」：coro 快路 CAS（不走 mu）插窗 → 双方同信持锁（双持） | exact-state CAS（claim 与 trylock 同型 3 处） |
+| S5-环1 | cond 丢失唤醒 | notify 落在 release→park 窗口被丢弃（无票据） | os_wake_pending 票据：notify_one 铸 1 / notify_all 铸 n_os，ci->mu 内先铸后 signal，park 循环消费 |
+| S5-环2 | 满核自旋活锁（160 items/s） | 高流量下 skip-park 无界（os_wake_pending 每次放锁重置） | skips 上界 64，超界必 cv_wait |
+| S5-环3 | 尾段短 27 | OS 慢路按陈旧 owner==me 幽灵认领（handoff 从不授予 OS waiter，owner_tid 永不清） | 删除认领块；唤醒者重走 exact CAS |
+| S5-环4 | 修复后中段冻结（6/6 卡死） | **release 两 helper 先清 LOCKED 后清 owner_task**：快/自旋夺取者的 owner 被迟到的 0 覆盖 → LOCKED+owner_task=0 幽灵持有 → coro 持有者 cond_wait owner 检查永久 EPERM（测试旧版无视 rc 无限重入自旋）；且 unlock 的 owner==0 信任门放行任意 OS 线程解 coro 的锁（双持） | owner=0 存储提前到清 LOCKED 之前（同 mu 内，两处：mux_release_wake_locked / mux_handoff_locked 空队列分支），与 fast release 的正确序对齐 |
+| 伴生 | n_os 单调泄漏（60/113） | OS 慢路 recheck-claim 提前 return 跳过 park 尾的 n_os-- | claim 分支内补 mi->n_os-- |
+| 伴生 | trylock 双持 | 与 S3 同型盲 fetch_or | exact-state CAS |
+
+环 4 破案手法（存档）：`-DCOGO_SYNC_DEBUG_EC` 诊断构建把内部 pthread 锁换
+PTHREAD_MUTEX_ERRORCHECK（glibc 记 __owner，滥用返回 EBUSY/EPERM/EDEADLK
+不再静默坏字），gdb INT 挂死现场 + 结构化 dump 读 blob[1] impl 指针 →
+实测 mu.__lock=0（pthread 层无人持）而 cogo 层 state=LOCKED 卡死 → 锁定
+cogo 层次序竞态；:398-405 旧注释自认该竞态「benign」，实证推翻（EPERM
+自旋即其后果）。产物构建不带该开关，保持干净。
+
+### 验证（修复后，同一构建）
+- O2：S1–S5 各 10 rep 全绿 exact（S1/S2 cs=200000、S3 cs=300000、
+  S4 minted=taken=50000、S5 consumed=50000 精确）。
+- TSan（-O1 -g -fsanitize=thread）：五场景各 10 rep，0 警告
+  （s5 遥测字段 produced/consumed 改 atomic 消除测试侧竞争报告）。
+- EC 诊断构建：s5 冒烟绿。unit_sync：14 cases / 144 checks，failed=0。
+- 修复前对照：S3 首轮丢 11/300000（TSan 实锤双持）；S5 修复演进中
+  6/6 rc=124 卡死（环 4），卡死点 produced 13000–48366 随机。
+
+### 复现步骤（区块 7）
+```bash
+cd ~/projects/cogo
+CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c"
+ASM="src/cogo/asm/make_x86_64_sysv_elf_gas.S src/cogo/asm/jump_x86_64_sysv_elf_gas.S"
+clang -std=c11 -O2 -Iinclude -Isrc -o /tmp/stress_sync tests/stress_sync.c $CORE $ASM -lpthread -ldl -lm
+for s in s1 s2 s3 s4 s5; do /tmp/stress_sync $s 10 2; done        # O2 全绿
+clang -std=c11 -O1 -g -fsanitize=thread -Iinclude -Isrc -o /tmp/stress_tsan \
+  tests/stress_sync.c $CORE $ASM -lpthread -ldl -lm
+for s in s1 s2 s3 s4 s5; do /tmp/stress_tsan $s 10 2; done        # 0 警告
+clang -std=c11 -O1 -g -DCOGO_SYNC_DEBUG_EC -Iinclude -Isrc -o /tmp/stress_sync_dbg \
+  tests/stress_sync.c $CORE $ASM -lpthread -ldl -lm               # 诊断档
+```
