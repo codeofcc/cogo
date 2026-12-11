@@ -460,6 +460,20 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
             }
             mi->n_os++;
             atomic_fetch_add(&mi->state, MUX_WAITER);
+            /* Final check before sleeping: an unlocker whose state probe
+             * saw 0 skipped its own recheck; if it released after our
+             * mu_unlock below was already inevitable, claim here - the
+             * cv_wait has no timeout, a missed wake would hang forever. */
+            int st2 = atomic_load(&mi->state);
+            if (!(st2 & MUX_LOCKED) &&
+                atomic_compare_exchange_strong(&mi->state, &st2,
+                                               st2 | MUX_LOCKED)) {
+                atomic_fetch_sub(&mi->state, MUX_WAITER);
+                atomic_store(&mi->owner_task, 0);
+                mi->owner_tid = cogo_os_tid_self();
+                cogo_os_mu_unlock(&mi->mu);
+                return COGO_OK;
+            }
             cogo_os_mu_unlock(&mi->mu);
 
             cogo_os_mu_lock(&mi->mu_os);
@@ -526,6 +540,23 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
         }
         swait_push(&mi->q, &w);
         atomic_fetch_add(&mi->state, MUX_WAITER);
+        /* Final recheck under mu: an unlocker whose state probe saw 0
+         * skipped its own recheck; if it released right after our claim
+         * CAS above, the lock is free NOW - claim it and self-unlink
+         * instead of sleeping on a wake that already happened. Same
+         * exact-state CAS as the claim at the top of the loop (blind
+         * fetch_or would clobber a fast winner's LOCKED). */
+        int st2 = atomic_load(&mi->state);
+        if (!(st2 & MUX_LOCKED) &&
+            atomic_compare_exchange_strong(&mi->state, &st2,
+                                           st2 | MUX_LOCKED)) {
+            atomic_store(&mi->owner_task, tok.task_id);
+            if (swait_unlink(&mi->q, &w)) {
+                atomic_fetch_sub(&mi->state, MUX_WAITER);
+            }
+            cogo_os_mu_unlock(&mi->mu);
+            return COGO_OK;
+        }
         cogo_os_mu_unlock(&mi->mu);
 
         cogo_suspend();                /* publish-before-suspend done    */
@@ -639,6 +670,13 @@ cogo_result cogo_mutex_unlock(cogo_mutex *m)
         atomic_load(&mi->owner_task) == me.task_id) {
         atomic_store_explicit(&mi->owner_task, 0, memory_order_relaxed);
         if (atomic_compare_exchange_strong(&mi->state, &st, 0)) {
+            /* No probe here: under mutex contention the WAITER count is
+             * almost always set, so a state probe would always miss and
+             * only add a load (measured: +40 ns/op with the probe in).
+             * A locker that queues after our stale st read is covered by
+             * the queue-side final recheck before suspend (slow path):
+             * it sees the free lock and claims it itself instead of
+             * sleeping on a wake that already happened. */
             /* A slow-path locker may have queued (added the WAITER bit)
              * between our stale st read and the release CAS above. The
              * release would then bypass handoff and the waiter would
