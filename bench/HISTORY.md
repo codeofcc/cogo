@@ -401,11 +401,15 @@ mu 复查兜底（每 unlock ~20ns）。v11a 把兜底搬到 locker 侧 park 前
 - 方差仍大（21.7-75.3）：调度相位随机，均值口径不变。
 
 ### probe 变体否决记录（防重走）
-unlocker fast CAS 后加 state==0 探针、命中则跳过 mu 复查（睡死由 final
-recheck 兜底）：**cond -44ns（187.8）但 mutex_cont +40ns（83-88.7）**——
-mutex 争抢下 WAITER 计数几乎常置，探针必 miss 只多一次 load，且与
-final recheck 叠加互相破坏时序。已回退探针、保留 recheck。
-cond 的 probe 收益（187.8 vs 230）留待 cond 专项线复用。
+unlocker fast CAS 后加 state==0 探针、命中则跳过 mu 复查：**cond -44ns
+（187.8）但 mutex_cont +40ns（83-88.7）**。自适应变体（probe_miss 计数
+超阈值关闭，v12/v12c）实测：ADAPT=4096 → mutex 76.9（probe 命中率极高、
+miss 累计过慢，probe 寿命过长）；ADAPT=256 → mutex 45.6 但 cond 的 probe
+也被关（237.1，收益消失）；字段布局本身 -10ns（v12b 50.3 vs 40.9，
+cache line 邻接 owner_task）。**最终封死原因（正确性）**：probe 命中
+return 后，若 waiter 已在 unlocker 放锁前 suspend，无人 handoff——
+架构性睡死窗口（低概率，90 轮未爆但逻辑存在）。probe 路线全线废弃，
+cond 的 59ns 收益不可安全获取；cond 主攻方向改为 wakeup/调度链。
 
 ### 验证
 - 挂死：cond 0/90、mutex_cont 0/60（timeout 5 单轮）。
