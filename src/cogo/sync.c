@@ -29,10 +29,14 @@
  *     FORBIDDEN. Tokens and self identity are snapshotted BEFORE taking
  *     impl->mu; cogo_wakeup() runs AFTER releasing impl->mu.
  *
- *  5. Blob slots: _cogo_storage[0] is an atomic pointer: 0 = not built,
- *     SLOT_BUSY = a builder is mid-malloc (malloc never suspends; racers
- *     spin or rebuild), anything else = impl pointer. Zero-initialized
- *     storage therefore works, per the COGO_*_INIT contract.
+ *  5. Blob slots: _cogo_storage[0] is a magic sentinel (SLOT_MAGIC);
+ *     _cogo_storage[1] is an atomic pointer: 0 = not built, SLOT_BUSY =
+ *     a builder is mid-malloc (malloc never suspends; racers spin or
+ *     rebuild), any other value = impl pointer. A blob whose first word
+ *     is not SLOT_MAGIC is treated as uninitialized no matter what it
+ *     holds - stale stack garbage can never be dereferenced as an impl.
+ *     Zero-initialized storage works, per the COGO_*_INIT contract.
+ *     cogo_once keeps its own single-word state (low 2 bits) instead.
  *
  * Deadline variants (lock_until/lock_for, cond_wait_for/until, waitgroup
  * wait_ms) return COGO_EUNSUPPORTED until the timer module lands; see
@@ -47,6 +51,10 @@
 #include "os.h"
 
 #define SLOT_BUSY ((uint64_t)-1)
+/* Sentinel in blob word 0: "this blob was built by cogo". Word 1 holds
+ * the impl pointer. Anything else in word 0 (fresh zeroed blob, stale
+ * stack garbage, blob of a different type) reads as uninitialized. */
+#define SLOT_MAGIC 0xC06FC0B1C06FC0B1ULL
 
 /* ------------------------------------------------------------------ */
 /* blob slot helpers                                                   */
@@ -54,35 +62,70 @@
 
 static void *slot_ptr(const uint64_t *blob)
 {
-    uint64_t v = atomic_load((_Atomic uint64_t *)(uintptr_t)blob);
+    if (atomic_load_explicit((_Atomic uint64_t *)(uintptr_t)blob,
+                             memory_order_acquire) != SLOT_MAGIC) {
+        return NULL;                       /* not built by us: garbage    */
+    }
+    uint64_t v = atomic_load_explicit((_Atomic uint64_t *)(uintptr_t)(blob + 1),
+                                      memory_order_relaxed);
     return (v == 0 || v == SLOT_BUSY) ? NULL : (void *)(uintptr_t)v;
 }
 
 /* Build-on-demand. `build` initializes pthread members; must not suspend. */
 static void *slot_lazy_init(uint64_t *blob, size_t impl_size, void (*build)(void *))
 {
-    _Atomic uint64_t *s = (_Atomic uint64_t *)blob;
+    _Atomic uint64_t *hdr  = (_Atomic uint64_t *)(uintptr_t)blob;
+    _Atomic uint64_t *slot = (_Atomic uint64_t *)(uintptr_t)(blob + 1);
     for (;;) {
-        uint64_t v = atomic_load(s);
+        if (atomic_load_explicit(hdr, memory_order_acquire) == SLOT_MAGIC) {
+            uint64_t v = atomic_load_explicit(slot, memory_order_relaxed);
+            if (v == SLOT_BUSY) {
+                cogo_os_yield();
+                continue;
+            }
+            return (void *)(uintptr_t)v;   /* built impl                  */
+        }
+        /* word 0 is not our magic: fresh blob or garbage. A fresh blob
+         * has slot==0 and races through CAS; a garbage blob has garbage
+         * in the slot too and is taken over outright. Concurrent init on
+         * a garbage blob is a caller bug (same as it always was) - only
+         * the failure mode changed, from SEGV to a lost rebuild. */
+        uint64_t v = atomic_load_explicit(slot, memory_order_relaxed);
         if (v == SLOT_BUSY) {
-            cogo_os_yield();
+            cogo_os_yield();               /* someone else is building    */
             continue;
         }
-        if (v != 0) {
-            return (void *)(uintptr_t)v;
+        if (v == 0) {
+            uint64_t expect = 0;
+            if (!atomic_compare_exchange_strong(slot, &expect, SLOT_BUSY)) {
+                cogo_os_yield();           /* someone else is building    */
+                continue;
+            }
         }
-        if (!atomic_compare_exchange_strong(s, &v, SLOT_BUSY)) {
-            continue;                      /* someone else is building    */
+        else {
+            atomic_store_explicit(slot, SLOT_BUSY, memory_order_relaxed);
         }
         void *impl = calloc(1, impl_size);
         if (!impl) {
-            atomic_store(s, 0);            /* release the slot            */
+            atomic_store_explicit(slot, 0, memory_order_relaxed);
             return NULL;
         }
         build(impl);
-        atomic_store(s, (uint64_t)(uintptr_t)impl);
+        atomic_store_explicit(slot, (uint64_t)(uintptr_t)impl, memory_order_relaxed);
+        atomic_store_explicit(hdr, SLOT_MAGIC, memory_order_release);
         return impl;
     }
+}
+
+/* Detach: blob goes back to "unbuilt" so it can be re-inited. hdr first
+ * (new readers see NULL immediately), then the slot word. A caller that
+ * already grabbed the old impl is covered by the graveyard below. */
+static void slot_clear(uint64_t *blob)
+{
+    atomic_store_explicit((_Atomic uint64_t *)(uintptr_t)blob, 0,
+                          memory_order_relaxed);
+    atomic_store_explicit((_Atomic uint64_t *)(uintptr_t)(blob + 1), 0,
+                          memory_order_relaxed);
 }
 
 /* ------------------------------------------------------------------ */
@@ -525,7 +568,7 @@ cogo_result cogo_mutex_destroy(cogo_mutex *m)
     cogo_os_mu_destroy(&mi->mu);
     cogo_os_cv_destroy(&mi->cv_os);
     sync_zomb_add(mi);                 /* a blocked mux_locker may wake on it */
-    atomic_store((_Atomic uint64_t *)m->_cogo_storage, 0);
+    slot_clear(m->_cogo_storage);
     return COGO_OK;
 }
 
@@ -752,7 +795,7 @@ cogo_result cogo_cond_destroy(cogo_cond *c)
     cogo_os_mu_destroy(&ci->mu);
     cogo_os_cv_destroy(&ci->cv_os);
     sync_zomb_add(ci);                 /* a blocked cond_waiter may wake on it */
-    atomic_store((_Atomic uint64_t *)c->_cogo_storage, 0);
+    slot_clear(c->_cogo_storage);
     return COGO_OK;
 }
 
@@ -1080,7 +1123,7 @@ cogo_result cogo_waitgroup_destroy(cogo_waitgroup *wg)
     cogo_os_mu_destroy(&w->mu);
     cogo_os_cv_destroy(&w->cv_os);
     sync_zomb_add(w);                  /* a blocked add() may wake on it */
-    atomic_store((_Atomic uint64_t *)wg->_cogo_storage, 0);
+    slot_clear(wg->_cogo_storage);
     return COGO_OK;
 }
 
@@ -1660,6 +1703,6 @@ cogo_result cogo_rwmutex_destroy(cogo_rwmutex *m)
     cogo_os_mu_destroy(&r->mu);
     cogo_os_cv_destroy(&r->cv_os);
     free(r);
-    atomic_store((_Atomic uint64_t *)m->_cogo_storage, 0);
+    slot_clear(m->_cogo_storage);
     return COGO_OK;
 }

@@ -302,6 +302,38 @@ T_TEST(wg_late_done_outlives_blob)
     T_REQUIRE(t_wait_idle());
 }
 
+/* issues/blob-init-zero-contract: garbage before init() used to be
+ * dereferenced as an impl pointer (SEGV on -O2). With the SLOT_MAGIC
+ * sentinel, a first word that is not our magic reads as uninitialized
+ * and lazy-init rebuilds - a caller that forgot the zero-init still
+ * works. One case per blob kind that shares the slot helpers. */
+T_TEST(blob_garbage_init_rebuilds)
+{
+    T_REQUIRE(t_ensure_started());
+
+    cogo_waitgroup wg;
+    memset(&wg, 0xAA, sizeof wg);        /* classic stack garbage */
+    T_REQUIRE_EQ(cogo_waitgroup_init(&wg), COGO_OK);
+    atomic_store(&g_wg_done, 0);
+    T_REQUIRE_EQ(cogo_waitgroup_go(&wg, t_wg_task, NULL), COGO_OK);
+    T_CHECK_EQ(cogo_waitgroup_wait(&wg), COGO_OK);
+    T_CHECK_EQ(atomic_load(&g_wg_done), 1);
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(cogo_waitgroup_destroy(&wg), COGO_OK);
+
+    cogo_mutex m;
+    memset(&m, 0x5A, sizeof m);
+    T_REQUIRE_EQ(cogo_mutex_init(&m), COGO_OK);
+    T_REQUIRE_EQ(cogo_mutex_lock(&m), COGO_OK);
+    T_REQUIRE_EQ(cogo_mutex_unlock(&m), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_destroy(&m), COGO_OK);
+
+    cogo_cond c;
+    memset(&c, 0x5A, sizeof c);
+    T_REQUIRE_EQ(cogo_cond_init(&c), COGO_OK);
+    T_CHECK_EQ(cogo_cond_destroy(&c), COGO_OK);
+}
+
 /* ---- once ----------------------------------------------------------- */
 
 static cogo_once  g_once;
@@ -522,6 +554,7 @@ T_CASE(wg_go_waits_for_all)
 T_CASE(wg_wait_ms_times_out)
 T_CASE(wg_wait_ms_wakes_on_done)
 T_CASE(wg_late_done_outlives_blob)
+T_CASE(blob_garbage_init_rebuilds)
 T_CASE(once_runs_exactly_once)
 T_CASE(rwmutex_rlock_wlock)
 T_CASE(sync_null_args_reject)
