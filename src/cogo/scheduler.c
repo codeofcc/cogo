@@ -284,8 +284,47 @@ static void *worker_main(void *arg)
     tls_worker_fiber = cogo_tsan_fiber_current();
 #endif
 
+    /* The task jumped back from on the previous iteration, carried into
+     * the loop-top settle pass. Settle and pop now share ONE g_lock
+     * window (previously: lock/settle/unlock, lock/pop/unlock - two
+     * round trips per handoff). Same operations, same ordering, fewer
+     * global-lock admissions; between settle and pop no other worker
+     * can interleave anymore. */
+    cogo_task *settled = NULL;
+    cogo_transfer back;
+
     for (;;) {
         cogo_os_mu_lock(&cogo_g_lock);
+
+        if (settled) {
+            cogo_task *T = settled;
+            tls_task = NULL;
+            tls_sched = NULL;
+            tls_token.task_id = 0;
+            tls_token.epoch = 0;
+
+            if (T->state == COGO_TASK_DONE) {
+#if defined(COGO_TSAN)
+                cogo_tsan_fiber_free(T->tsan_fiber);
+#endif
+                free(T->stack);
+                free(T);
+            } else {
+                T->handle = back.fctx; /* the only place a handle is written */
+                /* a canceled task must resume so its waiter can observe it */
+                if (T->requeue_hint || T->wake_flag || T->canceled) {
+                    T->requeue_hint = 0;
+                    T->wake_flag = 0;
+                    T->state = COGO_TASK_READY;
+                    queue_push_locked(s, T);
+                    cogo_sched_signal(s);
+                } else {
+                    T->state = COGO_TASK_PARKED;
+                }
+            }
+            settled = NULL;
+        }
+
         while (!s->qhead && s->state != COGO_SCHED_STOPPED) {
             cogo_os_cv_wait(&s->cv, &cogo_g_lock);
         }
@@ -312,6 +351,7 @@ static void *worker_main(void *arg)
         tls_token.epoch = T->epoch;
         cogo_fctx h = T->handle;
 
+        settled = T; /* the next loop-top pass settles this task */
         cogo_os_mu_unlock(&cogo_g_lock);
 
         /* `then` runs on the resuming thread, before the coroutine
@@ -320,35 +360,9 @@ static void *worker_main(void *arg)
             then_fn(then_ctx);
         }
 
-        cogo_transfer t = cogo_ctx_jump(h, T, COGO_TSAN_FIBER_OF(T));
-
-        /* back from the task: parked, yielded, or finished */
-        cogo_os_mu_lock(&cogo_g_lock);
-        tls_task = NULL;
-        tls_sched = NULL;
-        tls_token.task_id = 0;
-        tls_token.epoch = 0;
-
-        if (T->state == COGO_TASK_DONE) {
-#if defined(COGO_TSAN)
-            cogo_tsan_fiber_free(T->tsan_fiber);
-#endif
-            free(T->stack);
-            free(T);
-        } else {
-            T->handle = t.fctx; /* the only place a handle is written */
-            /* a canceled task must resume so its waiter can observe it */
-            if (T->requeue_hint || T->wake_flag || T->canceled) {
-                T->requeue_hint = 0;
-                T->wake_flag = 0;
-                T->state = COGO_TASK_READY;
-                queue_push_locked(s, T);
-                cogo_sched_signal(s);
-            } else {
-                T->state = COGO_TASK_PARKED;
-            }
-        }
-        cogo_os_mu_unlock(&cogo_g_lock);
+        back = cogo_ctx_jump(h, T, COGO_TSAN_FIBER_OF(T));
+        /* back from the task: parked, yielded, or finished - the loop
+         * top re-locks and settles it together with the next pop. */
     }
     /* tls_worker_fiber is the implicit fiber of this OS thread - TSan
      * owns its lifetime; nothing to free here. */

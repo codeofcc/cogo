@@ -943,6 +943,12 @@ static swait *cond_take_all_locked(cond_impl *ci, int *n_coros)
     ci->q.head = ci->q.tail = NULL;
     *n_coros = ci->nwait;
     ci->nwait = 0;
+    /* Same grant marking as notify_one's dequeue: every waiter on this
+     * chain was dequeued by the notify, so none of them pays for the
+     * unlink pass after resuming. */
+    for (swait *w = list; w; w = w->next) {
+        w->granted = 1;
+    }
     return list;
 }
 
@@ -1032,12 +1038,18 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
     cogo_mutex_unlock(m);                    /* release while parked     */
     cogo_suspend();
 
-    /* Resumed: notify_one may already have unlinked us. */
-    cogo_os_mu_lock(&ci->mu);
-    if (swait_unlink(&ci->q, &w)) {
-        ci->nwait--;               /* only if notify did not already   */
+    /* Resumed. A notify that dequeued us already marked granted=1 under
+     * ci->mu while our stack was parked (the wakeup -> resume chain
+     * orders the read); only a resume that did NOT come from a notify
+     * dequeue - cancel, a public cogo_wakeup on our token - can still
+     * find us queued, and only that path pays for the unlink pass. */
+    if (!w.granted) {
+        cogo_os_mu_lock(&ci->mu);
+        if (swait_unlink(&ci->q, &w)) {
+            ci->nwait--;               /* only if notify did not already   */
+        }
+        cogo_os_mu_unlock(&ci->mu);
     }
-    cogo_os_mu_unlock(&ci->mu);
 
     cogo_result r = cogo_mutex_lock(m);/* retake; may re-park            */
     if (r != COGO_OK) {
@@ -1086,6 +1098,7 @@ int cogo_cond_notify_one(cogo_cond *c)
             ci->q.tail = NULL;
         }
         ci->nwait--;
+        w->granted = 1;                /* dequeued: waiter's cleanup pass  */
     } else if (ci->n_os > 0) {
         /* Mint the wake ticket BEFORE the signal: the waiter consumes
          * it under ci->mu, so a signal landing in the n_os++..cv_wait
