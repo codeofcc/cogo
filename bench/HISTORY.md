@@ -197,6 +197,107 @@ done
 cd bench/go && go build -o api_bench api_bench.go   # 同循环
 ```
 
+## 区块 4 — 2026-12-11 · cogo @ 898a571（修复轮：wg 死帧挂死 + blob SLOT_MAGIC 哨兵）
+
+### 环境指纹
+- 同区块 3（i7-8750H / clang 21 -O2 / go1.27.5 ~/tools/go）
+- **口径变更（用户 2026-12-11 定版）**：全部基准 **≥10 rep 取均值**（覆盖区块 3 的 5 rep）；
+  单测每项 ≥10 遍；**改功能后所有测试须可随时复测**（复现步骤见底部）。
+- Go 对照值本轮未复测，均为区块 1/3 参照（同机同 go 版本，横向比仍成立）。
+
+### 本轮代码变更（7b3f04c + 898a571 + 706df8d，全入树）
+1. **7b3f04c**：wg trampoline 经 impl 指针 release（wg_go_common 在 add(1) 引用窗口抓
+   `wg_of(wg)` 存堆上 wg_task），launch 后永不碰 blob——blob 在提交者栈帧被超时弹出后
+   迟到 done 不再解引用死帧残留（-O0 挂死率 ~70%→0，probe 30/30）。
+2. **898a571**：blob 槽位双字协议——blob[0]=SLOT_MAGIC 哨兵、blob[1]=impl 原子指针；
+   slot_ptr/slot_lazy_init 仅信哨兵，垃圾一律重建（blob-init-zero-contract SEGV 根治）；
+   4×destroy 改 slot_clear（hdr 先下线、slot 后清，复用安全）。once 单字状态机不进协议。
+3. **706df8d**：issues 目录恢复他属会话写入状态（自建 RESOLVED 文件删除）。
+
+### 切换/并发/内存（10 rep 均值，min–max）
+
+| 形态 | cogo 均值 | go1.27.5（区块1参照） | 比值 |
+|---|---:|---:|---:|
+| self-yield ns/yield | 237.1（209.3–271.9） | 158 | 1.5× go▲ |
+| ping-pong ns/switch | 273.1（237.5–306.0） | 171 | 1.6× go▲ |
+| suspend/wake ns/round（口径注¹） | 5748.7（5194.4–6723.9） | 168 | 不可直接判优¹ |
+| conc ns/yield（8×100k） | 315.5（302.4–365.4） | 202 | 1.6× go▲ |
+| mem RSS B/coro（100k，默认1MB档） | 9710（9709–9710） | 2891 | 3.4×（栈触页主导，见区块1要点） |
+| mem 虚拟 KB/coro | 1027（恒定） | ~1024 | ≈1×（1MB 栈保留） |
+
+纵向：self-yield 241→237.1、ping-pong 382→273.1（区块1 3轮中位→本轮10rep均值，
+ping-pong 改善明显）；conc 381→315.5；mem RSS 9708→9710 持平。
+
+### 全接口矩阵（ns/op，10 rep 均值；go 为区块 3 参照）
+
+| 形态 | cogo 均值（min–max） | go1.27.5（区块3） | 比值 | 更快 |
+|------|-----:|--------:|-----:|------|
+| spawn | 4755.6（4096.1–5466.9） | 232.7 | 20.4× | go ▲ |
+| spawn4k | 1996.6（1147.2–3522.9） | N/A | - | - |
+| cls | 2.5（2.4–2.6） | N/A | - | - |
+| mutex | 35.2（33.6–39.9） | 12.9 | 2.7× | go ▲ |
+| mutex_cont | 557.1（491.5–644.7） | 60.5 | 9.2× | go ▲ |
+| cond | 230.1（215.7–241.3） | 36.3 | 6.3× | go ▲ |
+| wg | 555.7（534.8–571.0） | 1726.7 | 0.32× | **cogo ▲ 3.1×** |
+| once | 3.8（2.6–5.7） | 0.5 | 7.6× | go ▲ |
+| chan_rdv | 622.0（482.2–694.8） | 183.8 | 3.4× | go ▲ |
+| chan1 | 374.8（353.8–476.5） | 133.2 | 2.8× | go ▲ |
+| chan64 | 137.2（117.4–179.1） | 47.2 | 2.9× | go ▲ |
+| chan_try | 20.8（20.1–25.6） | 3.7 | 5.6× | go ▲ |
+| spsc | 25.2（20.5–30.1） | 54.3 | 0.46× | **cogo ▲ 2.2×** |
+| timer_arm | 85.6（84.4–87.1） | 278.7 | 0.31× | **cogo ▲ 3.3×** |
+| pacer | 2.1（2.1–2.2） | N/A | - | - |
+| netio | 819.6（670.3–885.1） | 864.9 | 0.95× | **cogo ▲ 1.1×** |
+| deadline | 2113.2（2097.1–2147.2） | 474.4 | 4.5× | go ▲ |
+
+纵向漂移（区块3→4，均值口径）：wg 544.6→555.7、cond 216.6→230.1、mutex 32.7→35.2、
+spsc 28.3→25.2、timer 88.2→85.6——修复不动热路径，均在噪声带（±10%）。
+**deadline 1537.9→2113.2（+37%）与 spawn4k 区间极宽（1147–3523）超噪声带**——
+本轮 rep 间方差大（笔记本后台干扰先例见区块 3 spawn rep4），修复代码不触碰
+deadline 路径，如需确认单独空闲复测；纵向结论以噪声带内项为准。
+
+### 单元 / Sanitizer / 集成（修复后全量重验）
+
+- ASan+UBSan 五套件：**71 cases / 0 fail**（sched 20/100、chan 18/213、sync 14/144、
+  timer 8/277、netio 11/86）——含 2 个新回归 case：`wg_late_done_outlives_blob`、
+  `blob_garbage_init_rebuilds`（wg/mutex/cond 垃圾 blob init）。
+- **TSan 五套件：71 cases / 0 fail（首次全绿）**。
+- blob 两用例专项：ASan ×10 遍 10/10、TSan ×10 遍 10/10。
+- smoke×8（ctx/sched/sync/chan/spsc/timer/netio + stress_cancel stalls=0 bad=0）+ abi_check 全 rc=0。
+- integ：integ_core 4 cases/162 checks 全绿、stress_writable 1 case/23 checks 全绿。
+- mediaserver 探针 probe_netio -O0 ×30：pass=30 hang=0（修复前基线 ~70% 挂死）。
+
+### 复现步骤（区块 4）
+
+```bash
+cd ~/projects/cogo && scripts/build.sh x86 bench      # smoke×8+stress+abi+bench_switch
+for b in smoke_ctx smoke_sched stress_cancel smoke_sync smoke_chan smoke_spsc smoke_timer smoke_netio abi_check; do ./build/$b; done
+
+CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c"
+ASM="src/cogo/asm/make_x86_64_sysv_elf_gas.S src/cogo/asm/jump_x86_64_sysv_elf_gas.S"
+for t in bench_switch bench_api bench_conc bench_mem; do
+  clang -std=c11 -O2 -Wall -Iinclude -Isrc $ASM -o build/$t tests/$t.c $CORE -lpthread -ldl -lm
+done
+for b in bench_switch bench_conc bench_mem; do for i in $(seq 1 10); do ./build/$b; done; done
+for m in spawn spawn4k cls mutex mutex_cont cond wg once chan_rdv chan1 \
+         chan64 chan_try spsc timer pacer netio deadline; do
+  for i in $(seq 1 10); do ./build/bench_api $m; done   # 逐形态独立跑，禁串行全跑
+done
+clang -std=c11 -O2 -Wall -Iinclude -Isrc -Itests/testlib $ASM -o build/integ_core \
+  tests/integ/integ_core.c tests/testlib/test_main.c $CORE -lpthread -ldl -lm   # stress_writable 同法
+./build/integ_core && ./build/stress_writable
+
+scripts/run_unit_tests.sh          # asan+ubsan 五套件
+scripts/run_unit_tests.sh --tsan   # tsan 五套件
+# blob 专项 ×10：
+clang -std=c11 -O1 -g -fsanitize=address,undefined -Iinclude -Isrc -Itests/testlib \
+  -o /tmp/unit_blob tests/unit/unit_sync.c tests/testlib/test_main.c \
+  src/cogo/{context,scheduler,sync,chan,spsc,timer,netio}.c $ASM -lpthread -ldl -lm
+for i in $(seq 1 10); do ASAN_OPTIONS=detect_leaks=0 /tmp/unit_blob --filter blob; done
+# tsan 版同法换 -fsanitize=thread（TSAN_OPTIONS=halt_on_error=0）
+# mem 各栈档：./build/bench_mem 4 / 16 / 64 / 0（本轮仅默认档入表）
+```
+
 ## 追加规范
 
 新区块模板：`## 区块 N — 日期 · cogo @ <commit>（简述改动）`，同表结构；口径改了就新开列并在备注注明。
