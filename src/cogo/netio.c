@@ -29,6 +29,17 @@
  */
 #define _GNU_SOURCE /* for SYS_* and accept4 constants via headers */
 
+/* This TU must compile with glibc's _FORTIFY_SOURCE inline wrappers off.
+ * Consumers (e.g. a CMake superproject) often build every source with
+ * -D_FORTIFY_SOURCE=2/3; then header inlines redirect our own calls to the
+ * hook names read/recv/recvfrom/poll into __*_chk -- the very symbols the
+ * wrappers below define, i.e. infinite recursion. The #undef only affects
+ * this file; caller code keeps its fortify level and reaches the same hooks
+ * through the __*_chk wrappers. */
+#ifdef _FORTIFY_SOURCE
+#undef _FORTIFY_SOURCE
+#endif
+
 #include "cogo/netio.h"
 #include "cogo/sync.h" /* cogo_mutex: DNS serialization (libgo g_dns_mtx) */
 
@@ -1233,6 +1244,49 @@ COGO_EXPORT int poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
         }
     }
     return orig_poll(fds, nfds, timeout_ms);
+}
+
+/* FORTIFY_SOURCE wrappers.
+ *
+ * gcc -D_FORTIFY_SOURCE>=2 (Ubuntu default at -O1+) rewrites a caller's
+ * read/recv/recvfrom/poll into __read_chk/__recv_chk/__recvfrom_chk/__poll_chk
+ * whenever the buffer size is known at compile time. Those are DIFFERENT
+ * symbols: without definitions here a fortified caller binds straight to
+ * libc, bypassing every hook -- the syscall returns raw EAGAIN, nothing
+ * parks, and reads of the hook table still say "on". This exact gap is what
+ * looked like "hook recv/send dead on static link" (2026-12-11 issue).
+ *
+ * glibc's inline checks (n <= buflen, fdslen >= nfds) already ran before we
+ * are called, so the extra size parameters are dropped here and each wrapper
+ * forwards to the same-name hook above, whose 3-condition dispatch decides
+ * between the coroutine API and the original. glibc does not fortify
+ * send/sendto/recvmsg/sendmsg, and ppoll has no hook, so those need none. */
+COGO_EXPORT ssize_t __read_chk(int fd, void *buf, size_t n, size_t buflen) {
+    (void)buflen;
+    return read(fd, buf, n);
+}
+COGO_EXPORT ssize_t __recv_chk(int fd, void *buf, size_t n, size_t buflen,
+                               int flags) {
+    (void)buflen;
+    return recv(fd, buf, n, flags);
+}
+COGO_EXPORT ssize_t __recvfrom_chk(int fd, void *buf, size_t n, size_t buflen,
+                                   int flags, struct sockaddr *src,
+                                   socklen_t *slen) {
+    (void)buflen;
+    return recvfrom(fd, buf, n, flags, src, slen);
+}
+COGO_EXPORT int __poll_chk(struct pollfd *fds, nfds_t nfds, int timeout_ms,
+                           size_t fdslen) {
+    (void)fdslen;
+    return poll(fds, nfds, timeout_ms);
+}
+COGO_EXPORT int __ppoll_chk(struct pollfd *fds, nfds_t nfds,
+                            const struct timespec *tmo, const sigset_t *ss,
+                            size_t fdslen) {
+    /* no coroutine path for ppoll (sigmask); forward raw like unhooked calls */
+    (void)fdslen;
+    return ppoll(fds, nfds, tmo, ss);
 }
 COGO_EXPORT int select(int nfds, fd_set *r, fd_set *w, fd_set *e,
                        struct timeval *tv) {
