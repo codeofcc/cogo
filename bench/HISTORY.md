@@ -370,3 +370,55 @@ for i in $(seq 1 10); do /tmp/b_api_v9 cond; done
 for i in $(seq 1 90); do timeout 5 /tmp/b_api_v9 cond >/dev/null 2>&1 || echo hang; done
 bash scripts/test_unit.sh            # ASan 五套件；--tsan 同法
 ```
+
+## 区块 6 · v11a：park 前 final recheck —— mutex_cont 首次反超 go（2026-12-11，4cdfb21）
+
+### 改动（src/cogo/sync.c，3 处）
+1. **协程 slow 路径**（push+WAITER add 之后、mu_unlock+suspend 之前）：mu 内 final
+   recheck——state 无 LOCKED 则 exact-state CAS 自取 + 自出队（swait_unlink +
+   WAITER sub）+ return。语义：unlocker 的 fast release CAS 落在「我的 claim CAS
+   之后、suspend 之前」时锁此刻是空的，自己拿走，不睡在已经发生的唤醒上。
+2. **OS 线程 slow 路径**（fetch_add WAITER 之后、mu_unlock→cv_wait 之前）：同款
+   final check——cv_wait 无超时，漏唤醒=永挂，此处必须闭合。
+3. unlocker 复查分支保持原样（probe 变体实测否决，见下）。
+
+### 机理
+sleep 窗口 race：locker 在 mu 内 claim CAS 见 LOCKED → 入队 → suspend；
+unlocker 的 fast CAS（无锁）在 locker 持 mu 期间放锁。v9 靠 unlocker 侧
+mu 复查兜底（每 unlock ~20ns）。v11a 把兜底搬到 locker 侧 park 前
+（slow 路径本就在 mu 内，只加 load+CAS），unlocker 的 mu 往返在稳态
+（state==0 放锁）整段消失。
+
+### 实测（12 核 i7-8750H，同窗交替 rep）
+| 版本 | mutex_cont | cond |
+|---|---|---|
+| v9（区块 5） | 69.0 | 232.2 |
+| **v11a** | **49.6**（10 交替 rep，min 21.7 / max 75.3；20-rep 49.5） | ~230-245（持平/微亏） |
+| go（同窗重测） | **60.6**（min 53.6 / max 72.7） | 35.9 |
+
+- **mutex_cont 首次反超 go（-18%）**；较 v9 -28%。
+- go 基准跨日漂移：档案 42.6 → 今日 62.5/60.6（同窗交替为准）。
+- 方差仍大（21.7-75.3）：调度相位随机，均值口径不变。
+
+### probe 变体否决记录（防重走）
+unlocker fast CAS 后加 state==0 探针、命中则跳过 mu 复查（睡死由 final
+recheck 兜底）：**cond -44ns（187.8）但 mutex_cont +40ns（83-88.7）**——
+mutex 争抢下 WAITER 计数几乎常置，探针必 miss 只多一次 load，且与
+final recheck 叠加互相破坏时序。已回退探针、保留 recheck。
+cond 的 probe 收益（187.8 vs 230）留待 cond 专项线复用。
+
+### 验证
+- 挂死：cond 0/90、mutex_cont 0/60（timeout 5 单轮）。
+- unit ASan + TSan：71 cases / 820 checks 全绿。
+- ctest 6/7：smoke_sync 首次 0 failures（9230ce8 双记账修复生效）；
+  唯一红 = smoke_netio 两处基线既有 fd 语义（独立 netio 线）。
+
+### 复现步骤（区块 6）
+```bash
+cd ~/projects/cogo
+CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c"
+ASM="src/cogo/asm/make_x86_64_sysv_elf_gas.S src/cogo/asm/jump_x86_64_sysv_elf_gas.S"
+clang -std=c11 -O2 -Iinclude -Isrc -o /tmp/b_api_v11a tests/bench_api.c $CORE $ASM -lpthread -ldl -lm
+# 同窗交替（机器漂移防稀释）：
+for i in $(seq 1 10); do /tmp/b_api_v11a mutex_cont; (cd bench/go && go run api_bench.go mutex_cont); done
+```
