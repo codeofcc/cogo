@@ -586,7 +586,9 @@ static void test_deadline_unsupported(void)
     CHECK(cogo_cond_wait_for_ms(&cv, &m, 1, NULL, NULL) == COGO_EUNSUPPORTED,
           "cond_wait_for_ms");
     cogo_waitgroup wg = COGO_WAITGROUP_INIT;
-    CHECK(cogo_waitgroup_wait_ms(&wg, 1) == COGO_EUNSUPPORTED, "wg wait_ms");
+    /* wait_ms is implemented now (it used to be a stub returning
+     * COGO_EUNSUPPORTED); a zero-count group returns immediately. */
+    CHECK(cogo_waitgroup_wait_ms(&wg, 1) == COGO_OK, "wg wait_ms");
 }
 
 /* ---------------------------------------------------------------- */

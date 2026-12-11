@@ -1100,6 +1100,18 @@ cogo_result cogo_waitgroup_add(cogo_waitgroup *wg, int delta)
 static void wg_release(wg_impl *w)
 {
     cogo_os_mu_lock(&w->mu);
+    if (w->count <= 0) {
+        /* Caller bug: the task already called done() itself (double
+         * decrement on an auto-done task), or add() underflowed. cogo_
+         * waitgroup_add validates and refuses; this trampoline path had
+         * no such floor and silently took the counter to -1, which makes
+         * count != 0 forever -> a wait that starts after the double-done
+         * parks on cv_os and never wakes (observed live: mediaserver
+         * player-close join hang; bare wait test hung on 2fc4b2f+).
+         * Match add()'s contract: refuse, leave the counter unchanged. */
+        cogo_os_mu_unlock(&w->mu);
+        return;
+    }
     w->count--;
     if (w->count == 0) {
         wg_wake_zero(w);

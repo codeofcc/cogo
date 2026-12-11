@@ -250,7 +250,13 @@ static void task_tramp(cogo_transfer t)
     self->epoch++;
     reg_remove_locked(self);
     self->sched->live--;
-    atomic_fetch_add(&g_stat_done, 1);
+    /* Canceled tasks were already counted at the cancel point (g_stat_
+     * canceled); counting done here too would break the stats invariant
+     * done + canceled <= created (observed live: smoke_sync "done+canceled
+     * <= created" failed on every run since the cancel-stats went in). */
+    if (!self->canceled) {
+        atomic_fetch_add(&g_stat_done, 1);
+    }
     cogo_os_mu_unlock(&cogo_g_lock);
 
     if (r != COGO_OK) {
@@ -786,6 +792,7 @@ cogo_result cogo_task_cancel(cogo_id task_id)
         set_errf("task_cancel: no task %llu", (unsigned long long)task_id);
         return COGO_ENOENT;
     }
+    int was_canceled = T->canceled;   /* cancel is idempotent: count once */
     switch (T->state) {
     case COGO_TASK_READY: {
         if (T->wake_flag) {
@@ -793,7 +800,9 @@ cogo_result cogo_task_cancel(cogo_id task_id)
              * be queued after and must run to observe the cancel */
             T->canceled = 1;
             T->epoch++;
-            atomic_fetch_add(&g_stat_canceled, 1);
+            if (!was_canceled) {
+                atomic_fetch_add(&g_stat_canceled, 1);
+            }
             r = COGO_OK;
             break;
         }
@@ -806,7 +815,9 @@ cogo_result cogo_task_cancel(cogo_id task_id)
              * the body unwinds cooperatively. */
             T->canceled = 1;
             T->epoch++;
-            atomic_fetch_add(&g_stat_canceled, 1);
+            if (!was_canceled) {
+                atomic_fetch_add(&g_stat_canceled, 1);
+            }
             r = COGO_OK;
             break;
         }
@@ -829,10 +840,12 @@ cogo_result cogo_task_cancel(cogo_id task_id)
         }
         T->state = COGO_TASK_DONE;
         T->epoch++;
+        if (!was_canceled) {
+            atomic_fetch_add(&g_stat_canceled, 1);
+        }
         T->canceled = 1;
         reg_remove_locked(T);
         s->live--;
-        atomic_fetch_add(&g_stat_canceled, 1);
         to_free = T;
         r = COGO_OK;
         break;
@@ -848,12 +861,16 @@ cogo_result cogo_task_cancel(cogo_id task_id)
         }
         /* SUSPENDING: the worker finishing the park requeues canceled
          * tasks (worker checks T->canceled), so this always resumes. */
-        atomic_fetch_add(&g_stat_canceled, 1);
+        if (!was_canceled) {
+            atomic_fetch_add(&g_stat_canceled, 1);
+        }
         r = COGO_OK;
         break;
     case COGO_TASK_RUNNING:
+        if (!was_canceled) {
+            atomic_fetch_add(&g_stat_canceled, 1);
+        }
         T->canceled = 1;
-        atomic_fetch_add(&g_stat_canceled, 1);
         r = COGO_OK; /* runs to completion; poll cogo_task_canceled() */
         break;
     default: /* DONE */
