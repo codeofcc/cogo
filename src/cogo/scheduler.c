@@ -97,6 +97,81 @@ static void set_errf(const char *fmt, ...)
     va_end(ap);
 }
 
+/* ---- per-thread stack cache (Go per-P mcache model) --------------- */
+/* Coroutine stacks are uniform, large (default 64KiB) allocations with a
+ * strictly paired alloc/free lifecycle. The worker that POPS a task
+ * takes its stack from ITS OWN thread-local list and the worker that
+ * finishes it returns it there - a stack buffer never crosses threads.
+ * History (2026-12-11, A/B'd on the bench): a producer-side allocation
+ * (with or without a global recycled list) put the 64KiB malloc/free on
+ * 3-way concurrent glibc arena paths; arena-segment grow/trim churn
+ * (strace: 1MiB heap-segment mmap/munmap storms, brk 4.5x) made spawn
+ * ~2x slower than the all-under-g_lock baseline. The per-thread cache
+ * removes the shared allocator from the hot path entirely: after
+ * warm-up a spawn run makes no 64KiB malloc calls at all.
+ * Bounded: at most COGO_STACK_TLS_CAP buffers per thread (overflow
+ * frees to malloc). Workers drain their list at exit; non-worker
+ * threads never put (the cancel/failure paths free directly), so
+ * nothing leaks. */
+
+#define COGO_STACK_TLS_CAP 8
+
+typedef struct cogo_stack_node {
+    struct cogo_stack_node *next;
+    uint32_t size;
+} cogo_stack_node;
+
+static COGO_THREAD_LOCAL cogo_stack_node *tls_stack_fl;
+static COGO_THREAD_LOCAL unsigned tls_stack_n;
+static COGO_THREAD_LOCAL uint32_t tls_stack_fl_size;
+
+static void tls_stack_drop_all(void)
+{
+    cogo_stack_node *n = tls_stack_fl;
+    while (n) {
+        cogo_stack_node *nx = n->next;
+        free(n);
+        n = nx;
+    }
+    tls_stack_fl = NULL;
+    tls_stack_n = 0;
+    tls_stack_fl_size = 0;
+}
+
+/* worker-side, after pop before the task runs. NULL = nothing usable
+ * (cache empty or size class switched); the caller mallocs. */
+static void *tls_stack_take(uint32_t size)
+{
+    if (tls_stack_fl && tls_stack_fl_size == size) {
+        cogo_stack_node *n = tls_stack_fl;
+        tls_stack_fl = n->next;
+        tls_stack_n--;
+        return (void *)n;
+    }
+    if (tls_stack_fl) {
+        tls_stack_drop_all();
+    }
+    return NULL;
+}
+
+/* worker-side, from the DONE settle. */
+static void tls_stack_put(void *stack, uint32_t size)
+{
+    cogo_stack_node *n = (cogo_stack_node *)stack;
+    if (tls_stack_fl && tls_stack_fl_size != size) {
+        tls_stack_drop_all();
+    }
+    if (tls_stack_n < COGO_STACK_TLS_CAP) {
+        n->next = tls_stack_fl;
+        n->size = size;
+        tls_stack_fl = n;
+        tls_stack_n++;
+        tls_stack_fl_size = size;
+    } else {
+        free(n);
+    }
+}
+
 static void lazy_init_locked(void)
 {
     if (g_lib_state == LIB_UNINIT) {
@@ -308,6 +383,13 @@ static cogo_task *runq_pop(cogo_scheduler *s, int me, int nt)
         return t;
     }
 
+    /* No spin-before-park: it was A/B'd (2026-12-11) and lost outright -
+     * spawn +6x vs this park-immediately form and a cond livelock under
+     * CPU pressure (spinning workers starve the producers' OS threads).
+     * The park+signal handoff is cheap: the signal only fires when a
+     * worker is actually parked (sleepers gate), and the producer's
+     * push rate paces the wakeups. */
+
     cogo_os_mu_lock(&q->mu);
     atomic_fetch_add_explicit(&q->sleepers, 1, memory_order_relaxed);
     /* Park loop: re-check lane + FIFO under mu every wakeup and only
@@ -464,7 +546,13 @@ static void worker_settle_locked(cogo_scheduler *s, cogo_task *S,
 #if defined(COGO_TSAN)
         cogo_tsan_fiber_free(S->tsan_fiber);
 #endif
-        free(S->stack);
+        if (S->stack) {
+            if (g_options.stack_malloc_fn) {
+                free(S->stack); /* custom allocator pairs with free */
+            } else {
+                tls_stack_put(S->stack, S->stack_size);
+            }
+        }
         free(S);
     } else {
         S->handle = back_fctx; /* the only place a handle is written */
@@ -562,7 +650,6 @@ static void *worker_main(void *arg)
         tls_sched = T->sched;
         tls_token.task_id = T->id;
         tls_token.epoch = T->epoch;
-        cogo_fctx h = T->handle;
 
         settled = T; /* the next loop-top pass settles this task */
         cogo_os_mu_unlock(&cogo_g_lock);
@@ -573,10 +660,41 @@ static void *worker_main(void *arg)
             then_fn(then_ctx);
         }
 
+        /* First run of this task takes the stack from THIS worker's TLS
+         * cache (fill_task_stack): T is RUNNING, exclusively owned by
+         * this worker, so the racy fields are safe to write unlocked. */
+        if (!T->stack) {
+            T->stack = tls_stack_take(T->stack_size);
+            if (!T->stack) {
+                T->stack = malloc(T->stack_size);
+            }
+            if (!T->stack) {
+                /* stack OOM: retire without running; waiters observe
+                 * DONE. Count as canceled to keep done+canceled<=created. */
+                cogo_os_mu_lock(&cogo_g_lock);
+                T->state = COGO_TASK_DONE;
+                T->canceled = 1;
+                T->epoch++;
+                reg_remove_locked(T);
+                T->sched->live--;
+                atomic_fetch_add(&g_stat_canceled, 1);
+                cogo_os_mu_unlock(&cogo_g_lock);
+                settled = NULL;
+                continue;
+            }
+            T->handle = cogo_ctx_make((char *)T->stack + T->stack_size,
+                                      T->stack_size, task_tramp);
+#if defined(COGO_TSAN)
+            T->tsan_fiber = cogo_tsan_fiber_new();
+#endif
+        }
+        cogo_fctx h = T->handle;
+
         back = cogo_ctx_jump(h, T, COGO_TSAN_FIBER_OF(T));
         /* back from the task: parked, yielded, or finished - the loop
          * top re-locks and settles it together with the next pop. */
     }
+    tls_stack_drop_all();
     /* tls_worker_fiber is the implicit fiber of this OS thread - TSan
      * owns its lifetime; nothing to free here. */
     return NULL;
@@ -866,15 +984,6 @@ static cogo_task *task_alloc_locked(cogo_scheduler *s, cogo_task_fn fn,
         free(t);
         return NULL;
     }
-    if (g_options.stack_malloc_fn) {
-        t->stack = g_options.stack_malloc_fn(stack_size);
-    } else {
-        t->stack = malloc(stack_size);
-    }
-    if (!t->stack) {
-        free(t);
-        return NULL;
-    }
     t->stack_size = stack_size;
     t->fn = fn;
     t->ctx = ctx;
@@ -882,21 +991,33 @@ static cogo_task *task_alloc_locked(cogo_scheduler *s, cogo_task_fn fn,
     t->sched = s;
     t->id = atomic_fetch_add(&g_id_counter, 1) + 1;
     t->state = COGO_TASK_READY;
-    t->handle = cogo_ctx_make((char *)t->stack + stack_size, stack_size,
-                              task_tramp);
-    if (!t->handle) {
-        free(t->stack);
-        free(t);
-        return NULL;
-    }
+    if (g_options.stack_malloc_fn) {
+        /* custom allocator: allocate at create time, as before */
+        t->stack = g_options.stack_malloc_fn(stack_size);
+        if (!t->stack) {
+            free(t);
+            return NULL;
+        }
+        t->handle = cogo_ctx_make((char *)t->stack + stack_size, stack_size,
+                                  task_tramp);
+        if (!t->handle) {
+            free(t->stack);
+            free(t);
+            return NULL;
+        }
 #if defined(COGO_TSAN)
-    t->tsan_fiber = cogo_tsan_fiber_new();
-    if (!t->tsan_fiber) {
-        free(t->stack);
-        free(t);
-        return NULL;
-    }
+        t->tsan_fiber = cogo_tsan_fiber_new();
+        if (!t->tsan_fiber) {
+            free(t->stack);
+            free(t);
+            return NULL;
+        }
 #endif
+    }
+    /* malloc path: stack + context are taken by the worker that pops
+     * the task (worker_main) so the 64KiB buffer never crosses threads;
+     * until then stack/handle/tsan_fiber stay NULL (calloc) and every
+     * consumer guards on stack != NULL (cancel, failure, settle). */
     return t;
 }
 
@@ -917,10 +1038,25 @@ static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
         }
     }
 
+    /* Fast path (library already initialized): allocate the task WITHOUT
+     * g_lock. task_alloc touches only thread-safe globals (g_options,
+     * g_id_counter, calloc) - never scheduler state; the 64KiB stack is
+     * allocated later by the worker that pops the task. The racy state
+     * reads only decide whether to pre-allocate; every decision that
+     * matters is re-checked under g_lock, and a wasted task is freed
+     * there. */
+    cogo_task *t = NULL;
+    if (s && g_lib_state == LIB_READY && s->state != COGO_SCHED_STOPPED) {
+        t = task_alloc_locked(s, fn, ctx, stack_size, name);
+    }
     cogo_os_mu_lock(&cogo_g_lock);
     lazy_init_locked();
     if (g_lib_state == LIB_SHUTDOWN) {
         cogo_os_mu_unlock(&cogo_g_lock);
+        if (t) {
+            free(t->stack);
+            free(t);
+        }
         set_errf("go: library is shut down");
         return 0;
     }
@@ -929,14 +1065,20 @@ static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
     }
     if (s->state == COGO_SCHED_STOPPED) {
         cogo_os_mu_unlock(&cogo_g_lock);
+        if (t) {
+            free(t->stack);
+            free(t);
+        }
         set_errf("go: scheduler is stopped");
         return 0;
     }
-    cogo_task *t = task_alloc_locked(s, fn, ctx, stack_size, name);
     if (!t) {
-        cogo_os_mu_unlock(&cogo_g_lock);
-        set_errf("go: cannot allocate task (size %u)", stack_size);
-        return 0;
+        t = task_alloc_locked(s, fn, ctx, stack_size, name);
+        if (!t) {
+            cogo_os_mu_unlock(&cogo_g_lock);
+            set_errf("go: cannot allocate task (size %u)", stack_size);
+            return 0;
+        }
     }
     reg_insert_locked(t);
     s->live++;
@@ -1175,7 +1317,9 @@ cogo_result cogo_task_cancel(cogo_id task_id)
 #if defined(COGO_TSAN)
         cogo_tsan_fiber_free(to_free->tsan_fiber);
 #endif
-        free(to_free->stack);
+        if (to_free->stack) {
+            free(to_free->stack);
+        }
         free(to_free);
     }
     return r;
@@ -1451,6 +1595,8 @@ cogo_result cogo_shutdown(void)
     /* workers joined (or were never started): nothing can still be parked
      * inside a destroyed impl's mu_lock - the graveyard is safe to reap. */
     cogo_sync_zomb_reap();
+    /* every scheduler is stopped and joined: no settle can run anymore;
+     * each worker drained its TLS stack cache at exit */
     return COGO_OK;
 }
 
