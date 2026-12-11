@@ -1,6 +1,8 @@
 /*
  * cogo/internal.h - INTERNAL structures shared by library source files.
- * Not installed, not part of any ABI.
+ * Not installed, not part of any ABI. Do not include from outside the
+ * library: consumer builds see only include/ (src/ is a PRIVATE include
+ * path in CMakeLists.txt).
  *
  * Locking model (v0.1): ONE global mutex g_lock guards every scheduler's
  * run queue, every task's state, and the id registry. Each scheduler has

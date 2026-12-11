@@ -211,23 +211,77 @@ COGO_EXPORT cogo_result cogo_fd_on_close(int fd);
 
 /* ==========================================================================
  * Coroutine-aware socket calls
- * --------------------------------------------------------------------------
- * Same semantics as libc, but they park the coroutine instead of the thread,
- * and they retry internally on EAGAIN/EINTR after re-waiting. New code should
- * use these; the hook layer exists for code that cannot be changed.
+ * ==========================================================================
+ * Same signatures and errno semantics as libc, but they park the coroutine
+ * instead of the OS thread, and they retry internally on EAGAIN/EINTR after
+ * re-waiting. New code should use these; the hook layer exists for code
+ * that cannot be changed.
+ *
+ * Rules shared by the whole family (every function here is [CORO]):
+ *   - EINTR is retried internally; a cancelled task gets -1, errno=EINTR.
+ *   - EAGAIN parks the coroutine on the reactor (cogo_fd_wait) until the fd
+ *     is ready, then the syscall is retried. If a per-fd timeout is set
+ *     (cogo_fd_set_recv_timeout / _send_timeout / _connect_timeout; 0 =
+ *     wait forever, the default) and expires: read/write/recv/send/
+ *     recvfrom/sendto/accept fail with errno=EAGAIN, connect with
+ *     errno=ETIMEDOUT.
+ *   - ERROR/HUP do not fabricate errors: the syscall is re-run so it reports
+ *     the real failure (ECONNRESET etc).
+ *   - At most one parked waiter per (fd, direction): a second blocked call
+ *     in the same direction fails with errno=EIO (the cogo_fd_wait EBUSY
+ *     rule - see "Waiting on a descriptor"). One reader plus one writer on
+ *     the same fd is fine.
+ *
+ * Zero-thread server pattern - the intended way to run a listener. The
+ * accept loop is itself a coroutine; no dedicated thread is needed:
+ *
+ *     static cogo_result accept_loop(void *arg) {
+ *         int lfd = *(int *)arg;
+ *         for (;;) {
+ *             int cfd = cogo_net_accept(lfd, NULL, NULL);
+ *             if (cfd < 0) { if (errno == EINTR) continue; break; }
+ *             cogo_go(conn_worker, (void *)(intptr_t)cfd);
+ *         }
+ *         return COGO_OK;
+ *     }
+ *     // setup, on any thread or inside a coroutine:
+ *     cogo_fd_set_nonblocking(lfd, 1);
+ *     cogo_fd_register(lfd);
+ *     cogo_go(accept_loop, &lfd);
  * ========================================================================== */
 
+/* [CORO] read(2): bytes read, 0 at EOF, -1 with errno. Parks until readable
+ * on EAGAIN. Short reads are returned as-is - loop yourself or use
+ * cogo_net_read_full. */
 COGO_EXPORT ssize_t cogo_net_read(int fd, void *buf, size_t n);
+/* [CORO] write(2): bytes written, -1 with errno. Parks until writable on
+ * EAGAIN. Short writes are returned as-is - use cogo_net_write_full for
+ * all-or-error. */
 COGO_EXPORT ssize_t cogo_net_write(int fd, const void *buf, size_t n);
+/* [CORO] recv(2) with flags; otherwise exactly cogo_net_read. */
 COGO_EXPORT ssize_t cogo_net_recv(int fd, void *buf, size_t n, int flags);
+/* [CORO] send(2) with flags; otherwise exactly cogo_net_write. */
 COGO_EXPORT ssize_t cogo_net_send(int fd, const void *buf, size_t n, int flags);
+/* [CORO] recvfrom(2): src/src_len may be NULL; otherwise exactly
+ * cogo_net_recv. */
 COGO_EXPORT ssize_t cogo_net_recvfrom(int fd, void *buf, size_t n, int flags,
                                       struct sockaddr *src, socklen_t *src_len);
+/* [CORO] sendto(2); otherwise exactly cogo_net_send. */
 COGO_EXPORT ssize_t cogo_net_sendto(int fd, const void *buf, size_t n, int flags,
                                     const struct sockaddr *dst, socklen_t dst_len);
+/* [CORO] accept(2) on a registered, non-blocking listen fd; parks until a
+ * connection arrives. The accepted fd is returned ALREADY registered and
+ * non-blocking - no setup needed before cogo_net_read on it. One accept
+ * coroutine per listen fd (one-waiter rule above). This is the supported
+ * way to run a listener with no dedicated thread - see the server pattern
+ * in the section comment. */
 COGO_EXPORT int     cogo_net_accept(int fd, struct sockaddr *addr, socklen_t *len);
+/* [CORO] connect(2) on a stream socket. Forces the fd non-blocking for the
+ * handshake (and leaves it so), parks during EINPROGRESS, then checks
+ * SO_ERROR. Returns 0 or -1 with the real errno; -1/ETIMEDOUT when the
+ * connect timeout (cogo_fd_set_connect_timeout) expires. */
 COGO_EXPORT int     cogo_net_connect(int fd, const struct sockaddr *addr, socklen_t len);
-/* [LIMIT v0.1] poll over N fds currently waits on the FIRST fd that has
+/* [CORO] [LIMIT v0.1] poll over N fds currently waits on the FIRST fd that has
  * interest; events on the other fds are not delivered by this call (full
  * N-fd reactor lands with the multi-wait milestone). Callers needing true
  * N-fd waits today: use cogo_net_epoll_wait, or explicit per-fd
@@ -243,7 +297,7 @@ struct epoll_event;
 COGO_EXPORT int cogo_net_epoll_wait(int epfd, struct epoll_event *events,
                                     int maxevents, int timeout_ms);
 
-/* [ANY] Read/write exactly n bytes, looping over partial transfers. Returns
+/* [CORO] Read/write exactly n bytes, looping over partial transfers. Returns
  * n on success, -1 with errno set (ECONNRESET/EPIPE/ETIMEDOUT) or a short
  * count when the peer closed early. The loop is where most hand-written
  * socket code gets EOF handling wrong, so it is provided rather than
@@ -251,7 +305,7 @@ COGO_EXPORT int cogo_net_epoll_wait(int epfd, struct epoll_event *events,
 COGO_EXPORT ssize_t cogo_net_read_full(int fd, void *buf, size_t n);
 COGO_EXPORT ssize_t cogo_net_write_full(int fd, const void *buf, size_t n);
 
-/* [ANY] Vector forms over the reactor, same loop as read/write but with
+/* [CORO] Vector forms over the reactor, same loop as read/write but with
  * scatter/gather msghdr arguments. Explicit counterparts of the recvmsg/
  * sendmsg hooks, for callers that bypass the libc-shaped layer. */
 COGO_EXPORT ssize_t cogo_net_recvmsg(int fd, struct msghdr *msg, int flags);
