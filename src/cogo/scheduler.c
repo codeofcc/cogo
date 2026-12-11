@@ -442,6 +442,44 @@ typedef struct {
     int nt;
 } worker_arg;
 
+/* Settle a task that just jumped back to this worker (g_lock held):
+ * free it if DONE, requeue it (READY, own queue - lane first) when a
+ * wakeup/cancel landed during the SUSPENDING window, else park it.
+ *
+ * Call sites: the pop-success window (merged with the next assemble)
+ * and - critically - BEFORE entering runq_pop's park. wakeup_now()
+ * delivers to a SUSPENDING task by setting wake_flag alone (no push),
+ * trusting this settle to requeue; parking with the settle still
+ * pending strands the task in SUSPENDING forever (every worker
+ * idle-parked, task in no queue, wake_flag unread). */
+static void worker_settle_locked(cogo_scheduler *s, cogo_task *S,
+                                 cogo_fctx back_fctx)
+{
+    tls_task = NULL;
+    tls_sched = NULL;
+    tls_token.task_id = 0;
+    tls_token.epoch = 0;
+
+    if (S->state == COGO_TASK_DONE) {
+#if defined(COGO_TSAN)
+        cogo_tsan_fiber_free(S->tsan_fiber);
+#endif
+        free(S->stack);
+        free(S);
+    } else {
+        S->handle = back_fctx; /* the only place a handle is written */
+        /* a canceled task must resume so its waiter can observe it */
+        if (S->requeue_hint || S->wake_flag || S->canceled) {
+            S->requeue_hint = 0;
+            S->wake_flag = 0;
+            S->state = COGO_TASK_READY;
+            runq_push_locked(s, tls_worker_id, S, 1);
+        } else {
+            S->state = COGO_TASK_PARKED;
+        }
+    }
+}
+
 static void *worker_main(void *arg)
 {
     /* arg points into the start-owned worker_arg[] (s->worker_args);
@@ -478,6 +516,17 @@ static void *worker_main(void *arg)
          * and therefore contention with the producers' go() path. */
         cogo_task *T = runq_try_pop(s, wa.idx, wa.nt);
         if (!T) {
+            /* About to park: reconcile the pending settle FIRST. A
+             * wakeup landing while the task is SUSPENDING sets wake_flag
+             * alone (no push) and trusts this settle to requeue - and
+             * this is the last g_lock window before the park. g_lock ->
+             * qs[].mu order holds: settle here, park after. */
+            if (settled) {
+                cogo_os_mu_lock(&cogo_g_lock);
+                worker_settle_locked(s, settled, back.fctx);
+                settled = NULL;
+                cogo_os_mu_unlock(&cogo_g_lock);
+            }
             T = runq_pop(s, wa.idx, wa.nt);
             if (!T) {
                 /* NULL only when stopped and drained (runq_pop parks
@@ -489,29 +538,7 @@ static void *worker_main(void *arg)
         cogo_os_mu_lock(&cogo_g_lock);
         if (settled) {
             cogo_task *S = settled;
-            tls_task = NULL;
-            tls_sched = NULL;
-            tls_token.task_id = 0;
-            tls_token.epoch = 0;
-
-            if (S->state == COGO_TASK_DONE) {
-#if defined(COGO_TSAN)
-                cogo_tsan_fiber_free(S->tsan_fiber);
-#endif
-                free(S->stack);
-                free(S);
-            } else {
-                S->handle = back.fctx; /* the only place a handle is written */
-                /* a canceled task must resume so its waiter can observe it */
-                if (S->requeue_hint || S->wake_flag || S->canceled) {
-                    S->requeue_hint = 0;
-                    S->wake_flag = 0;
-                    S->state = COGO_TASK_READY;
-                    runq_push_locked(s, tls_worker_id, S, 1);
-                } else {
-                    S->state = COGO_TASK_PARKED;
-                }
-            }
+            worker_settle_locked(s, S, back.fctx);
             settled = NULL;
         }
 
