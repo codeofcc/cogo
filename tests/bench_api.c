@@ -527,7 +527,10 @@ int main(int argc, char **argv)
         return 2;
     }
     const char *m = argv[1];
-    cogo_start(2, 0, NULL);
+#ifndef COGO_BENCH_WORKERS
+#define COGO_BENCH_WORKERS 2    /* historical default; -D to vary the shape */
+#endif
+    cogo_start(COGO_BENCH_WORKERS, 0, NULL);
     s_ts = cogo_default_timer();
 
     int rc = 0;

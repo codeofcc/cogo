@@ -308,3 +308,65 @@ for i in $(seq 1 10); do ASAN_OPTIONS=detect_leaks=0 /tmp/unit_blob --filter blo
 ## 追加规范
 
 新区块模板：`## 区块 N — 日期 · cogo @ <commit>（简述改动）`，同表结构；口径改了就新开列并在备注注明。
+
+## 区块 5 — 2026-12-11 · cogo @ 工作树（优化轮：mutex/cond v4→v9 + v8 解锁复查死锁修复）
+
+### 环境指纹
+- 同区块 4（i7-8750H / clang 21 -O2 / go1.27.5 ~/tools/go）。
+- Go 对照值为区块 1/3 参照（同机同版本）。
+
+### 本轮代码变更（v4→v9 五版迭代，最终工作树 = v9 形态）
+1. mutex 热路径：自旋段 `COGO_MUTEX_SPIN=64`（TTAS + cogo_os_cpu_relax）；
+   starving 机制（`COGO_MUX_STARVE_US=1000`，饥饿者 unlock 恒 handoff 直授）；
+   `mux_release_wake_locked`（唤醒队头 re-race 而非直授，非饥饿默认）。
+2. **双锁协议（v5 引入）**：mux_impl 增 `mu_os`+`os_wake_pending`（尾部布局，v8 定），
+   OS 线程等待者经 mu_os/pending 门控 cv_wait，解锁者在放 mu 后于 mu_os 下置位+signal；
+   锁序 mu→mu_os 永不反向。
+3. **v8 解锁复查死锁（已修复，v9 定案）**：复查分支 `CAS(expect=0)` 在
+   `now&MUX_WAITER`（now≠0）时必败 →「锁空+队头已 park」态无人接管 → cond 基准
+   ~10% 挂死（30 轮压测轮 3/12/21 rc=124；基线 c94cffc 同口径 0/30 实锤 v8 引入）。
+   TSan 12/12 零警告（逻辑死锁非数据竞争，TSan 本就不抓）。
+   **修复 = 复查分支两态分流**：`now&MUX_LOCKED` → 解 mu 即返（锁属 fast 赢家，
+   接管即双持有——zero-blob 丢更新前科）；锁空+队头 → `CAS(expect=now →
+   now|MUX_LOCKED)` 原子接管后 handoff/release_wake。cond 90/90 + mutex_cont 30/30
+   零挂死；unit ASan 71 cases/820 checks 全绿；TSan unit 全绿。
+4. os.h：INTERNAL 头注、cogo_os_cpu_relax（x86 PAUSE / aarch64 YIELD）、
+   cogo_os_spin（TTAS）、stdatomic/stdint 补齐、cogo_os_mu_init 显式封装。
+5. bench_api.c：worker 数提为 `COGO_BENCH_WORKERS` 宏（默认 2 不变，口径不变）。
+
+### 基准（10-rep 均值，ns/op；每版同口径复测）
+
+| 形态 | 基线 c94cffc | v4 | v5 | v6 | v7 | v8(修前) | v9(定案) | go |
+|---|---|---|---|---|---|---|---|---|
+| mutex_cont | 509.5 | **29.2** | 51.6 | 83.2 | 69.3 | 60.5 | 69.0 | 42.6 |
+| cond | 230.1 | 262.0 | **166.0** | — | — | 226.9 | 232.2 | 39.9 |
+
+- v9 mutex_cont 10-rep：69.0（min 47.5 / max 87.2）；cond：232.2（min 193.5 / max 260.1）。
+- **正确性定案（v9）**：cond 90/90、mutex_cont 30/30 零挂死；unit 全绿；TSan 全绿。
+
+### 归因结论（实测，非推测）
+- 挂死根因 = v8 复查分支 CAS(expect=0) 必败（WAITER 置位 ⇒ now≠0，逻辑矛盾），
+  非 v5 双锁、非 attr、非布局——二进制 bisect（worktree 基线 30 轮 0 挂）+ 代码走读定位。
+- **v4(29.2)/v5(166.0) 的性能形态不可复原**：v4/v5 源码未存档（仅有二进制快照），
+  逐项假设复刻全部证伪——复查分支 handoff 直授（cond 仅 -10ns）、mux_impl 布局
+  mu_os 中置（无效）、pthread init attr（os.h cogo_os_mu_init 等价宏，排除）、
+  mux_of 强制内联（cond 仅 -15ns）。二进制符号大小对比：v5 的 mutex 函数族全部
+  更大（另有机理），os.h 快照（os_full.h）实为双锁版，v4 真实 os.h 从未存档。
+- **教训入档：优化迭代每版必须存源码快照**（/tmp 会丢、工作树会覆盖）。
+- mutex_cont 剩余差距（v9 69.0 vs v4 29.2 vs go 42.6）：嫌疑池 = 解锁复查 mu 往返
+  （每轮 ~40ns 级）、starving/re-race 协议、swait enq_us 时间戳成本；perf 计数器
+  被 perf_event_paranoid=4 挡（需 CAP_PERFMON），下一轮可 sudo 单次或 strace futex
+  计数定位。
+
+### 复现步骤（区块 5）
+```bash
+cd ~/projects/cogo
+CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c"
+ASM="src/cogo/asm/make_x86_64_sysv_elf_gas.S src/cogo/asm/jump_x86_64_sysv_elf_gas.S"
+clang -std=c11 -O2 -Iinclude -Isrc -o /tmp/b_api_v9 tests/bench_api.c $CORE $ASM -lpthread -ldl -lm
+for i in $(seq 1 10); do /tmp/b_api_v9 mutex_cont; done    # ≥10 rep 取均值
+for i in $(seq 1 10); do /tmp/b_api_v9 cond; done
+# 挂死压测（timeout 5 单轮上限）：
+for i in $(seq 1 90); do timeout 5 /tmp/b_api_v9 cond >/dev/null 2>&1 || echo hang; done
+bash scripts/test_unit.sh            # ASan 五套件；--tsan 同法
+```

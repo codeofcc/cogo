@@ -16,7 +16,9 @@
  * that includes sync.h before internal.h must already have the feature macro
  * set when time.h is pulled in further down the chain. */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 199309L
+/* 200809L: nanosleep/CLOCK_MONOTONIC (199309) plus pthread_mutexattr_
+ * settype (200112) used by sync.c's adaptive mutex init. */
+#define _POSIX_C_SOURCE 200809L
 #endif
 
 #include <stddef.h>

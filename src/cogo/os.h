@@ -1,7 +1,5 @@
 /*
- * os.h - OS mutex/condvar abstraction for cogo internals. INTERNAL: not
- * part of the public API; consumers see only include/ (src/ is a PRIVATE
- * include path - CMakeLists.txt).
+ * os.h - OS mutex/condvar abstraction for cogo internals.
  *
  * Why: winpthreads (the pthread shim zig cc links on Windows) has a
  * wake-loss bug when the same mutex is cycled across fiber switches on
@@ -124,6 +122,7 @@ typedef DWORD cogo_os_tid;
 #define cogo_os_tid_equal(a,b) ((a) == (b))
 
 #define cogo_os_yield()        SwitchToThread()
+#define cogo_os_cpu_relax()    YieldProcessor()   /* PAUSE/YIELD instr */
 
 /* sleep for us microseconds; rounds up to whole ms (Sleep granularity). */
 static __inline void cogo_os_sleep_us(uint64_t us)
@@ -137,6 +136,9 @@ static __inline void cogo_os_sleep_us(uint64_t us)
  * _POSIX_C_SOURCE >= 199309L is defined before <time.h> is first included.
  * Consumers used to leak these in via <unistd.h>; the library no longer
  * relies on that (MSVC builds include os.h with no unistd in the chain). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE                     /* PTHREAD_MUTEX_ADAPTIVE_NP      */
+#endif
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 199309L
 #endif
@@ -144,6 +146,7 @@ static __inline void cogo_os_sleep_us(uint64_t us)
 #include <sched.h>
 #include <time.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdint.h>              /* uint64_t: keep this header self-contained */
 
 typedef pthread_mutex_t cogo_os_mu;
@@ -194,6 +197,47 @@ typedef pthread_t cogo_os_tid;
 #define cogo_os_tid_equal(a,b) pthread_equal((a), (b))
 
 #define cogo_os_yield()        sched_yield()
+
+/* brief in-spin wait: PAUSE on x86 (speculation/DRAM friendly), YIELD on
+ * aarch64, compiler barrier elsewhere. Never sleeps. */
+#if defined(__x86_64__) || defined(__i386__)
+#define cogo_os_cpu_relax()    __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define cogo_os_cpu_relax()    __asm__ __volatile__("yield")
+#else
+#define cogo_os_cpu_relax()    do { } while (0)
+#endif
+
+/* User-space spinlock for nanosecond-scale critical sections whose
+ * holders never block (mutex queue surgery, cond queue push/pop): skips
+ * the futex round-trips a pthread mutex pays under cross-thread
+ * contention. TTAS + PAUSE; there is NO sleep fallback on purpose -
+ * callers must keep the hold window below a few hundred cycles. */
+typedef struct cogo_os_spin {
+    _Atomic int v;                     /* 0 = free, 1 = held            */
+} cogo_os_spin;
+
+#define COGO_OS_SPIN_INIT { 0 }
+
+static inline void cogo_os_spin_lock(cogo_os_spin *s)
+{
+    for (;;) {
+        int e = 0;
+        if (atomic_compare_exchange_weak_explicit(&s->v, &e, 1,
+                                                  memory_order_acquire,
+                                                  memory_order_relaxed)) {
+            return;
+        }
+        while (atomic_load_explicit(&s->v, memory_order_relaxed) != 0) {
+            cogo_os_cpu_relax();
+        }
+    }
+}
+
+static inline void cogo_os_spin_unlock(cogo_os_spin *s)
+{
+    atomic_store_explicit(&s->v, 0, memory_order_release);
+}
 
 /* sleep for us microseconds, restart on EINTR. */
 static inline void cogo_os_sleep_us(uint64_t us)

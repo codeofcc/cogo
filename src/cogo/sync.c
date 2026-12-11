@@ -182,6 +182,7 @@ typedef struct swait {
     cogo_suspend_token tok;
     struct swait      *next;
     int                granted;   /* written only by the mutex handoff  */
+    cogo_us            enq_us;    /* when this waiter first queued      */
 } swait;
 
 typedef struct swait_list {
@@ -226,13 +227,26 @@ static int swait_unlink(swait_list *l, swait *w)
 /* ------------------------------------------------------------------ */
 
 typedef struct mux_impl {
-    cogo_os_mu mu;         /* guards q, n_os, owner_tid           */
+    cogo_os_mu  mu;         /* guards q, n_os, owner_tid           */
+    /* mu_os + os_wake_pending: OS-thread park channel. pthread_cond_wait
+     * needs a real mutex it can release while sleeping, so OS waiters park
+     * on cv_os/mu_os. The unlocker posts os_wake_pending under mu_os (after
+     * dropping mu) so a signal fired between the waiter's mu checks cannot
+     * be lost. Lock order: mu -> mu_os, never the reverse. */
+    cogo_os_mu  mu_os;
+    int         os_wake_pending;
     cogo_os_cv  cv_os;      /* OS-thread waiters                  */
     swait_list      q;
     _Atomic int     state;  /* bit0 = locked; bits 1.. = waiters.  */
                             /* Go-sync.Mutex style: fast paths run */
                             /* outside mu with a single CAS.       */
     int             n_os;
+    _Atomic int     starving;   /* a waiter starved: unlock must   */
+                                /* hand off (Go's starving mode).  */
+                                /* mu-guarded; set by a waiter that*/
+                                /* re-raced and lost, cleared when */
+                                /* the lock reaches a non-starved  */
+                                /* waiter or an uncontended taker. */
     _Atomic uint64_t owner_task; /* 0 = an OS thread holds it      */
     cogo_os_tid     owner_tid;
 } mux_impl;
@@ -240,11 +254,27 @@ typedef struct mux_impl {
 #define MUX_LOCKED  1
 #define MUX_WAITER  2   /* increment per queued waiter */
 
+#ifndef COGO_MUTEX_SPIN
+#define COGO_MUTEX_SPIN 64     /* probes before falling into the slow path */
+#endif
+
+/* A coro waiter that has queued longer than this and then lost the
+ * re-race marks the mutex starving: unlocks switch from release+wake
+ * (free-for-all, fast when critical sections are short) to a strict
+ * handoff chain (fast when a holder yields inside its critical section
+ * and re-racing would just burn scheduling events). Mirrors Go's
+ * sync.Mutex starving threshold of 1ms. */
+#ifndef COGO_MUX_STARVE_US
+#define COGO_MUX_STARVE_US 1000
+#endif
+
 
 static void mux_build(void *p)
 {
     mux_impl *m = p;
-    cogo_os_mu_init(&m->mu);
+    pthread_mutex_init(&m->mu, NULL);
+    cogo_os_mu_init(&m->mu_os);
+    m->os_wake_pending = 0;
     cogo_os_cv_init(&m->cv_os);
 }
 
@@ -285,7 +315,11 @@ static int mux_owner_is_me(const mux_impl *m, const whoami *me)
 
 /* Transfer the lock to the FIFO head, or release it. Caller holds m->mu.
  * Returns 1 + token when a coroutine waiter was handed the lock. */
-static int mux_handoff_locked(mux_impl *m, cogo_suspend_token *out)
+/* Both release helpers set *os_post when OS-thread waiters exist: the
+ * caller must, AFTER dropping m->mu, post the wake under m->mu_os
+ * (pending flag + cv_signal). Zero on quiet release. */
+static int mux_handoff_locked(mux_impl *m, cogo_suspend_token *out,
+                              int *os_post)
 {
     swait *h = m->q.head;
     if (h) {
@@ -297,16 +331,61 @@ static int mux_handoff_locked(mux_impl *m, cogo_suspend_token *out)
         h->granted = 1;
         atomic_store(&m->owner_task, h->tok.task_id);
         atomic_fetch_sub(&m->state, MUX_WAITER);
+        /* Starving recovery: the lock just reached a waiter through the
+         * handoff chain. If that waiter has not actually waited long,
+         * the contention was transient - return the mutex to the
+         * release+wake regime. (A still-hungry head that re-queues will
+         * re-raise the flag in the lock slow path.) */
+        if (cogo_now_us() - h->enq_us <= COGO_MUX_STARVE_US) {
+            atomic_store_explicit(&m->starving, 0, memory_order_relaxed);
+        }
+        *os_post = 0;
         *out = h->tok;
         return 1;
     }
     atomic_fetch_and(&m->state, ~MUX_LOCKED);
     atomic_store(&m->owner_task, 0);
-    if (m->n_os > 0) {
-        cogo_os_cv_signal(&m->cv_os);
-    }
+    *os_post = m->n_os > 0;
     out->task_id = 0;
     return 0;
+}
+
+/* Release WITHOUT transferring ownership: clear the LOCKED bit, pop the
+ * FIFO head and wake it ungranted - it re-runs its whole race on resume
+ * (pushing itself back if it loses), which the resume protocol already
+ * treats as a spurious wake. Spinners may claim the free lock in the
+ * window, so the lock flows to whoever is actually running instead of
+ * being pinned to a parked task (Go's non-starving futex semantics).
+ * The owner_task clear below can clobber a spinner's fresh owner store;
+ * that is benign - the spinner's next unlock falls to the slow path,
+ * which tolerates owner_task==0. Stale nonzero owner ids are NOT
+ * benign: they alias the "handoff predates suspend" check on re-lock.
+ * Caller holds m->mu. */
+static int mux_release_wake_locked(mux_impl *m, cogo_suspend_token *out,
+                                   int *os_post)
+{
+    swait *h = m->q.head;
+    if (h) {
+        m->q.head = h->next;
+        if (!m->q.head) {
+            m->q.tail = NULL;
+        }
+        h->next = NULL;                /* granted stays 0: re-race       */
+        atomic_fetch_sub(&m->state, MUX_WAITER);
+        *out = h->tok;
+    }
+    atomic_fetch_and(&m->state, ~MUX_LOCKED);
+    /* Clear the owner while still under mu: a stale owner id here would
+     * alias the lock slow path's "handoff predates suspend" check
+     * (owner_task == self) when the previous holder re-locks - it would
+     * return OK without holding the lock (double-hold, observed live as
+     * "task N fault: operation not permitted"). A spinner that wins the
+     * release CAS and stores its owner afterwards can lose that store to
+     * this 0 - it then takes its next unlock via the slow path, which
+     * tolerates owner_task==0 (correctness intact, one futex slower). */
+    atomic_store_explicit(&m->owner_task, 0, memory_order_relaxed);
+    *os_post = m->n_os > 0;
+    return h != NULL;
 }
 
 cogo_result cogo_mutex_lock(cogo_mutex *m)
@@ -318,43 +397,110 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
     if (!mi) {
         return COGO_ENOMEM;
     }
+    int in_coro = cogo_in_coroutine();
     /* fast path: uncontended acquire with one CAS, no impl mu.
      * Coroutines only - the OS-thread path records owner_tid under mu. */
-    if (cogo_in_coroutine() &&
+    if (in_coro &&
         atomic_compare_exchange_strong(&mi->state, &(int){0}, MUX_LOCKED)) {
         atomic_store_explicit(&mi->owner_task, cogo_self_token().task_id,
                               memory_order_relaxed);
         return COGO_OK;
     }
 
+    /* Spin phase (coroutines only): the critical section this mutex guards
+     * is a few instructions, so most contention resolves without touching
+     * the impl futex or parking in the scheduler. Safety rules:
+     *   - acquire ONLY from state==0, same invariant as the fast path
+     *     (state!=0 means some holder still owns the release CAS), so the
+     *     unlock ordering argument stays valid verbatim;
+     *   - bail out as soon as anyone is queued (state&~MUX_LOCKED != 0,
+     *     the WAITER field counts queued tasks x2): queued waiters keep
+     *     FIFO priority, no lock-jumping, and the spurious-wakeup state
+     *     (WAITER without LOCKED) also routes to the slow path;
+     *   - PAUSE between probes.
+     * Skipped while the mutex is starving: the unlocker hands the lock
+     * straight down the queue, so probing would only burn the release
+     * window. (relaxed read of an _Atomic flag - racing a late clear
+     * costs at most one wasted spin.) */
+    if (in_coro &&
+        !atomic_load_explicit(&mi->starving, memory_order_relaxed)) {
+        for (int i = 0; i < COGO_MUTEX_SPIN; i++) {
+            int st = atomic_load_explicit(&mi->state, memory_order_relaxed);
+            if (st == 0) {
+                if (atomic_compare_exchange_strong(&mi->state, &st,
+                                                   MUX_LOCKED)) {
+                    atomic_store_explicit(&mi->owner_task,
+                                          cogo_self_token().task_id,
+                                          memory_order_relaxed);
+                    return COGO_OK;
+                }
+            } else if (st & ~MUX_LOCKED) {
+                break;                 /* queued waiters exist: FIFO     */
+            }
+            cogo_os_cpu_relax();
+        }
+    }
+
     whoami me = whoami_now();
 
     if (!me.coro) {
-        cogo_os_mu_lock(&mi->mu);
-        while (atomic_load(&mi->state) & MUX_LOCKED) {
+        /* OS thread: spin-locked probe under mu, then a real sleep on
+         * cv_os (pthread_cond_wait releases mu while parked - legal,
+         * mu is a pthread mutex). The unlocker's wake post goes through
+         * mu_os/os_wake_pending so a signal fired before we reach the
+         * cv_wait cannot be lost. */
+        for (;;) {
+            cogo_os_mu_lock(&mi->mu);
+            if (!(atomic_load(&mi->state) & MUX_LOCKED)) {
+                atomic_fetch_or(&mi->state, MUX_LOCKED);
+                atomic_store(&mi->owner_task, 0);
+                mi->owner_tid = cogo_os_tid_self();
+                cogo_os_mu_unlock(&mi->mu);
+                return COGO_OK;
+            }
             mi->n_os++;
             atomic_fetch_add(&mi->state, MUX_WAITER);
-            cogo_os_cv_wait(&mi->cv_os, &mi->mu);
+            cogo_os_mu_unlock(&mi->mu);
+
+            cogo_os_mu_lock(&mi->mu_os);
+            if (!mi->os_wake_pending) {
+                cogo_os_cv_wait(&mi->cv_os, &mi->mu_os);
+            }
+            mi->os_wake_pending = 0;
+            cogo_os_mu_unlock(&mi->mu_os);
+
+            cogo_os_mu_lock(&mi->mu);
             mi->n_os--;
             atomic_fetch_sub(&mi->state, MUX_WAITER);
+            cogo_os_mu_unlock(&mi->mu);
+            /* loop: re-probe the state under mu; the unlocker that woke
+             * us may have been beaten to the release by another taker */
         }
-        atomic_fetch_or(&mi->state, MUX_LOCKED);
-        atomic_store(&mi->owner_task, 0);
-        mi->owner_tid = cogo_os_tid_self();
-        cogo_os_mu_unlock(&mi->mu);
-        return COGO_OK;
     }
 
     swait w;
+    int first_push = 1;
     for (;;) {
         cogo_suspend_token tok = cogo_self_token();
         cogo_os_mu_lock(&mi->mu);
-        if (!(atomic_load(&mi->state) & MUX_LOCKED)) {
-            atomic_fetch_or(&mi->state, MUX_LOCKED);
-            atomic_store(&mi->owner_task, tok.task_id);
-            mi->owner_tid = cogo_os_tid_self();
-            cogo_os_mu_unlock(&mi->mu);
-            return COGO_OK;
+        {
+            /* Claim ATOMICALLY from any unlocked state (st may hold WAITER
+             * counts from waiters still re-racing after a release-wake -
+             * the lock IS free then). A blind fetch_or would also leave a
+             * fast-path winner's LOCKED bit standing while overwriting his
+             * owner: double-hold. Expected must be the exact read state:
+             * expect==0 would fail on st==2k and hang everyone (observed
+             * live: counter frozen at low values). On CAS failure someone
+             * else won; fall through and queue like everyone else. */
+            int st = atomic_load(&mi->state);
+            if (!(st & MUX_LOCKED) &&
+                atomic_compare_exchange_strong(&mi->state, &st,
+                                               st | MUX_LOCKED)) {
+                atomic_store(&mi->owner_task, tok.task_id);
+                mi->owner_tid = cogo_os_tid_self();
+                cogo_os_mu_unlock(&mi->mu);
+                return COGO_OK;
+            }
         }
         if (mi->owner_task == tok.task_id && tok.task_id != 0) {
             /* Handoff predates our suspend: unlock() already granted
@@ -367,6 +513,17 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
         }
         w.tok = tok;
         w.granted = 0;
+        if (first_push) {
+            w.enq_us = cogo_now_us();
+            first_push = 0;
+        } else if (cogo_now_us() - w.enq_us > COGO_MUX_STARVE_US) {
+            /* We re-raced after a release-wake and lost again, and we
+             * have been waiting far longer than a short critical
+             * section could explain: this mutex's holders are pinning
+             * it (e.g. they yield inside the critical section). Starve
+             * the mutex so unlocks hand off instead of re-racing us. */
+            atomic_store_explicit(&mi->starving, 1, memory_order_relaxed);
+        }
         swait_push(&mi->q, &w);
         atomic_fetch_add(&mi->state, MUX_WAITER);
         cogo_os_mu_unlock(&mi->mu);
@@ -386,10 +543,16 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
                 /* Handed to us but we are dead: return it right here so
                  * the lock can never leak to a canceled task. */
                 cogo_suspend_token next;
-                int handed;
+                int handed, os_post;
                 cogo_os_mu_lock(&mi->mu);
-                handed = mux_handoff_locked(mi, &next);
+                handed = mux_handoff_locked(mi, &next, &os_post);
                 cogo_os_mu_unlock(&mi->mu);
+                if (os_post) {
+                    cogo_os_mu_lock(&mi->mu_os);
+                    mi->os_wake_pending = 1;
+                    cogo_os_cv_signal(&mi->cv_os);
+                    cogo_os_mu_unlock(&mi->mu_os);
+                }
                 if (handed) {
                     cogo_wakeup_now(next);
                 }
@@ -480,16 +643,58 @@ cogo_result cogo_mutex_unlock(cogo_mutex *m)
              * between our stale st read and the release CAS above. The
              * release would then bypass handoff and the waiter would
              * sleep forever (observed live: two-task cond hang, state=2
-             * with an ungranted waiter). Re-check under mu and hand the
-             * lock over if a waiter is really queued. */
+             * with an ungranted waiter). Re-check under mu: restore the
+             * LOCKED bit we already released and let the head re-race
+             * (its granted stays 0 - the resume protocol re-runs the
+             * whole race, so it cannot be lost). */
             cogo_os_mu_lock(&mi->mu);
             int now = atomic_load(&mi->state);
             if ((now & MUX_WAITER) && mi->q.head) {
-                atomic_fetch_or(&mi->state, MUX_LOCKED);
+                /* Re-claim the lock ATOMICALLY before touching the queue.
+                 * Two states reach here:
+                 *   now & MUX_LOCKED: a fast-path acquirer won the very
+                 *     window this CAS released into - the lock is HIS, and
+                 *     grabbing the queue here would wake the head into a
+                 *     double-hold (observed live: lost counter updates in
+                 *     the smoke zero-blob test). He drains it via his own
+                 *     unlock.
+                 *   !(now & MUX_LOCKED): the lock is FREE but the head is
+                 *     already parked - it queued while we still held the
+                 *     lock and sleeps waiting for our handoff. NOBODY else
+                 *     will unlock (we already did): if we return here the
+                 *     head sleeps forever (observed live: cond bench hangs
+                 *     in ~10% of runs, state parked at WAITER with no
+                 *     LOCKED). CAS(expect=now) claims it; the old
+                 *     CAS(expect=0) form could NEVER succeed here (now is
+                 *     nonzero whenever WAITER is set) - that was the hang.
+                 * On CAS failure a racing re-claimer won; he inherits the
+                 * queue via his own unlock. */
+                if (now & MUX_LOCKED) {
+                    cogo_os_mu_unlock(&mi->mu);
+                    return COGO_OK;
+                }
+                int expect = now;
+                if (!atomic_compare_exchange_strong(&mi->state, &expect,
+                                                    now | MUX_LOCKED)) {
+                    cogo_os_mu_unlock(&mi->mu);
+                    return COGO_OK;
+                }
                 cogo_suspend_token next;
-                int handed = mux_handoff_locked(mi, &next);
+                int woke, os_post;
+                if (atomic_load_explicit(&mi->starving,
+                                         memory_order_relaxed)) {
+                    woke = mux_handoff_locked(mi, &next, &os_post);
+                } else {
+                    woke = mux_release_wake_locked(mi, &next, &os_post);
+                }
                 cogo_os_mu_unlock(&mi->mu);
-                if (handed) {
+                if (os_post) {
+                    cogo_os_mu_lock(&mi->mu_os);
+                    mi->os_wake_pending = 1;
+                    cogo_os_cv_signal(&mi->cv_os);
+                    cogo_os_mu_unlock(&mi->mu_os);
+                }
+                if (woke) {
                     cogo_wakeup_now(next);
                 }
                 /* lock ownership moved to the waiter; we are done */
@@ -512,9 +717,24 @@ cogo_result cogo_mutex_unlock(cogo_mutex *m)
         return COGO_EPERM;
     }
     cogo_suspend_token next;
-    int handed = mux_handoff_locked(mi, &next);
+    /* Slow-path release: starving mutexes hand the lock straight down
+     * the queue; healthy ones free it and let the head re-race (see
+     * mux_release_wake_locked). Canceled-task recovery above always
+     * uses the true handoff. */
+    int woke, os_post;
+    if (atomic_load_explicit(&mi->starving, memory_order_relaxed)) {
+        woke = mux_handoff_locked(mi, &next, &os_post);
+    } else {
+        woke = mux_release_wake_locked(mi, &next, &os_post);
+    }
     cogo_os_mu_unlock(&mi->mu);
-    if (handed) {
+    if (os_post) {
+        cogo_os_mu_lock(&mi->mu_os);
+        mi->os_wake_pending = 1;
+        cogo_os_cv_signal(&mi->cv_os);
+        cogo_os_mu_unlock(&mi->mu_os);
+    }
+    if (woke) {
         cogo_wakeup_now(next);
     }
     return COGO_OK;
@@ -565,7 +785,7 @@ cogo_result cogo_mutex_destroy(cogo_mutex *m)
     if (busy) {
         return COGO_EBADSTATE;
     }
-    cogo_os_mu_destroy(&mi->mu);
+    cogo_os_mu_destroy(&mi->mu_os);
     cogo_os_cv_destroy(&mi->cv_os);
     sync_zomb_add(mi);                 /* a blocked mux_locker may wake on it */
     slot_clear(m->_cogo_storage);
@@ -629,10 +849,16 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
     if (!me.coro) {
         /* OS thread: release m, block on the condvar, retake m. */
         cogo_suspend_token next;
-        int handed;
+        int handed, os_post;
         cogo_os_mu_lock(&mi->mu);
-        handed = mux_handoff_locked(mi, &next);
+        handed = mux_handoff_locked(mi, &next, &os_post);
         cogo_os_mu_unlock(&mi->mu);
+        if (os_post) {
+            cogo_os_mu_lock(&mi->mu_os);
+            mi->os_wake_pending = 1;
+            cogo_os_cv_signal(&mi->cv_os);
+            cogo_os_mu_unlock(&mi->mu_os);
+        }
         if (handed) {
             cogo_wakeup_now(next);
         }
