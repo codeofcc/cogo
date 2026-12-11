@@ -1,5 +1,7 @@
 /*
- * os.h - OS mutex/condvar abstraction for cogo internals.
+ * os.h - OS mutex/condvar abstraction for cogo internals. INTERNAL: not
+ * part of the public API; consumers see only include/ (src/ is a PRIVATE
+ * include path - CMakeLists.txt).
  *
  * Why: winpthreads (the pthread shim zig cc links on Windows) has a
  * wake-loss bug when the same mutex is cycled across fiber switches on

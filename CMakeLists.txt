@@ -24,7 +24,7 @@
 # the native path for FetchContent/add_subdirectory consumers.
 # =============================================================================
 cmake_minimum_required(VERSION 3.16)
-project(cogo C ASM)
+project(cogo VERSION 1.0.0 LANGUAGES C ASM)
 
 set(COGO_CORE
     src/cogo/context.c
@@ -130,15 +130,45 @@ set_target_properties(cogo PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED YES
     C_EXTENSIONS OFF
-    POSITION_INDEPENDENT_CODE ON)
+    POSITION_INDEPENDENT_CODE ON
+    VERSION ${PROJECT_VERSION}
+    SOVERSION ${PROJECT_VERSION_MAJOR}
+    EXPORT_NAME cogo)
+add_library(cogo::cogo ALIAS cogo)
 
-# ---- install: public headers only, never src/ -------------------------------
+# ---- install/export: public headers only, never src/ -------------------------
+# Consumers get the target two ways:
+#   FetchContent / add_subdirectory : link `cogo` (alias `cogo::cogo`)
+#   find_package(cogo)              : `cogo::cogo` from the installed config
 include(GNUInstallDirs)
-install(TARGETS cogo
+install(TARGETS cogo EXPORT cogo-targets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+include(CMakePackageConfigHelpers)
+set(_cogo_cmakedir "${CMAKE_INSTALL_LIBDIR}/cmake/cogo")
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/cogo-config-version.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion)
+set(COGO_CONFIG_BODY [==[
+# cogo package configuration: exports the cogo::cogo target.
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+if(NOT TARGET cogo::cogo)
+    include("${CMAKE_CURRENT_LIST_DIR}/cogo-targets.cmake")
+endif()
+]==])
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cogo-config.cmake"
+           "${COGO_CONFIG_BODY}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/cogo-config.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/cogo-config-version.cmake"
+        DESTINATION ${_cogo_cmakedir})
+install(EXPORT cogo-targets
+        NAMESPACE cogo::
+        DESTINATION ${_cogo_cmakedir})
 
 # ---- tests -------------------------------------------------------------------
 # Black-box smokes linked against the cogo target. smoke_sync/smoke_timer are
