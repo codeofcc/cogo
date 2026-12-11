@@ -475,3 +475,64 @@ for s in s1 s2 s3 s4 s5; do /tmp/stress_tsan $s 10 2; done        # 0 警告
 clang -std=c11 -O1 -g -DCOGO_SYNC_DEBUG_EC -Iinclude -Isrc -o /tmp/stress_sync_dbg \
   tests/stress_sync.c $CORE $ASM -lpthread -ldl -lm               # 诊断档
 ```
+
+## 区块 8：cond 交接链分解与两刀（2026-12-11，4124e53 之后）
+
+### 起因
+cond ping-pong 237–259 ns/op vs go sync.Cond 35.9（同窗交替），约 6.5×。
+区块 6 已否决 probe 路线（cond -44ns 但 mutex +40ns 且有架构性睡死窗口），
+本轮按「主攻 wakeup/调度链」开工，先分解再动刀。
+
+### 分解实测（/tmp/probe_cond.c，公开 API 微剖析）
+| 段 | 实测 |
+|---|---|
+| pthread mutex 无竞争往返（ci->mu/g_lock 的单价） | 5.8–15.9 ns |
+| cogo_cond_notify_one 空队全程（1 次 ci->mu） | 16.7 ns |
+| cond 1 worker（强制同线程轮转，无竞争切换链） | 88–110 ns |
+| cond 2 worker（共享单 runq 竞争） | 237–259 ns |
+| strace -c：futex 次数 / 50000 ops | 856（1.7%，交接几乎不走内核） |
+| cond_resume 后 unlink 清理段（3 次 ci->mu 之一） | ~16 ns |
+
+结论：瓶颈不在 ci->mu（单次 ~16 ns 便宜），在 **g_lock 竞争链**——
+一次 ping-pong 经 settle/pop/handoff/notify 共 4–7 次全局锁往返
+（2w−1w ≈ 130 ns ≈ 竞争 admission + cache line 弹跳）；
+1-worker 基线 ~105 ns 里 jump ×4 与锁往返各半。
+
+### 两刀
+1. **sync.c（granted 快路）**：notify_one/notify_all 出队即置
+   `w->granted = 1`（ci->mu 内、栈静止时写）；cond_wait 恢复后仅在
+   `!granted` 时付 unlink 清理的 ci->mu 往返。非 notify 来源的恢复
+   （cancel、公共 wakeup）不受影响，语义不变。
+2. **scheduler.c（settle+pop 合窗）**：worker 主循环把「jump 回后的
+   settle」从独立锁窗并入下一轮 pop 的锁窗（拿锁→settle→pop→放锁），
+   每次交接少一次 g_lock 往返；settle 与 pop 之间不再有其他 worker
+   插队空隙。操作与顺序与原实现一致。
+
+### 验证（两刀后，同一构建）
+- O2：S1–S5 各 10 rep 全绿 exact；TSan 五场景 rc=0；unit 14/144。
+- bench 全家 16 模式无回归（mutex_cont 34.6、mutex 34.4、cls 4.4、
+  once 3.5、chan_try 20.4、spsc 31.4 等均在历史区间）。
+- cond 2w 交替 10 rep：改后均值 226.9 vs 改前 237.7（中位 236 vs 238）；
+  cond 1w：107.7 vs 108.1。**合计收益 ≤5 ns，处于当日漂移带边缘**
+  （当日 rep 间漂移 194–260，mutex_cont 19–72）。
+
+### 天花板结论（下一阶段的三个选项）
+纯锁次数/窗口优化已到收益边界。cond 与 go 的差距主体是结构性的：
+- 每次 wait 真切换（suspend→worker 循环→resume，jump ×4/op 含
+  retake handoff 的二次挂起）；
+- 共享单 runq 的 M:N 竞争（2 worker 即 +130 ns）；
+- go 的 35.9 来自 notifyList 票据寄存（多数 op 零切换）+ per-P runq。
+选项：
+A. per-worker runq + 工作窃取（go 模型，调度器大手术，全面收益）；
+B. cond 寄存语义（notify 票据可寄存、wait 免切换消费，改 API 契约）；
+C. 接受现状（cond 单项落后，mutex/chan 已反超或持平）。
+
+### 复现（区块 8）
+```bash
+cd ~/projects/cogo
+CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c"
+ASM="src/cogo/asm/make_x86_64_sysv_elf_gas.S src/cogo/asm/jump_x86_64_sysv_elf_gas.S"
+clang -std=c11 -O2 -DCOGO_BENCH_WORKERS=1 -Iinclude -Isrc -o /tmp/b_api_w1 \
+  tests/bench_api.c $CORE $ASM -lpthread -ldl -lm && /tmp/b_api_w1 cond
+/tmp/b_api_v12 cond   # 2 worker 对照
+```
