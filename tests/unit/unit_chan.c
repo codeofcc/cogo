@@ -13,10 +13,18 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#define OS_THREAD_FN DWORD WINAPI
+#define OS_THREAD_RET 0
+#else
+#define OS_THREAD_FN void *
+#define OS_THREAD_RET NULL
+#endif
+
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI
 #include <windows.h>
-static void *t_os_popper(void *arg);
+OS_THREAD_FN t_os_popper(void *arg);
 static HANDLE s_os_thread;
 static int t_thread_create(HANDLE *h, void *ctx)
 {
@@ -30,7 +38,7 @@ static void t_thread_join(HANDLE *h)
 }
 #else
 #include <pthread.h>
-static void *t_os_popper(void *arg);
+OS_THREAD_FN t_os_popper(void *arg);
 static pthread_t s_os_thread;
 static int t_thread_create(pthread_t *t, void *ctx)
 {
@@ -427,14 +435,14 @@ T_TEST(chan_close_wakes_many_waiters)
 static cogo_chan *s_os_ch;
 static atomic_long s_os_rc;
 
-static void *t_os_popper(void *arg)
+OS_THREAD_FN t_os_popper(void *arg)
 {
     (void)arg;
     int v;
     cogo_result r = cogo_chan_pop(s_os_ch, &v);
     if (r == COGO_OK) atomic_store(&s_os_rc, v);
     else atomic_store(&s_os_rc, (long)r);
-    return NULL;
+    return OS_THREAD_RET;
 }
 
 T_TEST(chan_os_popper_handoff_and_close)

@@ -185,7 +185,7 @@ static void test_fd_basic(void) {
     CHECK(cogo_fd_set_recv_timeout(sv[0], 50 * 1000) == COGO_OK, "set to");
     CHECK(cogo_fd_get_recv_timeout(sv[0]) == 50 * 1000, "get to");
     CHECK(cogo_fd_set_recv_timeout(sv[0], 0) == COGO_OK, "clear to");
-    CHECK(cogo_fd_get_recv_timeout(sv[0]) == COGO_NO_DEADLINE, "to cleared");
+    CHECK(cogo_fd_get_recv_timeout(sv[0]) == 0, "to cleared (0 round-trips: netio.h '0 stays 0')");
     close_pair(sv);
 }
 

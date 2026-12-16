@@ -437,7 +437,11 @@ static cogo_result t_wb_co_locker(void *ctx)
     return COGO_OK;
 }
 
+#if defined(_WIN32)
+static DWORD WINAPI t_wb_os_locker(LPVOID arg)   /* LPTHREAD_START_ROUTINE */
+#else
 static void *t_wb_os_locker(void *arg)
+#endif
 {
     (void)arg;
     cogo_result r = cogo_mutex_lock(&g_wb_mu);
@@ -446,7 +450,7 @@ static void *t_wb_os_locker(void *arg)
         r = cogo_mutex_unlock(&g_wb_mu);
     }
     atomic_store(&g_os_rc, (long)r);
-    return NULL;
+    return 0;  /* NULL for pthread, 0/DWORD for CreateThread */
 }
 
 #if defined(_WIN32)

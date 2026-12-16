@@ -3,12 +3,12 @@
  * YIELDED task sitting in the READY queue (it treated READY as
  * "never started"), so the coroutine never resumed and never observed
  * the cancellation. 200 iterations, ~3 s. */
+#define _POSIX_C_SOURCE 199309L /* nanosleep under -std=c11 without -pthread */
 #include <stdatomic.h>
 #include <time.h>
 #include <stdio.h>
 #include "cogo/cogo.h"
 
-#define RUN_LOOPS 5000000
 #define ITERS     200
 
 static atomic_int s_exit;
@@ -18,7 +18,11 @@ static atomic_int s_stalls;
 static cogo_result running_task(void *ctx)
 {
     (void)ctx;
-    for (int i = 0; i < RUN_LOOPS; i++) {
+    /* Unbounded until canceled: a fixed RUN_LOOPS finishes in <10ms on fast
+     * machines, so cancel (10ms later) returns ENOENT on an already-reaped
+     * task and the test self-destructs. The 1e9 cap is only a safety valve:
+     * reaching it means cancel never landed (test reports STALL/exit=2). */
+    for (uint64_t i = 0; i < 1000000000ULL; i++) {
         if (cogo_task_canceled()) {
             atomic_store(&s_exit, 1);
             return COGO_OK;
