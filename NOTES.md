@@ -738,3 +738,19 @@ fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm—�
   1MB 默认档 RSS 也仅 9.7KB，虚拟 1MB）。
 - 历史台账 = bench/HISTORY.md（纵向对比追加区块；复现步骤在文件底部）。
 - cogo 侧 bench_mem.c 为新增文件（未提交）。
+
+## 2026-12-11 — m15 per-worker runq 收口定版（main 225a0aa 已推）✅
+- 线路：983cea1（per-worker runq，wip）→ 03fd761（settle-before-park，timer 挂死
+  修复）→ 5c504fb（per-TLS 栈缓存 + task_alloc 出 g_lock + 删 spin）→ 225a0aa merge。
+- 中途稳定版 4009ff1（FORTIFY hook 修复 6b3d922 + RESOLVED 文档）已先推。
+- **spawn 回归定案**：64KiB malloc/free 进并发路径 → glibc arena 扩/缩 churn
+  （strace 慢进程：brk 8467 vs 1871、1MiB arena 段 2341 vs 554；notrim 反转）。
+  非 park/wake（spin 后 parks=3 回归依旧）、非 jump（~9ns）、非放置（taskset 不消）。
+- **终值 A/B**（2w 同窗交替 ×10 rep，污染机）：spawn −79%（748 vs 3568ns，方差紧）、
+  spawn4k −36%、cond −53%、mutex_cont −39%。台账区块 9 = bench/HISTORY.md。
+- **定版不变量**（skill 调度器节 6/7/8 条）：settle 在 pop 循环顶 park 前；栈
+  分配/回收 worker 本地 TLS（CAP=8，永不跨线程，go() 零栈触点）；禁
+  spin-before-park（A/B 判死：spawn +6x、cond 活锁）。
+- 验证：unit 14/144、stress ALL PASSED、TSan 绿、probe2 分段 200。净机复测与
+  1w 档 A/B 未做（当前数字为污染机同窗交替，绝对值 ~2.2x 膨胀）；Windows/板上
+  档未重编（scheduler.c 共享源，TLS 块用 COGO_THREAD_LOCAL）。

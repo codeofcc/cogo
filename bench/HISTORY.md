@@ -536,3 +536,57 @@ clang -std=c11 -O2 -DCOGO_BENCH_WORKERS=1 -Iinclude -Isrc -o /tmp/b_api_w1 \
   tests/bench_api.c $CORE $ASM -lpthread -ldl -lm && /tmp/b_api_w1 cond
 /tmp/b_api_v12 cond   # 2 worker 对照
 ```
+
+## 区块 9 — 2026-12-11 · cogo @ 225a0aa（per-worker runq 收口：settle 修复 + per-TLS 栈缓存 + 删 spin）
+
+### 起因
+per-worker runq 落地后（983cea1）spawn 2w 回归 +100%（区块 8 选项 A 的代价），
+cond −53%/mutex_cont −62% 收益在手。本轮收口 spawn 回归并落 main。
+
+### 归因（排除法 + 实测定案）
+| 假设 | 实验 | 判决 |
+|---|---|---|
+| per-task futex park/wake | spin-before-park 后 parks=3/100k，回归依旧 | 证伪 |
+| fcontext jump 变慢 | 微基准 ~9ns/次，8/256/fresh 复用模式单线程无差别 | 无罪 |
+| glibc bin FIFO vs LIFO 复用距离 | 同上 | 无罪（单线程地） |
+| 线程放置 | taskset 三组固定核，+96%~+190% 不消 | 排除 |
+| **分配器 churn** | strace 快/慢差分：brk 1871→8467、mmap 302→2150、munmap 289→2137、1MiB arena 段 554→2341；**MALLOC_TRIM=0+arena1 下反转（v3 12515 < main 14779）** | **定案** |
+
+机理：64KiB malloc/free 进 3 线程并发路径 → glibc arena 扩/缩 churn；
+旧 g_lock 路径意外串行化了分配器反而掩盖。CAP=0 旋钮实验曾因源内
+无条件 `#define COGO_STACK_CACHE_CAP 256` 覆盖命令行 -D 而作废（教训）。
+
+### 改动（5c504fb）
+1. **per-P mcache（Go 模型）**：栈由 pop 到任务的 worker 从自己 TLS freelist
+   取（首跑时 RUNNING 所有权下填 stack+ctx_make+tsan_fiber，不持 g_lock），
+   settle DONE 还给本线程链表——64KiB buffer 永不跨线程。go() 只 calloc 头
+   （g_lock 外）；自定义 stack_malloc_fn 仍在 create 时分配；cancel
+   never-started 任务无栈直接 free；worker 退出 drain TLS 链；CAP=8。
+2. **settle-before-park（03fd761，独立 fix commit）**：settle 提到 pop 循环顶，
+   修复 timer 挂死（popped 任务带 wake_flag 滞留 + worker 睡死）。
+3. **删 spin-before-park**：A/B 判死——spawn +6x、CPU 压力下 cond 活锁
+   180s 超时（自旋 worker 饿死生产者 OS 线程）；sleepers 门控 signal 已够。
+
+### A/B（同窗交替 ×10 rep，2w，午后污染机——绝对值 ~2.2x 膨胀，交替差值有效）
+| 模式 | main(4009ff1) | v5(225a0aa) | Δ |
+|---|---|---|---|
+| spawn | 3567.6 [1479-5019] | **748.1 [705-851]** | **−79%** |
+| spawn4k | 1139.2 [1066-1204] | 729.8 [686-837] | −36% |
+| cond | 231.3 [217-238] | 108.4 [107-109] | −53% |
+| mutex_cont | 41.4 [31-50] | 25.0 [16-36] | −39% |
+
+### 验证
+unit 14 cases/144 checks；stress ALL PASSED（10 reps × 5 场景 exact）；
+TSan 绿；probe2 分段请求（584+61, gap 0.15s）→ HTTP/1.1 200 OK。
+
+### 复现（区块 9）
+```bash
+cd ~/projects/cogo
+CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c"
+ASM="src/cogo/asm/make_x86_64_sysv_elf_gas.S src/cogo/asm/jump_x86_64_sysv_elf_gas.S"
+# main 对照
+git worktree add /tmp/cogo-main 4009ff1 2>/dev/null
+clang -std=c11 -O2 -Iinclude -Isrc -Isrc/cogo -o /tmp/b9_main tests/bench_api.c $CORE $ASM -lpthread -ldl -lm
+(cd /tmp/cogo-main && clang -std=c11 -O2 -Iinclude -Isrc -Isrc/cogo -o /tmp/b9_old tests/bench_api.c $CORE $ASM -lpthread -ldl -lm)
+for i in $(seq 10); do /tmp/b9_main spawn; /tmp/b9_old spawn; done   # 交替
+```
