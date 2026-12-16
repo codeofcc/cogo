@@ -113,6 +113,23 @@ take the same lock a coroutine holds. Non-negotiable for a media player.
    hooked libc calls made by third-party code you cannot edit.
 8. **One waiter per (fd, event set)** → `COGO_EBUSY`. A reactor cannot promise
    which parked coroutine kernel data belongs to.
+9. **Crash as the error-handling strategy.** A C/C++ program gets more stable
+   by *using* crashes, not by surviving them: a crash is by definition a
+   high-severity, high-priority bug — fix it and it is gone forever.
+   Defensive checks that silently swallow bad pointers hide those bugs: the
+   fault surfaces several steps later (a wrong error code, a corrupt queue,
+   a hang), far from its cause, and never gets fixed. So:
+   - **Hot paths (chan/spsc data plane) do no pointer checks.** Passing NULL
+     or a destroyed object faults immediately at the call site — the crash
+     *is* the diagnosis. This also removes a predictable branch from every
+     message send/receive.
+   - **Management-plane APIs (create/destroy/close/init/start) keep checks**
+     and return error codes, because they run once per object, not per
+     message, and there an error code is the cheapest diagnosis.
+   - Semantic results (`EAGAIN`, `ECLOSED`, `EPERM`, `ETIMEDOUT`, `EINVAL`
+     for out-of-domain *values*) are features, not defensiveness; they stay.
+   Header comments mark hot-path entry points `[RAW]`: *caller must ensure
+   the arguments are valid; invalid pointers fault by design.*
 
 ---
 

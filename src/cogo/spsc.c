@@ -105,9 +105,6 @@ COGO_EXPORT cogo_result cogo_spsc_destroy(cogo_spsc *q)
 
 COGO_EXPORT int cogo_spsc_try_write(cogo_spsc *q, const void *elem)
 {
-    if (!q || !elem) {
-        return 0;
-    }
     size_t tail = atomic_load_explicit(&q->tail, memory_order_relaxed);
     if (tail - atomic_load_explicit(&q->head, memory_order_acquire) >= q->capacity) {
         return 0; /* full */
@@ -119,9 +116,6 @@ COGO_EXPORT int cogo_spsc_try_write(cogo_spsc *q, const void *elem)
 
 COGO_EXPORT int cogo_spsc_try_read(cogo_spsc *q, void *out)
 {
-    if (!q || !out) {
-        return 0;
-    }
     size_t head = atomic_load_explicit(&q->head, memory_order_relaxed);
     if (head == atomic_load_explicit(&q->tail, memory_order_acquire)) {
         return 0; /* empty */
@@ -133,9 +127,6 @@ COGO_EXPORT int cogo_spsc_try_read(cogo_spsc *q, void *out)
 
 COGO_EXPORT cogo_result cogo_spsc_read(cogo_spsc *q, void *out)
 {
-    if (!q || !out) {
-        return COGO_EINVAL;
-    }
     if (!cogo_in_coroutine()) {
         /* Plain thread: contract says use try_read; degrade to a
          * non-blocking read instead of parking a scheduler-less thread. */
@@ -191,9 +182,6 @@ COGO_EXPORT cogo_result cogo_spsc_read(cogo_spsc *q, void *out)
 
 COGO_EXPORT void cogo_spsc_notify(cogo_spsc *q)
 {
-    if (!q) {
-        return;
-    }
     /* Take the box atomically: at most one notify ever sees it, so the
      * free below cannot double-fire against the parked coroutine's own
      * self-removal CAS. */
@@ -206,9 +194,6 @@ COGO_EXPORT void cogo_spsc_notify(cogo_spsc *q)
 
 COGO_EXPORT size_t cogo_spsc_size(cogo_spsc *q)
 {
-    if (!q) {
-        return 0;
-    }
     /* Approximate by design: two independent loads, never negative. */
     size_t tail = atomic_load_explicit(&q->tail, memory_order_acquire);
     size_t head = atomic_load_explicit(&q->head, memory_order_acquire);
@@ -217,5 +202,5 @@ COGO_EXPORT size_t cogo_spsc_size(cogo_spsc *q)
 
 COGO_EXPORT size_t cogo_spsc_capacity(cogo_spsc *q)
 {
-    return q ? q->capacity : 0;
+    return q->capacity;
 }

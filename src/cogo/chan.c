@@ -517,9 +517,6 @@ static cogo_result chan_push_os(cogo_chan *ch, const void *elem)
 
 COGO_EXPORT cogo_result cogo_chan_push(cogo_chan *ch, const void *elem)
 {
-    if (!ch || !elem) {
-        return COGO_EINVAL;
-    }
     int is_coro = cogo_in_coroutine();
     cogo_result res;
     chan_resume_ref ref;
@@ -543,9 +540,6 @@ COGO_EXPORT cogo_result cogo_chan_push(cogo_chan *ch, const void *elem)
 
 COGO_EXPORT cogo_result cogo_chan_try_push(cogo_chan *ch, const void *elem)
 {
-    if (!ch || !elem) {
-        return COGO_EINVAL;
-    }
     cogo_result res;
     chan_resume_ref ref;
 
@@ -568,9 +562,6 @@ COGO_EXPORT cogo_result cogo_chan_try_push(cogo_chan *ch, const void *elem)
 COGO_EXPORT cogo_result cogo_chan_push_until(cogo_chan *ch, const void *elem,
                                              cogo_us deadline_us)
 {
-    if (!ch || !elem) {
-        return COGO_EINVAL;
-    }
     if (deadline_us == COGO_NO_DEADLINE) {
         return cogo_chan_push(ch, elem);
     }
@@ -596,9 +587,6 @@ COGO_EXPORT cogo_result cogo_chan_push_until(cogo_chan *ch, const void *elem,
 COGO_EXPORT cogo_result cogo_chan_push_for(cogo_chan *ch, const void *elem,
                                            cogo_us duration_us)
 {
-    if (!ch || !elem) {
-        return COGO_EINVAL;
-    }
     cogo_us now = cogo_now_us();
     cogo_us at = ((uint64_t)duration_us > UINT64_MAX - (uint64_t)now)
                      ? (cogo_us)UINT64_MAX
@@ -774,9 +762,6 @@ static cogo_result chan_pop_os(cogo_chan *ch, void *out)
 
 COGO_EXPORT cogo_result cogo_chan_pop(cogo_chan *ch, void *out)
 {
-    if (!ch || !out) {
-        return COGO_EINVAL;
-    }
     int is_coro = cogo_in_coroutine();
     cogo_result res;
     chan_resume_ref ref;
@@ -800,9 +785,6 @@ COGO_EXPORT cogo_result cogo_chan_pop(cogo_chan *ch, void *out)
 
 COGO_EXPORT cogo_result cogo_chan_try_pop(cogo_chan *ch, void *out)
 {
-    if (!ch || !out) {
-        return COGO_EINVAL;
-    }
     cogo_result res;
     chan_resume_ref ref;
 
@@ -821,9 +803,6 @@ COGO_EXPORT cogo_result cogo_chan_try_pop(cogo_chan *ch, void *out)
 COGO_EXPORT cogo_result cogo_chan_pop_until(cogo_chan *ch, void *out,
                                             cogo_us deadline_us)
 {
-    if (!ch || !out) {
-        return COGO_EINVAL;
-    }
     if (deadline_us == COGO_NO_DEADLINE) {
         return cogo_chan_pop(ch, out);
     }
@@ -849,9 +828,6 @@ COGO_EXPORT cogo_result cogo_chan_pop_until(cogo_chan *ch, void *out,
 COGO_EXPORT cogo_result cogo_chan_pop_for(cogo_chan *ch, void *out,
                                           cogo_us duration_us)
 {
-    if (!ch || !out) {
-        return COGO_EINVAL;
-    }
     cogo_us now = cogo_now_us();
     cogo_us at = ((uint64_t)duration_us > UINT64_MAX - (uint64_t)now)
                      ? (cogo_us)UINT64_MAX
@@ -866,9 +842,6 @@ COGO_EXPORT cogo_result cogo_chan_pop_for(cogo_chan *ch, void *out,
 COGO_EXPORT int cogo_chan_drain(cogo_chan *ch, void *out_elems, size_t max,
                                 size_t elem_stride)
 {
-    if (!ch || !out_elems || !max) {
-        return COGO_EINVAL;
-    }
     if (ch->capacity == 0) {
         return 0;                            /* nothing is ever buffered  */
     }
@@ -904,14 +877,11 @@ COGO_EXPORT int cogo_chan_drain(cogo_chan *ch, void *out_elems, size_t max,
 
 COGO_EXPORT size_t cogo_chan_capacity(const cogo_chan *ch)
 {
-    return ch ? ch->capacity : 0;
+    return ch->capacity;
 }
 
 COGO_EXPORT size_t cogo_chan_size(cogo_chan *ch)
 {
-    if (!ch) {
-        return 0;
-    }
     cogo_os_mu_lock(&ch->mu);
     size_t n = ch->count;
     cogo_os_mu_unlock(&ch->mu);
@@ -920,9 +890,6 @@ COGO_EXPORT size_t cogo_chan_size(cogo_chan *ch)
 
 COGO_EXPORT int cogo_chan_is_closed(cogo_chan *ch)
 {
-    if (!ch) {
-        return 0;
-    }
     cogo_os_mu_lock(&ch->mu);
     int c = ch->closed;
     cogo_os_mu_unlock(&ch->mu);
@@ -931,7 +898,7 @@ COGO_EXPORT int cogo_chan_is_closed(cogo_chan *ch)
 
 COGO_EXPORT const char *cogo_chan_name(const cogo_chan *ch)
 {
-    return ch ? ch->name : NULL;
+    return ch->name;
 }
 
 /* ------------------------------------------------------------------ */

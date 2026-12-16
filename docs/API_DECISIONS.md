@@ -216,3 +216,31 @@ so version checking must be reachable from outside C.
 the ABI. `abi_check.c` asserts `>= 48` because it is *checking* that the
 implementation fits. Same fact, two different purposes, deliberately not
 duplicated.
+
+## 19. Check policy is layered, not uniform — hot paths are `[RAW]`
+
+Uniform null-checking was tried and rejected: every check swallows the
+evidence. A bad pointer passed to a checked API becomes `COGO_EINVAL`, the
+caller ignores the return, and the fault surfaces several steps later — a
+hang, a corrupt queue, a wrong value — far from its cause, at 3 a.m. The fix
+is to let it crash *now*, at the call site, with the offender's stack in the
+core. A crash is a high-priority, one-and-done bug: fix it and it is gone.
+Defensive checking is how bugs survive forever.
+
+Policy:
+
+- **Data plane (chan/spsc per-message entry points): no checks.** `[RAW]` in
+  the header. `cogo_chan_push(NULL, x)` faults; that is the diagnosis. This
+  also removes a predictable branch and a store-to-`last_error` from every
+  message.
+- **Management plane (create/destroy/close/init/start/stop): checks stay.**
+  Once per object, error code is the cheapest diagnosis there.
+- **Semantic returns are features, not checks**: `EAGAIN` (rendezvous try),
+  `ECLOSED`, `EPERM` (suspend off-scheduler), `ETIMEDOUT`, `EBADSTATE`
+  (rwm_destroy non-idle), `EINVAL` for out-of-domain *values* (negative
+  waitgroup delta, `elem_size > MAX`), stale-id no-ops. They encode the
+  contract; they never encode "you passed NULL".
+
+Unit `tests/unit/unit_boundary.c` asserts the contract, both ways: in-domain
+values get their documented codes (`b_*`), and the raw data plane *must*
+fault on bad pointers (`c_*`, fork-based).

@@ -1709,6 +1709,7 @@ static void once_waiter_push(once_wait *w)
 typedef struct once_runner {
     cogo_once *once;
     uint64_t   runner_task;              /* 0 = an OS thread is running it */
+    cogo_os_tid runner_os;               /* valid when runner_task == 0 */
     struct once_runner *next;
 } once_runner;
 
@@ -1737,12 +1738,19 @@ static once_wait *once_take_waiters(cogo_once *o)
     return out;
 }
 
-static uint64_t once_find_runner(cogo_once *o)
+/* Is `o` currently being run by the caller itself? Coroutines compare task
+ * ids; OS threads compare thread ids (task id is 0 for them). Detecting this
+ * turns a self-deadlock into COGO_EINTERNAL instead of a hang. */
+static int once_is_self_run(cogo_once *o, whoami me)
 {
     for (once_runner *r = g_once_runners; r; r = r->next) {
-        if (r->once == o) {
-            return r->runner_task;
+        if (r->once != o) {
+            continue;
         }
+        if (me.coro) {
+            return r->runner_task != 0 && r->runner_task == me.task_id;
+        }
+        return r->runner_task == 0 && cogo_os_tid_equal(r->runner_os, cogo_os_tid_self());
     }
     return 0;
 }
@@ -1780,12 +1788,10 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
             return COGO_OK;
         }
         if (st & ONCE_BUSY) {
-            uint64_t runner;
             cogo_suspend_token wt = cogo_self_token(); /* take OUTSIDE g_lock:
                                                           self_token locks it */
             cogo_os_mu_lock(&cogo_g_lock);
-            runner = once_find_runner(o);
-            if (me.coro && runner != 0 && runner == me.task_id) {
+            if (once_is_self_run(o, me)) {
                 cogo_os_mu_unlock(&cogo_g_lock);
                 return COGO_EINTERNAL; /* init re-entered this once       */
             }
@@ -1827,7 +1833,9 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
 
         uint64_t want = 0;
         if (atomic_compare_exchange_strong(s, &want, ONCE_BUSY)) {
-            once_runner r = { o, me.coro ? me.task_id : 0, g_once_runners };
+            once_runner r = { o, me.coro ? me.task_id : 0,
+                              me.coro ? (cogo_os_tid)0 : cogo_os_tid_self(),
+                              g_once_runners };
             cogo_os_mu_lock(&cogo_g_lock);
             g_once_runners = &r;
             cogo_os_mu_unlock(&cogo_g_lock);

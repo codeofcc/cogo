@@ -235,6 +235,12 @@ COGO_EXPORT cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *ini
 
 typedef struct cogo_chan cogo_chan;
 
+/* [RAW] data plane. Everything below except create/close/destroy is the
+ * per-message hot path: it does NO pointer checks (README design position 9).
+ * ch/elem/out must be valid; NULL or a destroyed channel faults at the call
+ * site — that is the diagnosis, not a bug in the library. Passing bad values
+ * on purpose is a caller bug with the highest priority. */
+
 /* Ownership of pointer payloads (elem_size == sizeof(void*)).
  * COGO_OWN_NONE   : channel never touches the pointee. Caller's job. This is
  *                   the default and the safe default.
@@ -341,6 +347,10 @@ COGO_EXPORT cogo_result cogo_chan_try_pop_ptr(cogo_chan *ch, void **out);
  * ========================================================================== */
 
 typedef struct cogo_spsc cogo_spsc;
+
+/* [RAW] data plane: try_write/try_read/read/notify/size/capacity do NO
+ * pointer checks (README design position 9). q/elem/out must be valid;
+ * NULL faults at the call site. create/destroy keep their checks. */
 
 /* [ANY] capacity is rounded up to a power of two. Slots hold `elem_size`
  * bytes inline; no allocation per item. */
