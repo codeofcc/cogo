@@ -137,7 +137,8 @@ COGO_EXPORT cogo_result cogo_netio_describe(char *report, size_t report_size);
  * a hooked call is not rescued by uninstalling. */
 COGO_EXPORT cogo_result cogo_netio_uninstall(void);
 
-COGO_EXPORT int cogo_netio_is_installed(void);   /* [ANY] */
+/* [ANY] 1 after a successful install, 0 before it (install is idempotent). */
+COGO_EXPORT int cogo_netio_is_installed(void);
 
 /* [ANY] Reactor threads actually running.
  * Tunable through cogo_options.reactor_count BEFORE install. In the
@@ -168,6 +169,7 @@ COGO_EXPORT int cogo_netio_reactor_count(void);
  *     read() on that fd is guaranteed not to return EAGAIN. */
 COGO_EXPORT cogo_result cogo_fd_wait(int fd, int events, cogo_us deadline_us,
                                      int *events_out /* may be NULL */);
+/* Relative form: fd_wait(fd, events, now + duration_us, events_out). */
 COGO_EXPORT cogo_result cogo_fd_wait_for(int fd, int events, cogo_us duration_us,
                                          int *events_out);
 
@@ -183,7 +185,8 @@ COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us);
 /* [ANY] Set/clear O_NONBLOCK. cogo requires non-blocking fds for anything it
  * waits on. 1 = non-blocking. */
 COGO_EXPORT cogo_result cogo_fd_set_nonblocking(int fd, int nonblocking);
-COGO_EXPORT int cogo_fd_is_nonblocking(int fd);   /* [ANY] */
+/* [ANY] 1 = O_NONBLOCK currently set, 0 = not (unregistered fd -> 0). */
+COGO_EXPORT int cogo_fd_is_nonblocking(int fd);
 
 /* Per-fd timeouts, the equivalent of SO_RCVTIMEO/SO_SNDTIMEO but honoured by
  * cogo's own waits as well as by the hooked syscalls, so a third-party
@@ -195,12 +198,17 @@ COGO_EXPORT int cogo_fd_is_nonblocking(int fd);   /* [ANY] */
 COGO_EXPORT cogo_result cogo_fd_set_recv_timeout(int fd, cogo_us timeout_us);
 COGO_EXPORT cogo_result cogo_fd_set_send_timeout(int fd, cogo_us timeout_us);
 COGO_EXPORT cogo_result cogo_fd_set_connect_timeout(int fd, cogo_ms timeout_ms);
-COGO_EXPORT cogo_us   cogo_fd_get_recv_timeout(int fd);   /* [ANY] */
+/* Reads back what set_recv_timeout stored (see round-trip rule above);
+ * COGO_NO_DEADLINE if the fd has no timeout or is not registered. */
+COGO_EXPORT cogo_us   cogo_fd_get_recv_timeout(int fd);
 
 /* [ANY] Called automatically by the hooked socket()/accept()/dup*() so normal
  * code does not need it. Call it for an fd that arrived from elsewhere
  * (a socket passed in from Dart/Java, a pipe() you made yourself). */
 COGO_EXPORT cogo_result cogo_fd_register(int fd);
+/* [ANY] Drop the fd's registration and per-fd context (timeouts, deadline,
+ * waiter state). Unregistered/invalid fd returns COGO_EINVAL; the hooked
+ * close() calls this for you. */
 COGO_EXPORT cogo_result cogo_fd_unregister(int fd);
 
 /* [ANY] The hooked close() does this: it must drop the fd's context before

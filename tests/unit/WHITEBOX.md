@@ -331,3 +331,21 @@ Windows 档跳过 fork 部分（MSVC 档待补：可用 SEH/__try 等价物）�
   全绿（证明防御检查无语义价值）；sync.h 补 `[RAW]` 段注 ×2。
 - 总量：6 套件 **115 cases / 1661 checks**（sched 25/497、chan 24/422、
   sync 21/214、timer 12/315、netio 13/115、boundary 20/98）。
+
+## 13. 头文件契约注释完备化（2026-12-16）
+
+用户令：「每个函数的功能以及边界是否定义清楚，都需要写到注释中」。
+
+- 盘点：161 个导出函数（cogo 33 / config 8 / netio 34 / sync 64 / timer 23），
+  扫描出 45 个无函数级注释、57 个 ≤2 行；逐个核对后补 **27 处**（sync 10、
+  timer 5、cogo 5、netio 5、config 2），每处 = 功能一句 + 边界（返回值枚举 /
+  错误码 / NULL 语义 / 幂等性 / [RAW]/[CORO]/[ANY] 归属）。
+- **注释断言全部实测验证后才落笔**：try_lock(NULL)=EINVAL=2（有检查，非
+  fault——首稿误写"faults by design"已更正）、get_options(NULL)=EINVAL、
+  spsc_create(elem_size=0)=NULL、fd_is_nonblocking(unreg)=0、
+  fd_unregister(unreg)=EINVAL、strerror(999)='unknown result code'。
+- 复扫：剩余 26 个"无注释"均为组共享注释覆盖（init/destroy 三连、
+  for/until 相对形式、ptr 三连、timeout 族）——功能+边界已定义，扫描器
+  行数启发式过报。
+- 门：check_headers PASSED、abi_check PASSED、boundary 20/99 复绿、
+  zig windows-x64 + android-arm64 built。

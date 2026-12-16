@@ -81,7 +81,10 @@ COGO_EXPORT cogo_result cogo_waitgroup_destroy(cogo_waitgroup *wg);
  * must be able to take the same lock a coroutine holds. */
 COGO_EXPORT cogo_result cogo_mutex_lock(cogo_mutex *m);
 
-/* [ANY] 1 = acquired now, 0 = held by someone else. Never blocks. */
+/* [ANY] 1 = acquired now, 0 = held by someone else. Never blocks.
+ * NOTE the return is a boolean cast into cogo_result, not an error code:
+ * COGO_OK(1) = acquired, 0 = refused. NULL m is a management-plane check
+ * here: COGO_EINVAL (this is a low-frequency entry, not the data plane). */
 COGO_EXPORT cogo_result cogo_mutex_try_lock(cogo_mutex *m);
 
 /* [CORO] Lock with a deadline (from cogo_now_us) or a duration.
@@ -150,7 +153,8 @@ COGO_EXPORT cogo_result cogo_cond_wait_for_ms(cogo_cond *c, cogo_mutex *m,
 COGO_EXPORT int cogo_cond_notify_one(cogo_cond *c);
 COGO_EXPORT int cogo_cond_notify_all(cogo_cond *c);
 
-/* Number parked right now. Diagnostic only. */
+/* Number parked right now. Diagnostic only - stale the instant it returns,
+ * same caveat as cogo_mutex_is_locked. */
 COGO_EXPORT int cogo_cond_waiter_count(cogo_cond *c);
 
 /* ==========================================================================
@@ -170,12 +174,17 @@ COGO_EXPORT int cogo_cond_waiter_count(cogo_cond *c);
  * concurrent rollback made it worse - so this version validates first).
  * When the count reaches 0 exactly, all waiters are woken. */
 COGO_EXPORT cogo_result cogo_waitgroup_add(cogo_waitgroup *wg, int delta);
-COGO_EXPORT cogo_result cogo_waitgroup_done(cogo_waitgroup *wg);   /* add(-1) */
-COGO_EXPORT int      cogo_waitgroup_count(cogo_waitgroup *wg);     /* [ANY] */
+/* add(-1). Same domain rule as add(): calling done at count 0 is the same
+ * caller bug - COGO_EINVAL, counter unchanged. */
+COGO_EXPORT cogo_result cogo_waitgroup_done(cogo_waitgroup *wg);
+/* [ANY] Snapshot of the counter. Diagnostic only; racy against add/done. */
+COGO_EXPORT int      cogo_waitgroup_count(cogo_waitgroup *wg);
 
 /* [ANY] Block until the count is 0. Parks a coroutine or blocks the thread.
  * COGO_ECANCELED if the calling coroutine is canceled. */
 COGO_EXPORT cogo_result cogo_waitgroup_wait(cogo_waitgroup *wg);
+/* Bounded wait. COGO_OK when the count hit 0 in time, COGO_ETIMEDOUT
+ * otherwise; timeout_ms == 0 checks once without parking. */
 COGO_EXPORT cogo_result cogo_waitgroup_wait_ms(cogo_waitgroup *wg, cogo_ms timeout_ms);
 
 /* [ANY] Increment the count and submit `fn(ctx)` as a coroutine, arranged so
@@ -196,6 +205,8 @@ COGO_EXPORT cogo_result cogo_waitgroup_wait_ms(cogo_waitgroup *wg, cogo_ms timeo
  * must still outlive every explicit call (wait/wait_ms/count/destroy). */
 COGO_EXPORT cogo_result cogo_waitgroup_go(cogo_waitgroup *wg,
                                           cogo_task_fn fn, void *ctx);
+/* Same contract as cogo_waitgroup_go; `opts` selects per-task overrides
+ * (cogo_go_opts: stack_size etc.) - fields left 0 inherit the defaults. */
 COGO_EXPORT cogo_result cogo_waitgroup_go_with(cogo_waitgroup *wg,
                                                const cogo_go_opts *opts,
                                                cogo_task_fn fn, void *ctx);
@@ -297,7 +308,8 @@ COGO_EXPORT cogo_result cogo_chan_push_for(cogo_chan *ch, const void *elem,
  * rendezvous channel has no popper waiting. */
 COGO_EXPORT cogo_result cogo_chan_try_push(cogo_chan *ch, const void *elem);
 
-/* [ANY] Blocking pop into `out` (which must be elem_size bytes). */
+/* [ANY] Blocking pop into `out` (which must be elem_size bytes).
+ * COGO_ECLOSED if closed (nothing written to out). */
 COGO_EXPORT cogo_result cogo_chan_pop(cogo_chan *ch, void *out);
 /* [CORO] Deadline pop. Coroutine-only in v1, same contract as
  * cogo_chan_push_until (COGO_ECLOSED on close, ETIMEDOUT on the clock). */
@@ -319,7 +331,12 @@ COGO_EXPORT cogo_result cogo_chan_try_pop(cogo_chan *ch, void *out);
 COGO_EXPORT int cogo_chan_drain(cogo_chan *ch, void *out_elems, size_t max,
                                 size_t elem_stride);
 
-/* [ANY] Diagnostics. */
+/* [ANY] Diagnostics - each is a point-in-time snapshot, racy by design.
+ * capacity: configured capacity, 0 = rendezvous.
+ * size:     elements buffered right now (0 for rendezvous, always).
+ * is_closed:1 after close (close is idempotent, this never flips back).
+ * name:     the name given at create, or NULL if none was given;
+ *           lifetime = the channel's. */
 COGO_EXPORT size_t      cogo_chan_capacity(const cogo_chan *ch);  /* 0 = rendezvous */
 COGO_EXPORT size_t      cogo_chan_size(cogo_chan *ch);            /* buffered now */
 COGO_EXPORT int         cogo_chan_is_closed(cogo_chan *ch);
@@ -353,12 +370,16 @@ typedef struct cogo_spsc cogo_spsc;
  * NULL faults at the call site. create/destroy keep their checks. */
 
 /* [ANY] capacity is rounded up to a power of two. Slots hold `elem_size`
- * bytes inline; no allocation per item. */
+ * bytes inline; no allocation per item. elem_size must be >= 1; returns
+ * NULL on failure (capacity 0 rounds to 1, allocation failure, overflow). */
 COGO_EXPORT cogo_spsc *cogo_spsc_create(size_t capacity, size_t elem_size);
-COGO_EXPORT cogo_result cogo_spsc_destroy(cogo_spsc *q);   /* [ANY] */
+/* [ANY] Frees the ring. COGO_EBADSTATE (refused, ring intact) if a consumer
+ * is parked in cogo_spsc_read right now - destroy would strand it. */
+COGO_EXPORT cogo_result cogo_spsc_destroy(cogo_spsc *q);
 
-/* [ANY] 1 on success, 0 when full. Never blocks, never allocates, never
- * touches a lock. Safe to call from the SDL callback. */
+/* [ANY] 1 on success, 0 when full (try_write) / empty (try_read). Never
+ * blocks, never allocates, never touches a lock. Safe to call from the SDL
+ * callback. */
 COGO_EXPORT int cogo_spsc_try_write(cogo_spsc *q, const void *elem);
 COGO_EXPORT int cogo_spsc_try_read(cogo_spsc *q, void *out);
 
@@ -370,8 +391,10 @@ COGO_EXPORT cogo_result cogo_spsc_read(cogo_spsc *q, void *out);
 /* [ANY] Called by a consumer that wants to park on cogo_spsc_read. */
 COGO_EXPORT void cogo_spsc_notify(cogo_spsc *q);
 
-COGO_EXPORT size_t cogo_spsc_size(cogo_spsc *q);       /* [ANY] */
-COGO_EXPORT size_t cogo_spsc_capacity(cogo_spsc *q);   /* [ANY] */
+/* [ANY] Approximate size (two independent loads, never negative - safe
+ * from producer OR consumer view). capacity: the rounded-up power of two. */
+COGO_EXPORT size_t cogo_spsc_size(cogo_spsc *q);
+COGO_EXPORT size_t cogo_spsc_capacity(cogo_spsc *q);
 
 /* ==========================================================================
  * cogo_rwmutex - reader/writer lock (libgo CoRWMutex)
@@ -401,7 +424,9 @@ COGO_STATIC_ASSERT(sizeof(cogo_rwmutex) == 64, "cogo_rwmutex blob size is ABI");
  * lock is currently held or has waiters. */
 COGO_EXPORT cogo_result cogo_rwmutex_init(cogo_rwmutex *m);
 
-/* [ANY] Contract: idle (no holder, no waiter). Safe on a zero blob. */
+/* [ANY] Contract: idle (no holder, no waiter) - COGO_EBADSTATE (refused,
+ * lock intact) otherwise, so a parked coroutine never waits on freed
+ * storage. Safe on a zero blob. */
 COGO_EXPORT cogo_result cogo_rwmutex_destroy(cogo_rwmutex *m);
 
 /* [ANY] Take the read side. Coroutine callers park when a writer holds the

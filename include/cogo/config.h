@@ -212,7 +212,9 @@ typedef enum cogo_result {
     COGO_EINTERNAL      = 13   /* invariant broken: report it as a bug       */
 } cogo_result;
 
-/* Human-readable, never NULL, static storage, locale-independent. */
+/* Human-readable, never NULL, static storage, locale-independent.
+ * Unknown / out-of-range codes get a fixed "unknown result code" string
+ * rather than NULL. */
 COGO_EXPORT const char *cogo_strerror(cogo_result r);
 
 /* ------------------------------------------------------------------ */
@@ -326,6 +328,9 @@ COGO_EXPORT void cogo_options_init(cogo_options *opt);
  * netio install; later calls return COGO_EBADSTATE.
  * Copies the struct; the caller may free its own. */
 COGO_EXPORT cogo_result cogo_set_options(const cogo_options *opt);
+/* [ANY] Reads back the options currently in force: the copy set_options()
+ * made, or the defaults if set_options was never called. NULL out returns
+ * COGO_EINVAL. */
 COGO_EXPORT cogo_result cogo_get_options(cogo_options *out);
 
 #define COGO_OPT_DEFAULT_STACK_SIZE        (1u * 1024u * 1024u)

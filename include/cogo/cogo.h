@@ -50,9 +50,13 @@ COGO_EXPORT cogo_result cogo_start(int min_threads, int max_threads,
 /* [ANY] One-way: a stopped scheduler cannot be restarted. COGO_EBADSTATE. */
 COGO_EXPORT cogo_result cogo_scheduler_stop(cogo_scheduler *s);
 
-COGO_EXPORT int cogo_scheduler_is_running(cogo_scheduler *s);   /* [ANY] */
+/* [ANY] 1 while started and not yet stopped, 0 before start and after stop
+ * (stop is terminal - this never returns to 1). NULL means the default
+ * scheduler, same as everywhere else. */
+COGO_EXPORT int cogo_scheduler_is_running(cogo_scheduler *s);
 
-/* [ANY] Live coroutine count on this scheduler. */
+/* [ANY] Live coroutine count on this scheduler. NULL = default scheduler.
+ * Diagnostic only; racy against submit/finish. */
 COGO_EXPORT uint64_t cogo_scheduler_task_count(cogo_scheduler *s);
 
 /* [ANY] True if the calling OS thread is currently inside a coroutine of
@@ -100,6 +104,8 @@ typedef struct cogo_go_opts {
  * The task may start running before this call returns, which is why ctx
  * must already be valid at the call site. */
 COGO_EXPORT cogo_id cogo_go(cogo_task_fn fn, void *ctx);
+/* Same contract as cogo_go; `opts` selects the target scheduler, stack
+ * size and debug name per task (see cogo_go_opts above). */
 COGO_EXPORT cogo_id cogo_go_with(const cogo_go_opts *opts,
                                  cogo_task_fn fn, void *ctx);
 
@@ -143,6 +149,8 @@ COGO_EXPORT cogo_id cogo_current_task_id(void);
  * matching libgo's fallback (handy for the init/main path that seeds
  * context a coroutine later reads). */
 COGO_EXPORT void *cogo_cls_get(void);
+/* Stores p (NULL clears the slot). Takes effect immediately for the current
+ * coroutine; a child spawned later does not inherit it. */
 COGO_EXPORT void  cogo_cls_set(void *p);
 
 /* [CORO] How many times this coroutine has been switched (libgo's
@@ -167,7 +175,7 @@ COGO_EXPORT cogo_result cogo_yield(void);
  * for usleep and only became coroutine-safe because the hook layer replaced
  * it; that indirection is what this version removes.)
  *
- * ms <= 0 behaves like cogo_yield(). */
+ * ms <= 0 behaves like cogo_yield(). us <= 0 likewise. */
 COGO_EXPORT cogo_result cogo_sleep_ms(cogo_ms ms);
 COGO_EXPORT cogo_result cogo_sleep_us(cogo_us us);
 
@@ -211,6 +219,7 @@ COGO_EXPORT cogo_suspend_token cogo_suspend(void);
  * monotonic time from cogo_now_us(); COGO_NO_DEADLINE means forever. */
 COGO_EXPORT cogo_result cogo_suspend_until(cogo_us deadline_us,
                                            cogo_suspend_token *out);
+/* Relative form: suspend_until(now + duration_us). Same contract. */
 COGO_EXPORT cogo_result cogo_suspend_for(cogo_us duration_us,
                                          cogo_suspend_token *out);
 

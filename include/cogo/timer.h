@@ -64,6 +64,8 @@ typedef struct cogo_timer_id { cogo_id id; uint32_t epoch; } cogo_timer_id;
  * Returns the id; {0,0} means failure (see cogo_last_error()). */
 COGO_EXPORT cogo_timer_id cogo_timer_at(cogo_timer_set *ts, cogo_us at_us,
                                         cogo_timer_fn fn, void *ctx);
+/* Relative forms: after = at(now + delay_us), after_ms = at(now + ms*1000).
+ * Same contract otherwise. */
 COGO_EXPORT cogo_timer_id cogo_timer_after(cogo_timer_set *ts, cogo_us delay_us,
                                            cogo_timer_fn fn, void *ctx);
 COGO_EXPORT cogo_timer_id cogo_timer_after_ms(cogo_timer_set *ts, cogo_ms delay_ms,
@@ -78,7 +80,9 @@ COGO_EXPORT cogo_timer_id cogo_timer_after_ms(cogo_timer_set *ts, cogo_ms delay_
 COGO_EXPORT int cogo_timer_cancel(cogo_timer_set *ts, cogo_timer_id id);
 
 /* [ANY] Move an already-scheduled timer to a new absolute time. Useful for
- * idle timeouts that keep getting pushed back. 1 on success. */
+ * idle timeouts that keep getting pushed back.
+ * 1 = moved; 0 = refused (already started/ran, stale id, or stopped set) -
+ * the timer is left untouched in every refused case. */
 COGO_EXPORT int cogo_timer_reschedule(cogo_timer_set *ts, cogo_timer_id id,
                                       cogo_us new_at_us);
 
@@ -100,6 +104,10 @@ typedef struct cogo_deadline cogo_deadline;
 
 /* [ANY] Create. at_us == COGO_NO_DEADLINE -> no timeout, cancellation only. */
 COGO_EXPORT cogo_deadline *cogo_deadline_new(cogo_us at_us);
+/* [ANY] Release the handle. Detaches it from any fds first (a hooked fd
+ * never dereferences a freed deadline). Best practice: cancel() first if
+ * waits may still be attached - cancel is the "wake them" step, free is
+ * only the "return memory" step. NULL returns COGO_EINVAL. */
 COGO_EXPORT cogo_result cogo_deadline_free(cogo_deadline *dl);
 
 /* [ANY] Shorten or extend an existing deadline. Returns COGO_ETIMEDOUT if it
@@ -111,7 +119,9 @@ COGO_EXPORT cogo_result cogo_deadline_reset(cogo_deadline *dl, cogo_us at_us);
  * already-expired handle (returns COGO_ENOENT). */
 COGO_EXPORT cogo_result cogo_deadline_cancel(cogo_deadline *dl);
 
-COGO_EXPORT int cogo_deadline_expired(cogo_deadline *dl);   /* [ANY] */
+/* [ANY] 1 = at_us has passed (or the handle is NULL/expired), 0 = not yet.
+ * Point-in-time snapshot; does not fire anything by itself. */
+COGO_EXPORT int cogo_deadline_expired(cogo_deadline *dl);
 
 /* [ANY] Attach a deadline to a file descriptor, so hooked libc calls on that
  * fd (recv/read/poll from third-party code) honour it too. This is what makes
@@ -130,6 +140,7 @@ typedef struct cogo_pacer cogo_pacer;
 
 /* [ANY] interval_us <= 0 disables pacing (every tick returns immediately). */
 COGO_EXPORT cogo_pacer *cogo_pacer_new(cogo_us interval_us);
+/* Releases it. NULL returns COGO_EINVAL (management-plane check). */
 COGO_EXPORT cogo_result cogo_pacer_destroy(cogo_pacer *p);
 
 /* [ANY] Change the interval. Takes effect on the next tick; already-committed
