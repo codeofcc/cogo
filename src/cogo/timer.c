@@ -71,6 +71,8 @@ struct cogo_timer_set {
     size_t heap_len, heap_cap;
 };
 
+/* Min-heap primitives, ordered by at_us (ts->mu held). */
+
 static void heap_swap(tentry **h, size_t a, size_t b)
 {
     tentry *t = h[a];
@@ -78,6 +80,7 @@ static void heap_swap(tentry **h, size_t a, size_t b)
     h[b] = t;
 }
 
+/* Min-heap sift on at_us: bubble i up toward the root. */
 static void heap_sift_up(tentry **h, size_t i)
 {
     while (i > 0) {
@@ -90,6 +93,7 @@ static void heap_sift_up(tentry **h, size_t i)
     }
 }
 
+/* Min-heap sift on at_us: push node i down, picking the smaller child. */
 static void heap_sift_down(tentry **h, size_t n, size_t i)
 {
     for (;;) {
@@ -108,6 +112,8 @@ static void heap_sift_down(tentry **h, size_t n, size_t i)
     }
 }
 
+/* Free every pending entry and reset the heap (ts->mu held). Used on
+ * set_stop: pending timers are cancelled, never fired after stop. */
 static void ts_free_all_locked(cogo_timer_set *ts)
 {
     for (size_t i = 0; i < ts->heap_len; i++) {
@@ -124,6 +130,9 @@ static void abs_timespec_us(cogo_us us, struct timespec *out)
     out->tv_nsec = (long)((us % 1000000) * 1000);
 }
 
+/* Dedicated timer thread body (alone-thread mode): wait on the cv until
+ * the earliest at_us, dispatch due entries as coroutines, exit when
+ * stopping. Freed heap entries on the way out. */
 static void *timer_thread(void *arg)
 {
     cogo_timer_set *ts = (cogo_timer_set *)arg;
@@ -196,6 +205,7 @@ static void *timer_thread(void *arg)
     return NULL;
 }
 
+/* cv with CLOCK_MONOTONIC so an NTP/step never moves a timer wait. */
 static void condattr_monotonic(cogo_os_cv *cv)
 {
 #if defined(_WIN32)
@@ -211,6 +221,7 @@ static void condattr_monotonic(cogo_os_cv *cv)
 #endif
 }
 
+/* Allocate + init a timer set (g_lock held). */
 static cogo_timer_set *ts_create_locked(void)
 {
     cogo_timer_set *ts = calloc(1, sizeof(*ts));
@@ -222,6 +233,8 @@ static cogo_timer_set *ts_create_locked(void)
     return ts;
 }
 
+/* Spawn the dedicated timer thread if not alive (ts->mu held); 0 ok,
+ * -1 on thread-create failure. */
 static int ts_spawn_thread_locked(cogo_timer_set *ts)
 {
     if (ts->thread_alive) {
@@ -295,6 +308,9 @@ COGO_EXPORT cogo_result cogo_timer_set_stop(cogo_timer_set *ts)
 /* scheduling                                                        */
 /* ---------------------------------------------------------------- */
 
+/* Shared body of at/after/after_ms and the internal wake arms: allocate an
+ * entry, heap-insert, {0,0} on OOM or a stopped set (cogo_last_error says
+ * which). `tok` != zero-token makes it a self-wake arm for suspend_until. */
 static cogo_timer_id timer_add(cogo_timer_set *ts, cogo_us at_us, int kind,
                                cogo_timer_fn fn, void *ctx,
                                cogo_suspend_token tok)
@@ -525,6 +541,9 @@ cogo_result cogo_suspend_for(cogo_us duration_us, cogo_suspend_token *out)
     return cogo_suspend_until(at, out);
 }
 
+/* OS-thread sleep: busy loop of cogo_os_sleep_us until the (saturating)
+ * target. Used by cogo_sleep_us OUTSIDE a coroutine - a plain thread has
+ * nothing to suspend. */
 static cogo_result sleep_plain(cogo_us us)
 {
     cogo_us now = cogo_now_us();
@@ -586,6 +605,8 @@ COGO_EXPORT cogo_deadline *cogo_deadline_new(cogo_us at_us)
     return dl;
 }
 
+/* Expired = canceled, or a real at_us that has passed (mu held).
+ * NO_DEADLINE (== "no timeout") never expires by the clock. */
 static int dl_expired_locked(cogo_deadline *dl, cogo_us now)
 {
     if (dl->canceled) {

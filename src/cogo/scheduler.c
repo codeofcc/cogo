@@ -89,6 +89,7 @@ void cogo_set_last_error(const char *msg)
     snprintf(tls_err, sizeof tls_err, "%s", msg);
 }
 
+/* printf-style write into this thread's last_error buffer (tls_err). */
 static void set_errf(const char *fmt, ...)
 {
     va_list ap;
@@ -125,6 +126,7 @@ static COGO_THREAD_LOCAL cogo_stack_node *tls_stack_fl;
 static COGO_THREAD_LOCAL unsigned tls_stack_n;
 static COGO_THREAD_LOCAL uint32_t tls_stack_fl_size;
 
+/* Drain the per-thread stack cache: worker exit and size-class switch. */
 static void tls_stack_drop_all(void)
 {
     cogo_stack_node *n = tls_stack_fl;
@@ -172,6 +174,7 @@ static void tls_stack_put(void *stack, uint32_t size)
     }
 }
 
+/* First-call defaults (g_lock held): options -> defaults, state -> READY. */
 static void lazy_init_locked(void)
 {
     if (g_lib_state == LIB_UNINIT) {
@@ -181,14 +184,17 @@ static void lazy_init_locked(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* registry                                                            */
+/* registry: id -> task lookup, all under g_lock                       */
 /* ------------------------------------------------------------------ */
 
+/* Knuth multiplicative hash; cap is a power of two. */
 static size_t reg_hash(cogo_id id, size_t cap)
 {
     return (size_t)((id * 2654435761u) & (cap - 1));
 }
 
+/* Quadruple the buckets. On calloc failure keep the old table - chaining
+ * just gets longer, correctness is unaffected. */
 static void reg_grow_locked(void)
 {
     size_t new_cap = g_reg_cap ? g_reg_cap * 4 : 256;
@@ -211,6 +217,8 @@ static void reg_grow_locked(void)
     g_reg_cap = new_cap;
 }
 
+/* Grow at load factor 2.0 (chaining tolerates it; grow is an optimization,
+ * never a correctness requirement). */
 static void reg_insert_locked(cogo_task *t)
 {
     if (g_reg_count + 1 > g_reg_cap * 2) {
@@ -222,6 +230,8 @@ static void reg_insert_locked(cogo_task *t)
     g_reg_count++;
 }
 
+/* NULL if the table is empty or the id is not present (stale/finished ids
+ * are legal input, callers treat NULL as "already gone"). */
 static cogo_task *reg_find_locked(cogo_id id)
 {
     if (!g_reg_cap) {
@@ -234,6 +244,7 @@ static cogo_task *reg_find_locked(cogo_id id)
     return t;
 }
 
+/* Tolerates a task that is already absent (idempotent unlink). */
 static void reg_remove_locked(cogo_task *t)
 {
     if (!g_reg_cap) {
@@ -265,6 +276,7 @@ static void runq_fifo_push(cogo_runq *q, cogo_task *t)
     q->tail = t;
 }
 
+/* FIFO pop: take the head (NULL when empty). */
 static cogo_task *runq_fifo_pop(cogo_runq *q)
 {
     cogo_task *t = q->head;
@@ -477,6 +489,9 @@ void cogo_fault_report(cogo_id id, cogo_result code, const char *name)
 /* task trampoline                                                     */
 /* ------------------------------------------------------------------ */
 
+/* First jump into a task: seed TLS identity, run the body, record DONE
+ * under g_lock, then one-way jump back to the worker (which frees the
+ * task). Never returns. */
 static void task_tramp(cogo_transfer t)
 {
     cogo_task *self = t.data;
@@ -568,6 +583,8 @@ static void worker_settle_locked(cogo_scheduler *s, cogo_task *S,
     }
 }
 
+/* Worker main loop: pop (settle first, park when empty) - the full pop/
+ * park/settle protocol is documented on the runq invariants above. */
 static void *worker_main(void *arg)
 {
     /* arg points into the start-owned worker_arg[] (s->worker_args);
@@ -704,6 +721,7 @@ static void *worker_main(void *arg)
 /* lifecycle                                                           */
 /* ------------------------------------------------------------------ */
 
+/* sysconf(_SC_NPROCESSORS_ONLN) / GetSystemInfo; at least 1. */
 static int cores_online(void)
 {
 #if defined(_WIN32)
@@ -969,6 +987,10 @@ uint64_t cogo_current_yield_count(void)
 /* go / spawn_thread                                                   */
 /* ------------------------------------------------------------------ */
 
+/* Allocate a task header (g_lock held). stack < 4096 is refused (NULL).
+ * Two stack shapes: custom stack_malloc_fn -> allocate + make context HERE;
+ * default -> stack/handle stay NULL and the popping worker allocates them
+ * (per-P mcache, see the stack-cache block comment). */
 static cogo_task *task_alloc_locked(cogo_scheduler *s, cogo_task_fn fn,
                                     void *ctx, uint32_t stack_size,
                                     const char *name)
@@ -1021,6 +1043,9 @@ static cogo_task *task_alloc_locked(cogo_scheduler *s, cogo_task_fn fn,
     return t;
 }
 
+/* Shared body of cogo_go / cogo_go_with: validate fn, resolve opts, then
+ * the lockless alloc + g_lock commit described inline below. Returns the
+ * task id, 0 on failure (cogo_last_error() says why). */
 static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
                        cogo_task_fn fn, void *ctx)
 {
@@ -1116,6 +1141,8 @@ typedef struct {
     cogo_id id;
 } thread_arg;
 
+/* Body of cogo_spawn_thread's detached thread: run fn, count it done,
+ * fault-report non-OK returns, exit. Never touches scheduler state. */
 static void *thread_main(void *p)
 {
     thread_arg a = *(thread_arg *)p;

@@ -72,6 +72,8 @@ static __declspec(noinline) int *cogo_errno_loc(void);
 #else
 static int *cogo_errno_loc(void) __attribute__((noinline));
 #endif
+/* Pin libc's errno TLS slot address once (see netio.c for the rationale:
+ * hooking read() and friends needs to preserve errno on syscall failure). */
 static int *cogo_errno_loc(void) {
     if (!cogo_errno_fp) {
         cogo_errno_fp = _errno;
@@ -81,6 +83,7 @@ static int *cogo_errno_loc(void) {
 #undef errno
 #define errno (*cogo_errno_loc())
 
+/* WSAGetLastError -> POSIX errno, so callers see portable errno values. */
 static void wsa2errno(void) {
     int e = WSAGetLastError();
     switch (e) {
@@ -275,10 +278,12 @@ static cogo_os_mu s_install_mu = COGO_OS_MU_INIT;
 static int s_hook_mode = COGO_HOOK_NONE;
 static char s_missing[256];
 
+/* SOCKET handle value in range (the fd table is indexed by them). */
 static int fd_ok(int fd) {
     return fd >= 0 && fd < COGO_NETIO_FD_MAX;
 }
 
+/* Registered in the s_fd table (s_fdmu held internally). */
 static int fd_registered(int fd) {
     if (!fd_ok(fd)) {
         return 0;
@@ -334,6 +339,7 @@ COGO_EXPORT cogo_result cogo_fd_unregister(int fd) {
     return COGO_OK;
 }
 
+/* Stored timeout (0 = none) -> wait primitive convention: NO_DEADLINE. */
 static cogo_us fd_timeout_get(const fd_ctx *c, int send) {
     cogo_us v = send ? c->send_to_us : c->recv_to_us;
     return (v == 0) ? COGO_NO_DEADLINE : v;
@@ -392,6 +398,9 @@ typedef struct fd_waiter {
 
 static fd_waiter *s_wait[COGO_NETIO_FD_MAX];
 
+/* Deliver one completion for fd (s_fdmu held): wake the waiter, free the
+ * slot. Canceled pre-posted ops come back as OPERATIONS_ABORTED packets
+ * and reach here as ok=0 -> COGO_EV_ERROR. */
 static void waiter_finish_locked(int fd, int fired, int ev, int canceled) {
     fd_waiter *w = s_wait[fd];
     if (!w) {
@@ -424,6 +433,9 @@ typedef struct wsaop {
     atomic_int canceled;
 } wsaop;
 
+/* Completed op kind -> the COGO_EV_* the waiter asked about; failures
+ * always carry COGO_EV_ERROR (the syscall re-run then reports the real
+ * errno). */
 static int ev_kind_to_cogo(op_kind k, int ok) {
     int ev = ok ? 0 : COGO_EV_ERROR;
     if (k == OP_PEEK_READ) {
@@ -434,6 +446,7 @@ static int ev_kind_to_cogo(op_kind k, int ok) {
     return ev;
 }
 
+/* Reactor side of one completion packet: deliver under s_fdmu. */
 static void reactor_handle(op_kind k, int ok, int fd) {
     cogo_os_mu_lock(&s_fdmu);
     waiter_finish_locked(fd, 1, ev_kind_to_cogo(k, ok), 0);
@@ -467,6 +480,9 @@ static void reactor_poll_accepts(void) {
     }
 }
 
+/* Reactor thread body: GetQueuedCompletionStatus loop delivering packets
+ * via reactor_handle; also polls FD_ACCEPT for listening sockets; exits
+ * when s_reactor_on clears. */
 static void *reactor_main(void *arg) {
     (void)arg;
     while (atomic_load(&s_reactor_on)) {
@@ -498,6 +514,7 @@ static void *reactor_main(void *arg) {
     return NULL;
 }
 
+/* WSAStartup once per process; 0 ok, -1 on failure. */
 static int wsa_start_once(void) {
     if (atomic_load(&s_wsa_started)) {
         return 0;
@@ -510,6 +527,8 @@ static int wsa_start_once(void) {
     return 0;
 }
 
+/* Create the IOCP + accept event, set s_reactor_on, spawn the thread;
+ * full rollback on any failure. Caller holds s_install_mu. */
 static cogo_result reactor_start_locked(void) {
     if (atomic_load(&s_reactor_on)) {
         return COGO_OK;
@@ -543,6 +562,8 @@ static cogo_result reactor_start_locked(void) {
 /* 3. fd_wait - the single wait primitive, completion model          */
 /* ---------------------------------------------------------------- */
 
+/* (Re)associate the socket with the IOCP - unconditionally, every arm.
+ * Never trust a stale .bound flag; the full rationale is inline below. */
 static int bind_iocp(int fd) {
     /* Windows reuses small SOCKET handle values aggressively (the fd table
      * is indexed by them). A stale .bound flag cannot be trusted: a raw
@@ -568,6 +589,9 @@ static int bind_iocp(int fd) {
     return 0;
 }
 
+/* Submit a pre-posted WSARecv/WSASend/connect/accept op. The wsaop keeps
+ * a reference until its completion packet arrives; the reactor is the
+ * single free point after handoff (see the wsaop struct comment). */
 static int op_submit(wsaop *op, int fd) {
     SOCKET s = (SOCKET)(uintptr_t)fd;
     DWORD bytes = 0;
@@ -589,6 +613,8 @@ static int op_submit(wsaop *op, int fd) {
     return -1; /* failed outright: no packet will come */
 }
 
+/* Cancel a parked waiter's pre-posted op: CancelIoEx makes the packet
+ * come back as OPERATION_ABORTED (the reactor's single free point). */
 static void op_cancel(wsaop *op) {
     CancelIoEx((HANDLE)(uintptr_t)(SOCKET)(uintptr_t)op->fd, &op->ov);
 }
@@ -619,6 +645,7 @@ static short ev_to_poll(int events) {
     }
     return p;
 }
+/* WSAPOLLFD revents -> COGO_EV_*; HUP arrives as readable-EOF. */
 static int ev_from_poll(short revents) {
     int ev = 0;
     if (revents & (POLLRDNORM | POLLHUP)) {
@@ -820,6 +847,8 @@ COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us) {
 /* 4. explicit socket API (same shape as netio.c)                    */
 /* ---------------------------------------------------------------- */
 
+/* Relative per-call timeout or the fd's stored per-fd timeout -> an
+ * ABSOLUTE deadline for fd_wait (table stores a duration). */
 static cogo_us wait_deadline_for_fd(int fd, int send, cogo_us per_call) {
     if (per_call != COGO_NO_DEADLINE) {
         return cogo_now_us() + per_call;
@@ -830,6 +859,9 @@ static cogo_us wait_deadline_for_fd(int fd, int send, cogo_us per_call) {
     return (to == COGO_NO_DEADLINE) ? COGO_NO_DEADLINE : cogo_now_us() + to;
 }
 
+/* The one loop behind net_read/write/recv/send/sendto/recvfrom (raw
+ * data plane + WSAPoll waits on EAGAIN; EINTR -> canceled?(-1):retry;
+ * ERR/HUP re-run for the real errno). Same contract as netio.c. */
 static ssize_t rw_generic(int fd, void *buf, size_t n, int flags,
                           struct sockaddr *addr, socklen_t *alen, int send,
                           int datagram) {

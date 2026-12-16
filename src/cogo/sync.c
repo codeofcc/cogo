@@ -57,9 +57,11 @@
 #define SLOT_MAGIC 0xC06FC0B1C06FC0B1ULL
 
 /* ------------------------------------------------------------------ */
-/* blob slot helpers                                                   */
+/* blob slot helpers: word 0 = magic sentinel, word 1 = impl ptr/busy  */
 /* ------------------------------------------------------------------ */
 
+/* The impl pointer, or NULL when the blob is not ours: zero (never
+ * inited), SLOT_BUSY (concurrent init in flight), or garbage magic. */
 static void *slot_ptr(const uint64_t *blob)
 {
     if (atomic_load_explicit((_Atomic uint64_t *)(uintptr_t)blob,
@@ -147,6 +149,9 @@ typedef struct sync_zomb {
 
 static sync_zomb *g_sync_zombs;                  /* cogo_g_lock */
 
+/* Park an impl pointer on the destroy graveyard (g_lock is ROOT: take
+ * bare); cogo_sync_zomb_reap() frees them after shutdown. malloc failure
+ * leaks the impl rather than use-after-free it. */
 static void sync_zomb_add(void *p)               /* g_lock is ROOT: take bare */
 {
     sync_zomb *z = malloc(sizeof *z);
@@ -189,6 +194,7 @@ typedef struct swait_list {
     swait *head, *tail;
 } swait_list;
 
+/* FIFO append (impl mu held). Nodes live on the waiter's stack/frame. */
 static void swait_push(swait_list *l, swait *w)
 {
     w->next = NULL;
@@ -285,6 +291,7 @@ static void dbg_ec_mu_init(pthread_mutex_t *mu)
 #endif
 
 
+/* slot_lazy_init build callback: construct the mutex impl members. */
 static void mux_build(void *p)
 {
     mux_impl *m = p;
@@ -298,6 +305,8 @@ static void mux_build(void *p)
     cogo_os_cv_init(&m->cv_os);
 }
 
+/* Mutex blob -> impl, building it on first touch (never returns NULL:
+ * lazy init either reuses, builds, or takes over garbage). */
 static mux_impl *mux_of(cogo_mutex *m)
 {
     return slot_lazy_init(m->_cogo_storage, sizeof(mux_impl), mux_build);
@@ -310,6 +319,8 @@ typedef struct whoami {
     int       os_is_me;     /* tid equality check  */
 } whoami;
 
+/* Snapshot who the caller is BEFORE taking any impl lock (cogo_self_token
+ * takes g_lock, and g_lock is the root of the lock order). */
 static whoami whoami_now(void)
 {
     whoami w;
@@ -324,6 +335,8 @@ static whoami whoami_now(void)
     return w;
 }
 
+/* Does `me` match the recorded holder? Coroutines compare task ids; OS
+ * threads compare tids (owner_task == 0 marks an OS holder). */
 static int mux_owner_is_me(const mux_impl *m, const whoami *me)
 {
     if (me->coro) {
@@ -1059,6 +1072,7 @@ typedef struct cond_impl {
                                         waiter to wake, cond_wait consumes one */
 } cond_impl;
 
+/* slot_lazy_init build callback: construct the cond impl members. */
 static void cond_build(void *p)
 {
     cond_impl *c = p;
@@ -1070,6 +1084,7 @@ static void cond_build(void *p)
     cogo_os_cv_init(&c->cv_os);
 }
 
+/* Cond blob -> impl, building on first touch (never NULL). */
 static cond_impl *cond_of(cogo_cond *c)
 {
     return slot_lazy_init(c->_cogo_storage, sizeof(cond_impl), cond_build);
@@ -1351,6 +1366,7 @@ typedef struct wg_impl {
     int             dying;     /* destroy in progress: refuse new adds   */
 } wg_impl;
 
+/* slot_lazy_init build callback: construct the waitgroup impl members. */
 static void wg_build(void *p)
 {
     wg_impl *w = p;
@@ -1358,6 +1374,7 @@ static void wg_build(void *p)
     cogo_os_cv_init(&w->cv_os);
 }
 
+/* Waitgroup blob -> impl, building on first touch (never NULL). */
 static wg_impl *wg_of(cogo_waitgroup *wg)
 {
     return slot_lazy_init(wg->_cogo_storage, sizeof(wg_impl), wg_build);
@@ -1583,6 +1600,8 @@ typedef struct wg_task {
     wg_impl        *w;
 } wg_task;
 
+/* Trampoline body for waitgroup_go: run the user fn, release the impl
+ * reference the Go() grabbed (never re-reads the blob), free the task. */
 static cogo_result wg_trampoline(void *p)
 {
     wg_task *t = p;
@@ -1592,6 +1611,10 @@ static cogo_result wg_trampoline(void *p)
     return r;
 }
 
+/* Shared body of waitgroup_go / go_with: add(1) first (it both guards
+ * against a dying wg and pins the impl), grab the impl pointer, allocate
+ * the wg_task, then submit the trampoline; rolls the add back if the
+ * submission fails. */
 static cogo_result wg_go_common(cogo_waitgroup *wg, const cogo_go_opts *opts,
                                 cogo_task_fn fn, void *ctx)
 {
@@ -1700,6 +1723,8 @@ static once_wait *g_once_waits;                  /* cogo_g_lock */
 
 static cogo_os_cv g_once_os_cv = COGO_OS_CV_INIT;
 
+/* Push a coroutine waiter (g_lock held). Nodes live on the waiter's
+ * stack; the runner unlinks them at completion. */
 static void once_waiter_push(once_wait *w)
 {
     w->next = g_once_waits;
@@ -1764,6 +1789,7 @@ cogo_result cogo_once_init(cogo_once *o)
     return COGO_OK;
 }
 
+/* Load the state word (BUSY/DONE bits; plain atomic read). */
 static int once_state(const cogo_once *o)
 {
     return (int)(atomic_load((_Atomic uint64_t *)o->_cogo_storage) & 3u);
@@ -1900,6 +1926,7 @@ typedef struct rwm_impl {
     int         n_os;       /* OS threads waiting on cv_os        */
 } rwm_impl;
 
+/* slot_lazy_init build callback: construct the rwm impl members. */
 static void rwm_build(void *p)
 {
     rwm_impl *r = p;
@@ -1907,11 +1934,14 @@ static void rwm_build(void *p)
     cogo_os_cv_init(&r->cv_os);
 }
 
+/* RWMutex blob -> impl, building on first touch (never NULL). */
 static rwm_impl *rwm_of(cogo_rwmutex *m)
 {
     return slot_lazy_init(m->_cogo_storage, sizeof(rwm_impl), rwm_build);
 }
 
+/* Does `me` match the recorded writer? Same compare rules as
+ * mux_owner_is_me (task id for coroutines, tid for OS threads). */
 static int rwm_writer_is_me(const rwm_impl *r, const whoami *me)
 {
     if (me->coro) {
@@ -1960,6 +1990,9 @@ static swait *rwm_release_locked(rwm_impl *r)
     return NULL;
 }
 
+/* Wake a granted chain (mu NOT held): copy ->next before each wakeup so
+ * a woken-and-finished coroutine tearing down its stack cannot strand the
+ * walk on freed memory. */
 static void rwm_wake_chain(swait *chain)
 {
     while (chain) {
@@ -1969,6 +2002,7 @@ static void rwm_wake_chain(swait *chain)
     }
 }
 
+/* Completely idle: no holder of either side, no waiter of any kind. */
 static int rwm_idle_locked(const rwm_impl *r)
 {
     return !r->writer && r->n_readers == 0 &&

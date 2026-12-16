@@ -250,6 +250,11 @@ extern int __gethostbyaddr_r(const void *, socklen_t, int, struct hostent *,
                              char *, size_t, struct hostent **, int *)
     __attribute__((weak));
 
+/* libc internal alias with raw-syscall fallback: `__X ? __X(...) : raw_X(...)`.
+ * The alias exists in glibc's libc.a for most calls; where it does not
+ * (or in dlsym builds) the raw syscall replaces only the DATA PLANE -
+ * callers must still do fd_registered/parking around it (invariant 9). */
+
 static ssize_t orig_read(int fd, void *buf, size_t n) {
     return __read ? __read(fd, buf, n) : raw_read(fd, buf, n);
 }
@@ -343,6 +348,7 @@ static int fd_ok(int fd) {
     return fd >= 0 && fd < COGO_NETIO_FD_MAX;
 }
 
+/* Registered in the s_fd table (s_fdmu held internally). */
 static int fd_registered(int fd) {
     if (!fd_ok(fd)) {
         return 0;
@@ -399,6 +405,7 @@ COGO_EXPORT cogo_result cogo_fd_unregister(int fd) {
     return COGO_OK;
 }
 
+/* Stored timeout (0 = none) -> wait primitive convention: NO_DEADLINE. */
 static cogo_us fd_timeout_get(const fd_ctx *c, int send) {
     cogo_us v = send ? c->send_to_us : c->recv_to_us;
     return (v == 0) ? COGO_NO_DEADLINE : v;
@@ -457,6 +464,9 @@ typedef struct fd_waiter {
 
 static fd_waiter *s_wait[COGO_NETIO_FD_MAX];
 
+/* Deliver or drop one reactor event for fd (s_fdmu held). The stale-fire
+ * guard below is why dropped events must NOT clear the slot. Wakes the
+ * waiter and frees the slot on delivery. */
 static void waiter_finish_locked(int fd, int fired, int ev, int canceled) {
     fd_waiter *w = s_wait[fd];
     if (!w) {
@@ -484,6 +494,8 @@ static void waiter_finish_locked(int fd, int fired, int ev, int canceled) {
 
 static int epoll_to_ev(uint32_t e);
 
+/* Reactor thread body: epoll_wait loop, deliver via waiter_finish_locked,
+ * exit when s_reactor_on clears (200ms poll so stop is prompt). */
 static void *reactor_main(void *arg) {
     (void)arg;
     struct epoll_event evs[64];
@@ -509,6 +521,7 @@ static void *reactor_main(void *arg) {
     return NULL;
 }
 
+/* Spawn the reactor thread(s) if not running (s_install_mu held). */
 static cogo_result reactor_start_locked(void) {
     if (atomic_load(&s_reactor_on)) {
         return COGO_OK;
@@ -548,6 +561,8 @@ static cogo_result reactor_start_locked(void) {
 /* 3. fd_wait - the single wait primitive                            */
 /* ---------------------------------------------------------------- */
 
+/* COGO_EV_* <-> epoll mask. ERR/HUP are always reported by epoll and
+ * cannot be masked, so ev_to_epoll maps only READ/WRITE. */
 static int ev_to_epoll(int events) {
     int e = 0;
     if (events & COGO_EV_READ) {
@@ -559,6 +574,7 @@ static int ev_to_epoll(int events) {
     return e; /* ERR/HUP are always reported by epoll, not maskable */
 }
 
+/* epoll mask -> COGO_EV_* (the inverse of ev_to_epoll). */
 static int epoll_to_ev(uint32_t e) {
     int ev = 0;
     if (e & EPOLLIN) {
@@ -727,6 +743,8 @@ COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us) {
 /* 4. explicit socket API                                            */
 /* ---------------------------------------------------------------- */
 
+/* Relative per-call timeout or the fd's stored per-fd timeout -> an
+ * ABSOLUTE deadline for fd_wait (table stores a duration). */
 static cogo_us wait_deadline_for_fd(int fd, int send, cogo_us per_call) {
     if (per_call != COGO_NO_DEADLINE) {
         return cogo_now_us() + per_call;
@@ -738,6 +756,10 @@ static cogo_us wait_deadline_for_fd(int fd, int send, cogo_us per_call) {
     return (to == COGO_NO_DEADLINE) ? COGO_NO_DEADLINE : cogo_now_us() + to;
 }
 
+/* The one loop behind net_read/write/recv/send/sendto/recvfrom: run the
+ * orig syscall; EINTR -> canceled?(-1,EINTR):retry; EAGAIN -> fd_wait on
+ * the reactor (honoring per-fd timeouts) then retry; ERR/HUP re-run the
+ * syscall so the real errno surfaces. */
 static ssize_t rw_generic(int fd, void *buf, size_t n, int flags,
                           struct sockaddr *addr, socklen_t *alen, int send,
                           int datagram) {
@@ -1440,6 +1462,8 @@ COGO_EXPORT cogo_result cogo_netio_get_hooks(cogo_libc_hooks *out) {
     return COGO_OK;
 }
 
+/* grep-style helper for cogo_netio_hook_active (kept as a function so the
+ * caller reads as intent, not a bare strcmp). */
 static int name_matches(const char *name, const char *cand) {
     return strcmp(name, cand) == 0;
 }

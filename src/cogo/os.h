@@ -60,6 +60,7 @@ typedef CONDITION_VARIABLE cogo_os_cv;
  * Windows = GetSystemTimeAsFileTime (100ns units since 1601). */
 #define COGO_EPOCH_TICKS_1601_1970 116444736000000000ULL
 
+/* Now in Unix-epoch 100ns ticks (the abstime clock Win32 cv waits use). */
 static __inline ULONGLONG cogo_os_epoch_100ns(void)
 {
     FILETIME ft;
@@ -263,6 +264,8 @@ typedef struct cogo_os_spin {
 
 #define COGO_OS_SPIN_INIT { 0 }
 
+/* CAS spinlock (uncontended = one CAS; contention spins on cpu_relax).
+ * For sub-microscope critical sections only - never hold across suspend. */
 static inline void cogo_os_spin_lock(cogo_os_spin *s)
 {
     for (;;) {
@@ -278,6 +281,7 @@ static inline void cogo_os_spin_lock(cogo_os_spin *s)
     }
 }
 
+/* Release store: the waiting CPU's relaxed poll sees it immediately. */
 static inline void cogo_os_spin_unlock(cogo_os_spin *s)
 {
     atomic_store_explicit(&s->v, 0, memory_order_release);

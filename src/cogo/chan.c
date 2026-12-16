@@ -87,10 +87,9 @@ struct cogo_chan {
     cogo_os_cv      cv_os;
 };
 
-/* ------------------------------------------------------------------ */
-/* FIFO list helpers                                                   */
-/* ------------------------------------------------------------------ */
+/* FIFO list helpers (ch->mu held; nodes live on the WAITER's stack). */
 
+/* Append at the tail. */
 static void cw_push(chan_wait **head, chan_wait **tail, chan_wait *w)
 {
     w->next = NULL;
@@ -102,6 +101,7 @@ static void cw_push(chan_wait **head, chan_wait **tail, chan_wait *w)
     *tail = w;
 }
 
+/* Take from the head; NULL when the queue is empty. */
 static chan_wait *cw_pop(chan_wait **head, chan_wait **tail)
 {
     chan_wait *w = *head;
@@ -175,16 +175,19 @@ static inline chan_resume_ref ref_of(const chan_wait *w)
 }
 
 /* Ring slots (element units). */
+/* Slot of the NEXT push (head + count), element units. */
 static inline uint8_t *ring_push_slot(cogo_chan *ch)
 {
     return ch->ring + ((ch->head + ch->count) % ch->capacity) * ch->elem_size;
 }
 
+/* Slot of the oldest element (the next pop takes this one). */
 static inline uint8_t *ring_head_slot(cogo_chan *ch)
 {
     return ch->ring + ch->head * ch->elem_size;
 }
 
+/* After a pop: advance head, drop count. */
 static inline void ring_advance(cogo_chan *ch)
 {
     ch->head = (ch->head + 1) % ch->capacity;
@@ -346,6 +349,9 @@ COGO_EXPORT cogo_result cogo_chan_destroy(cogo_chan *ch)
  * "no waiter was requeued". */
 enum { PF_WAIT = 0, PF_DONE = 1 };
 
+/* Single-message fast path: only one consumer/generation active, only
+ * takes the lock to requeue a waiter (fills *ref with PF_WAIT/PF_DONE).
+ * Returns 1 when fully done, 0 when the caller must take the slow path. */
 static int chan_push_fast(cogo_chan *ch, const void *elem, cogo_result *res,
                           chan_resume_ref *ref)
 {
@@ -639,6 +645,9 @@ static int chan_pop_fast(cogo_chan *ch, void *out, cogo_result *res,
     return ch->closed ? PF_DONE : PF_WAIT;
 }
 
+/* Coroutine park path for pop (deadline variant of the plain pop): arm the
+ * deadline wake before the first park; priority on resume = granted >
+ * closed > canceled > deadline. */
 static cogo_result chan_pop_park(cogo_chan *ch, void *out,
                                  cogo_us deadline_us)
 {
@@ -726,6 +735,8 @@ static cogo_result chan_pop_park(cogo_chan *ch, void *out,
     }
 }
 
+/* OS-thread blocking path for pop: enqueue a CW_OS node, cv_wait until
+ * granted or closed_wake. Must NOT be called from a coroutine. */
 static cogo_result chan_pop_os(cogo_chan *ch, void *out)
 {
     chan_wait w;

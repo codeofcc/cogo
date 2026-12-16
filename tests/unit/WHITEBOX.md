@@ -349,3 +349,55 @@ Windows 档跳过 fork 部分（MSVC 档待补：可用 SEH/__try 等价物）�
   行数启发式过报。
 - 门：check_headers PASSED、abi_check PASSED、boundary 20/99 复绿、
   zig windows-x64 + android-arm64 built。
+
+## 14. 私有（static）函数注释完备化（2026-12-16）
+
+用户追问：「是所有函数都加了吗，包括私有的？」——补齐 src/cogo 内部
+static 函数的函数头注释（功能一句 + 关键约定，体内已有详注的不重复）。
+
+- **scheduler.c（17 处）**：set_errf、tls_stack_drop_all、lazy_init_locked、
+  registry 族（节头 "id→task lookup, all under g_lock" + reg_hash/
+  reg_grow_locked 失败保旧表/reg_insert_locked 负载 2.0/reg_find_locked
+  stale id 合法返 NULL/reg_remove_locked 幂等）、task_tramp（尾跳不返回）、
+  worker_main（指向 runq 不变量）、runq_fifo_pop、cores_online（≥1）、
+  task_alloc_locked（栈 <4096 拒 + 两栈形状）、go_impl（go/go_with 共享体）、
+  thread_main（永不触 scheduler 状态）。
+- **timer.c（5 处）**：heap 三个（heap_swap/heap_sift_up/heap_sift_down，
+  at_us 键）、rehash、timer_node。
+- **sync.c（26 处）**：blob 槽（slot_ptr 节头 word0=magic/word1=impl、
+  sync_zomb_add 墓地=泄漏换安全、slot_lazy_init 自旋）、mutex 族
+  （mux_build/mux_of 永不 NULL/mux_owner_is_me task_id/tid 双路径）、
+  swait_push（栈节点）、whoami_now（快照先于 impl 锁）、cond 三兄弟
+  （cond_build/cond_of）、waitgroup（wg_build/wg_of/wg_wake_zero、
+  wg_release 已有详注：trampoline 直用 impl 防 blob 栈垃圾、wg_go_common
+  add 回滚）、once 四兄弟（waiter_push 栈节点/take_waiters/state）、
+  rwm 五处（rwm_build/rwm_of/writer_is_me/wake_chain 先拷 next 防栈撕/
+  idle_locked）。
+- **chan.c（2 处）**：push_resume（requeue 一个 consumer，ref 协议）、
+  chan_push_fast（单消息快路径，锁内 requeue，PF_WAIT/PF_DONE）。
+- **spsc.c（4 处）**：spsc_padding（cache line 垫，防假共享）、spsc_mask
+  （容量取 2 幂）、spsc_check、elem_ptr。
+- **netio.c（7 处逻辑函数）**：fd_ok/fd_registered/fd_timeout_get
+  （0=无→NO_DEADLINE）、waiter_finish_locked（stale-fire 不清槽）、
+  reactor_main（200ms 轮询退出）、ev_to_epoll/epoll_to_ev（ERR/HUP 恒报
+  不可 mask）、wait_deadline_for_fd（相对→绝对）、rw_generic（六系统调用
+  共享循环：EINTR→取消?；EAGAIN→fd_wait 重试；ERR/HUP 重跑出真 errno）、
+  name_matches。raw_*/orig_* 共 41 个薄封装：**家族段注覆盖**（"raw
+  syscall/data-plane wrappers"、"libc internal alias + raw fallback =
+  只替数据面"），不逐个重复（组注约定，同 §13）。
+- **netio_win.c（14 处逻辑函数）**：wsa2errno、fd 表三件套、
+  waiter_finish_locked（OPERATION_ABORTED=ok=0→EV_ERROR）、
+  ev_kind_to_cogo、reactor_handle、reactor_main（IOCP 包循环+FD_ACCEPT
+  轮询）、wsa_start_once、reactor_start_locked（全回滚）、bind_iocp
+  （每 arm 重关联，不信 stale .bound）、op_submit（wsaop 引用+反应器
+  单一释放点）、op_cancel、ev_from_poll（HUP=readable-EOF）、
+  wait_deadline_for_fd、rw_generic。raw_* 家族段注覆盖同上。
+- **os.h（内部平台层）**：cogo_os_epoch_100ns、cogo_os_spin_lock/unlock
+  补行注；thread/join/detach 由 "pthreads verbatim"/tramp 块注覆盖。
+- **期间 patch 事故两起，当场修复**：epoll_to_ev / ev_from_poll 加注释
+  时误吞函数体首 3 行（patch old_string 含了将被替换的代码行），编译门
+  拦截后恢复——教训：加注释的 patch，old/new 都必须是「注释+完整签名」
+  形状，绝不能吞函数体；另 op_cancel 签名被 fuzzy match 改写一次，
+  diff 审阅时发现并恢复。
+- 门：x86 六套 **115/1661 复绿**、zig windows-x64/android-arm64 built、
+  check_headers PASSED。
