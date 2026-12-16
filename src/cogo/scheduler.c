@@ -1226,7 +1226,13 @@ cogo_result cogo_task_cancel(cogo_id task_id)
          * body will jump in, observe the cancel and unwind; the settle
          * pass frees it, same as the started branch above. */
         cogo_scheduler *s = T->sched;
-        int nt = s->nthreads;
+        /* Scan EVERY queue slot, not nthreads: before cogo_start (and
+         * after stop) nthreads is 0 while go() still lands tasks in
+         * qs[0]'s lane (runq_push_locked falls back to slot 0) - the
+         * smoke cancel-ready-before-start test hit exactly that. The
+         * extra slots are inert (no worker touches them), so walking
+         * them under their mu is free of races. */
+        int nt = COGO_MAX_THREADS;
         int found = 0;
         /* A never-started task can sit in a lane (go pushes lane-first):
          * try to take it out of every lane slot atomically before
