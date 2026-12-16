@@ -962,6 +962,14 @@ T_TEST(wb_chan_ptr_roundtrip_closed)
     T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
 }
 
+/* spsc_create value domain (spsc.h): capacity==0 and elem_size==0 both
+ * reject with NULL (pb6 probed elem_size only; capacity closed here). */
+T_TEST(wb_spsc_create_zero_capacity)
+{
+    T_CHECK(cogo_spsc_create(0, 8) == NULL);
+    T_CHECK(cogo_spsc_create(8, 0) == NULL);
+}
+
 T_MAIN_BEGIN
 T_CASE(chan_properties)
 T_CASE(chan_buffered_try_roundtrip)
@@ -989,4 +997,5 @@ T_CASE(spsc_notify_wakes_blocked_reader)
     T_CASE(wb_spsc_blocking_read)
     T_CASE(wb_chan_drain_order_partial_stride)
     T_CASE(wb_chan_ptr_roundtrip_closed)
+    T_CASE(wb_spsc_create_zero_capacity)
 T_MAIN_END

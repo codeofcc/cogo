@@ -152,7 +152,7 @@ struct cogo_scheduler {
     int           rr;             /* foreign-push round-robin, g_lock     */
     _Atomic int   state;          /* cogo_sched_state; workers read it    */
                                 /* without g_lock (park/break check)      */
-    uint64_t      live;           /* live coroutine count, g_lock held    */
+    _Atomic uint64_t live;        /* live coroutine count, g_lock held    */
     int           is_default;
     void         *timer_set;      /* lazy, owned by timer.c (opaque)      */
 };

@@ -511,6 +511,19 @@ T_TEST(wb_pacer_tick_slip_rebase)
     cogo_pacer_destroy(p0);
 }
 
+/* timer_set_alone_thread value domain (timer.h): only 0/1 are valid. */
+T_TEST(wb_timer_alone_thread_value_domain)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_timer_set *ts = cogo_default_timer();
+    T_REQUIRE(ts != NULL);
+    T_CHECK_EQ(cogo_timer_set_alone_thread(NULL, 1), COGO_EINVAL);
+    T_CHECK_EQ(cogo_timer_set_alone_thread(ts, 2), COGO_EINVAL);
+    T_CHECK_EQ(cogo_timer_set_alone_thread(ts, -1), COGO_EINVAL);
+    T_CHECK_EQ(cogo_timer_set_alone_thread(ts, 1), COGO_OK);
+    T_CHECK_EQ(cogo_timer_set_alone_thread(ts, 0), COGO_OK);
+}
+
 T_MAIN_BEGIN
 T_CASE(timer_after_fires_once)
 T_CASE(timer_cancel_drops_pending)
@@ -527,4 +540,5 @@ T_CASE(timer_cancel_half_of_many)
     T_CASE(wb_timer_at_absolute_and_past)
     T_CASE(wb_timer_at_bad_args_zero_id)
     T_CASE(wb_pacer_tick_slip_rebase)
+    T_CASE(wb_timer_alone_thread_value_domain)
 T_MAIN_END

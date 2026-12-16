@@ -559,6 +559,55 @@ T_TEST(wb_stack_size_extremes)
     T_REQUIRE(wb_wait_idle());
 }
 
+/* ---- 白盒边界补充（覆盖率分支闭环，W-29） -------------------------- */
+
+/* cogo_strerror: every defined enum maps to a non-"unknown" string;
+ * out-of-range falls back to the unknown message. */
+T_TEST(wb_strerror_all_enums)
+{
+    const cogo_result all[] = {
+        COGO_OK, COGO_ERROR, COGO_EINVAL, COGO_EAGAIN, COGO_EBUSY,
+        COGO_ECLOSED, COGO_ETIMEDOUT, COGO_ECANCELED, COGO_ENOENT,
+        COGO_EPERM, COGO_ENOMEM, COGO_EBADSTATE, COGO_EUNSUPPORTED,
+        COGO_EINTERNAL,
+    };
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        const char *s = cogo_strerror(all[i]);
+        T_CHECK(s != NULL && s[0] != '\0');
+        T_CHECK(strstr(s, "unknown") == NULL);
+    }
+    T_CHECK(strstr(cogo_strerror((cogo_result)999), "unknown") != NULL);
+}
+
+/* scheduler_stop drain contract (scheduler.c worker_main): a task queued
+ * at stop time is not abandoned - the worker does one last pass over the
+ * lanes and runs it. */
+static atomic_int wbdrain_flag;
+
+static cogo_result wbdrain_task(void *ctx)
+{
+    (void)ctx;
+    cogo_sleep_us(30 * 1000); /* run AFTER the stop lands */
+    atomic_store(&wbdrain_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_scheduler_stop_drains_queued_task)
+{
+    cogo_scheduler *s = cogo_scheduler_create();
+    T_REQUIRE(s != NULL);
+    T_REQUIRE_EQ(cogo_scheduler_start(s, 1, 0), COGO_OK);
+    atomic_store(&wbdrain_flag, 0);
+    const cogo_go_opts opts = { .scheduler = s, .stack_size = 0,
+                                .name = "wb-drain" };
+    T_REQUIRE(cogo_go_with(&opts, wbdrain_task, NULL) != (cogo_id)0);
+    T_REQUIRE_EQ(cogo_scheduler_stop(s), COGO_OK);
+    /* drain contract: the queued task ran to completion, not abandoned */
+    T_CHECK_EQ(atomic_load(&wbdrain_flag), 1);
+    /* no destroy API: a stopped scheduler's memory reaps at process exit
+     * (same lifetime as the graveyard) */
+}
+
 T_MAIN_BEGIN
 T_CASE(options_roundtrip)
 T_CASE(version_positive)
@@ -584,5 +633,7 @@ T_CASE(go_with_routes_to_given_scheduler)
     T_CASE(wb_registry_grow)
     T_CASE(wb_settle_storm)
     T_CASE(wb_stack_size_extremes)
+    T_CASE(wb_scheduler_stop_drains_queued_task)
+    T_CASE(wb_strerror_all_enums)
 T_CASE(shutdown_is_terminal)
 T_MAIN_END

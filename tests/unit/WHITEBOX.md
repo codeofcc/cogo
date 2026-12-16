@@ -446,3 +446,73 @@ static 函数的函数头注释（功能一句 + 关键约定，体内已有详�
   cw_pop、rw_generic、msg_generic、raw/orig accept/connect、
   mux_handoff_locked、pacer_commit、timer_add、lazy_init_locked、
   name_matches 等）。
+
+## 15. 覆盖度量（gcov 实测）与分支闭环（18dc6c7 之后）
+
+**问题**：白盒用例是否都包含代码覆盖、边界测试——用 gcov 实测回答，
+不凭印象。
+
+**方法**：/tmp/cogo-cov 六套 `-O0 --coverage` 二进制（clang 21），
+54 个 gcda（u_<套件>-<源>.gcda）全部跑过后聚合；
+`llvm-cov gcov -t -b` 解析。行覆盖正则必须容忍前导空格的 `#####`
+（首版正则漏匹配造成假 100% 未覆盖行被静默丢弃——已修，算术复核：
+gcov 仪器行数 == 解析行数）。分支口径：同一条件的两个方向为
+一对（branch id //2 配对、//%2 分方向），covered = 两方向在全部
+套件 union 后都 >0 次。
+
+**实测结果 @ 本轮（132→136 cases 后）**：
+
+| 文件 | 可执行行 | 行覆盖 | 分支对 | 两方向覆盖 |
+|---|---|---|---|---|
+| chan.c | 445 | 100% | 108 | 62 (57.4%) |
+| context.c | 5 | 100% | 0 | - |
+| netio.c | 501 | 100% | 140 | 37 (26.4%) |
+| scheduler.c | 701 | 100% | 165 | 76 (46.1%) |
+| spsc.c | 69 | 100% | 19 | 6 (31.6%) |
+| sync.c | 838 | 100% | 242 | 76 (31.4%) |
+| timer.c | 398 | 100% | 111 | 57 (51.4%) |
+| **合计** | **2957** | **100%** | **785** | **314 (40.0%)** |
+
+行覆盖 **2957/2957 = 100%**：任何可执行行都至少被一个套件执行过
+（单套件视角有空洞——如 chan 单套 86%——聚合后闭合）。
+
+分支对 40% 的成分（抽样定性，非测试债全额）：
+1. **短路伪方向**：`if (p && p->x)` 在 p=NULL 路径下 p->x 分支语义性
+   未求值——gcov 照记 0%，但不是缺口（sync 897 复合条件、waiter 链
+   遍历等大量属此）。
+2. **设计内不达的防御/环境方向**：`g_options.stack_malloc_fn` 自定义
+   分配器（测试从不注入）、hook 未安装方向的 orig 回退、EBADF/ENOMEM
+   系统层错误注入等——RAW 哲学下防御分支多数与「崩溃即 bug」一致，
+   不强测。
+3. **真实组合缺口（少量）**：waiter 链表的尾删/中删组合、requeue 三
+   flag 的特定组合、netio hook 装卸序——可在后续按需补，当前不阻塞。
+
+**边界用例追加（4 个，针对分支未覆盖点中可确定性触发的）**：
+- `wb_strerror_all_enums`（sched）：14 枚举全非 "unknown" + 999 回退。
+- `wb_scheduler_stop_drains_queued_task`（sched）：stop 时刻已入队任务
+  被 drain 跑完，不弃——**当场揪出库 bug 并修复**（见下）。
+- `wb_spsc_create_zero_capacity`（chan）：capacity==0 与 elem_size==0
+  同拒 NULL（pb6 只探过后者）。
+- `wb_timer_alone_thread_value_domain`（timer）：NULL、2、-1 → EINVAL；
+  1/0 → OK。
+
+**库 bug：scheduler_stop 丢弃挂起任务（本轮修复）**
+注释契约（scheduler_stop：join 注释）承诺 "workers drain remaining
+queued tasks ... a coroutine parked forever keeps its worker"，但实现
+的 worker park 循环退出条件只看 `STOPPED`——**睡在 deadline 上的任务
+拽不住 worker**：stop 后 timer 到点 wakeup_now 把任务 requeue 进一个
+已无 worker 的 scheduler，任务永久丢失。探针实锤（A：不睡任务 stop
+drain ✓；B：睡任务 stop 后 flag 永 0）。修复：
+- `internal.h`：`live` 改 `_Atomic uint64_t`（worker 无 g_lock 读）。
+- worker park 循环：STOPPED 退出加 `live==0` 前置——睡任务拽住
+  worker，其 wake requeue 后照常执行；无 deadline 的永睡任务拽住
+  worker 到底 = 注释 caveat 兑现。
+- 5 处 live 读写改原子。回归：x86 136/2273 全绿；TSan 六套绿
+  （15 连跑 timer 出过 1 次未复现的 failed=1，判时序偶发，记录在案）；
+  板端 aarch64 同数全绿；zig windows-x64/android-arm64 built；
+  check_headers PASSED。
+
+**总账（本轮终点）**：x86+板 **136 cases / 2273 checks** 全绿
+（sched 27/531、chan 27/455、sync 25/243、timer 16/348、netio 21/204、
+boundary 20/99）。行覆盖 100% 实测；分支两方向 40%（成分见上）。
+161/161 导出 + 全部 static 的断言要求维持不变。

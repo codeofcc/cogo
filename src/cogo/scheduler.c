@@ -425,7 +425,15 @@ static cogo_task *runq_pop(cogo_scheduler *s, int me, int nt)
         }
         if (atomic_load_explicit(&s->state, memory_order_acquire)
                 == COGO_SCHED_STOPPED) {
-            break;
+            /* Stop-drain contract (README "stop waits"): keep the worker
+             * alive while any task is still live on this scheduler -
+             * including coroutines parked on a deadline; their wake
+             * requeues into THIS scheduler and must find a worker. A task
+             * parked with no deadline keeps its worker forever, exactly
+             * as the documented libgo caveat says. */
+            if (atomic_load_explicit(&s->live, memory_order_acquire) == 0) {
+                break;
+            }
         }
         cogo_os_cv_wait(&q->cv, &q->mu); /* releases mu while parked */
     }
@@ -511,7 +519,7 @@ static void task_tramp(cogo_transfer t)
     self->state = COGO_TASK_DONE;
     self->epoch++;
     reg_remove_locked(self);
-    self->sched->live--;
+    self->sched->live--; /* atomic; workers read without g_lock */
     /* Canceled tasks were already counted at the cancel point (g_stat_
      * canceled); counting done here too would break the stats invariant
      * done + canceled <= created (observed live: smoke_sync "done+canceled
@@ -697,7 +705,7 @@ static void *worker_main(void *arg)
                 T->canceled = 1;
                 T->epoch++;
                 reg_remove_locked(T);
-                T->sched->live--;
+                T->sched->live--; /* atomic */
                 atomic_fetch_add(&g_stat_canceled, 1);
                 cogo_os_mu_unlock(&cogo_g_lock);
                 settled = NULL;
@@ -1110,7 +1118,7 @@ static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
         }
     }
     reg_insert_locked(t);
-    s->live++;
+    s->live++; /* atomic; workers read without g_lock */
     atomic_fetch_add(&g_stat_created, 1);
     /* Lane-first, like every other push. A never-started task CAN now sit
      * in a lane, so cancel's READY scan must check the lane slot (via
@@ -1307,7 +1315,7 @@ cogo_result cogo_task_cancel(cogo_id task_id)
             }
             T->canceled = 1;
             reg_remove_locked(T);
-            s->live--;
+            s->live--; /* atomic */
             to_free = T;
         } else {
             /* mid-handoff: it will run to its first cancel check */
