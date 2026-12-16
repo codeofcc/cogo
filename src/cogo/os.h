@@ -33,6 +33,7 @@
 #endif
 
 #include <windows.h>
+#include <time.h> /* struct timespec (UCRT provides it) */
 
 typedef SRWLOCK           cogo_os_mu;
 typedef CONDITION_VARIABLE cogo_os_cv;
@@ -54,9 +55,38 @@ typedef CONDITION_VARIABLE cogo_os_cv;
 /* relative milliseconds; 0/INFINITE both valid, FALSE means timeout */
 #define cogo_os_cv_wait_for(cv, mu, ms) \
     (SleepConditionVariableSRW((cv), (mu), (DWORD)(ms), 0) ? 0 : 1)
-/* abstime in Unix epoch: convert to relative ms for the SRW wait. FALSE
- * (ERROR_TIMEOUT) means timeout. Win32 condition variables have no clock
- * attribute; the epoch here matches the CLOCK_REALTIME abstime contract. */
+/* Unix-epoch helpers. Win32 condition variables have no clock attribute;
+ * the abstime contract matches CLOCK_REALTIME (wall clock). Wall time on
+ * Windows = GetSystemTimeAsFileTime (100ns units since 1601). */
+#define COGO_EPOCH_TICKS_1601_1970 116444736000000000ULL
+
+static __inline ULONGLONG cogo_os_epoch_100ns(void)
+{
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULONGLONG t = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return t - COGO_EPOCH_TICKS_1601_1970;
+}
+
+/* deadline = now + ms, as a Unix-epoch timespec (cv_wait_until contract) */
+static __inline void cogo_os_deadline_after_ms(struct timespec *ts, long ms)
+{
+    ULONGLONG tgt = cogo_os_epoch_100ns() + (ULONGLONG)ms * 10000ULL;
+    ts->tv_sec = (time_t)(tgt / 10000000ULL);
+    ts->tv_nsec = (long)((tgt % 10000000ULL) * 100ULL);
+}
+
+/* abstime in Unix epoch: convert to relative ms for the SRW wait (>=0).
+ * SleepConditionVariableSRW returns FALSE (ERROR_TIMEOUT) on timeout. */
+static __inline DWORD cogo_os_epoch_rel_ms(const struct timespec *ts)
+{
+    ULONGLONG tgt = (ULONGLONG)ts->tv_sec * 10000000ULL
+                  + (ULONGLONG)ts->tv_nsec / 100ULL;
+    LONGLONG rel = (LONGLONG)tgt - (LONGLONG)cogo_os_epoch_100ns();
+    LONGLONG ms = rel / 10000LL;
+    return ms < 0 ? 0 : (DWORD)ms;
+}
+
 #define cogo_os_cv_wait_until(cv, mu, ts)                                   \
     (SleepConditionVariableSRW((cv), (mu),                                  \
         cogo_os_epoch_rel_ms(ts), 0) ? 0 : 1)
@@ -169,6 +199,20 @@ typedef pthread_cond_t  cogo_os_cv;
 #define cogo_os_cv_wait_for(cv, mu, ms) pthread_cond_wait((cv), (mu))
 /* abstime is CLOCK_REALTIME (the default condattr clock used by
  * cogo_os_cv_init). Returns 0 on signal, nonzero (ETIMEDOUT) on timeout. */
+/* deadline = now(CLOCK_REALTIME) + ms: the abstime contract of
+ * cv_wait_until (default condattr clock). Shared by sync.c's OS-thread
+ * timed waits so no TU touches clock_gettime directly (MSVC has none). */
+static inline void cogo_os_deadline_after_ms(struct timespec *ts, long ms)
+{
+    clock_gettime(CLOCK_REALTIME, ts);
+    ts->tv_sec += (time_t)(ms / 1000);
+    ts->tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
 #define cogo_os_cv_wait_until(cv, mu, ts) pthread_cond_timedwait((cv), (mu), (ts))
 #define cogo_os_cv_signal(cv)   pthread_cond_signal(cv)
 #define cogo_os_cv_bcast(cv)    pthread_cond_broadcast(cv)

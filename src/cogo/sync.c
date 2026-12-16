@@ -273,7 +273,7 @@ typedef struct mux_impl {
  * double unlock, self-deadlock) then returns EBUSY/EPERM/EDEADLK instead
  * of silently corrupting the futex word, and glibc records __owner so a
  * post-mortem (gdb) can name the holder of a stuck lock. */
-#ifdef COGO_SYNC_DEBUG_EC
+#if defined(COGO_SYNC_DEBUG_EC) && !defined(_WIN32)
 static void dbg_ec_mu_init(pthread_mutex_t *mu)
 {
     pthread_mutexattr_t at;
@@ -288,10 +288,10 @@ static void dbg_ec_mu_init(pthread_mutex_t *mu)
 static void mux_build(void *p)
 {
     mux_impl *m = p;
-#ifdef COGO_SYNC_DEBUG_EC
+#if defined(COGO_SYNC_DEBUG_EC) && !defined(_WIN32)
     dbg_ec_mu_init(&m->mu);     /* errorcheck: glibc records __owner */
 #else
-    pthread_mutex_init(&m->mu, NULL);
+    cogo_os_mu_init(&m->mu);    /* abstraction, not raw pthread */
 #endif
     cogo_os_mu_init(&m->mu_os);
     m->os_wake_pending = 0;
@@ -1381,13 +1381,7 @@ cogo_result cogo_waitgroup_wait_ms(cogo_waitgroup *wg, cogo_ms timeout_ms)
          * default condattr, i.e. CLOCK_REALTIME, so the abstime is
          * realtime. */
         struct timespec dl;
-        clock_gettime(CLOCK_REALTIME, &dl);
-        dl.tv_sec += (time_t)(timeout_ms / 1000);
-        dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-        if (dl.tv_nsec >= 1000000000L) {
-            dl.tv_sec += 1;
-            dl.tv_nsec -= 1000000000L;
-        }
+        cogo_os_deadline_after_ms(&dl, timeout_ms); /* os.h: platform split */
         cogo_os_mu_lock(&w->mu);
         int rc = 0;
         while (w->count != 0 && rc == 0) {
