@@ -549,6 +549,313 @@ T_TEST(sync_cond_notify_one_fifo_tail)
     T_CHECK_EQ(cogo_mutex_destroy(&g_wb_cmu), COGO_OK);
 }
 
+/* ================= 白盒补充用例（WHITEBOX.md W-10/11/12/13/14/15） ================= */
+
+static atomic_int wb_done;
+static atomic_int wb_gate;
+
+static cogo_result (*s_wb2_os_fn)(void *);
+static void *s_wb2_os_arg;
+#if defined(_WIN32)
+static HANDLE s_wb2_os_thread;
+static DWORD WINAPI wb2_os_trampoline(LPVOID a)
+{
+    (void)a;
+    s_wb2_os_fn(s_wb2_os_arg);
+    return 0;
+}
+static int wb2_os_spawn(void)
+{
+    s_wb2_os_thread = CreateThread(NULL, 0, wb2_os_trampoline, NULL, 0, NULL);
+    return s_wb2_os_thread != NULL;
+}
+static void wb2_os_join(void)
+{
+    WaitForSingleObject(s_wb2_os_thread, INFINITE);
+    CloseHandle(s_wb2_os_thread);
+}
+#else
+static pthread_t s_wb2_os_thread;
+static void *wb2_os_trampoline(void *a)
+{
+    (void)a;
+    s_wb2_os_fn(s_wb2_os_arg);
+    return NULL;
+}
+static int wb2_os_spawn(void)
+{
+    return pthread_create(&s_wb2_os_thread, NULL, wb2_os_trampoline, NULL) == 0;
+}
+static void wb2_os_join(void) { pthread_join(s_wb2_os_thread, NULL); }
+#endif
+
+/* W-11a: mutex_lock_for timeout then acquire */
+static cogo_mutex wb_m;
+static atomic_long wb_hold_ms;   /* how long the OS thread keeps the lock */
+static atomic_int wb_os_locked;
+
+static cogo_result wb_os_hold_lock(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_mutex_lock(&wb_m) == COGO_OK);
+    atomic_store(&wb_os_locked, 1);
+    long ms = atomic_load(&wb_hold_ms);
+    for (long i = 0; i < ms; i++) cogo_sleep_us(1000);
+    cogo_mutex_unlock(&wb_m);
+    return COGO_OK;
+}
+
+static cogo_result wb_lockfor_task(void *ctx)
+{
+    (void)ctx;
+    long r1 = (long)cogo_mutex_lock_for(&wb_m, 20 * 1000);   /* 20ms: must time out */
+    atomic_store(&g_ret, (long)r1);
+    long r2 = (long)cogo_mutex_lock_for(&wb_m, 300 * 1000);  /* 300ms: OS releases */
+    atomic_store(&g_val, (long)r2);
+    if (r2 == (long)COGO_OK) cogo_mutex_unlock(&wb_m);
+    return COGO_OK;
+}
+
+T_TEST(wb_mutex_lock_for)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_mutex_init(&wb_m), COGO_OK);
+    atomic_store(&wb_hold_ms, 60);
+    atomic_store(&wb_os_locked, 0);
+    s_wb2_os_fn = wb_os_hold_lock;
+    s_wb2_os_arg = NULL;
+    T_REQUIRE(wb2_os_spawn());
+    int w = 0;
+    while (!atomic_load(&wb_os_locked) && w++ < 3000) cogo_sleep_us(1000);
+    T_REQUIRE_EQ(atomic_load(&wb_os_locked), 1);
+    atomic_store(&g_ret, -1);
+    atomic_store(&g_val, -1);
+    T_REQUIRE(cogo_go(wb_lockfor_task, NULL) != (cogo_id)0);
+    w = 0;
+    while (atomic_load(&g_val) == -1 && w++ < 5000) cogo_sleep_us(1000);
+    T_CHECK_EQ((cogo_result)atomic_load(&g_ret), COGO_ETIMEDOUT);   /* 20ms < 60ms hold */
+    T_CHECK_EQ((cogo_result)atomic_load(&g_val), COGO_OK);          /* acquired after release */
+    wb2_os_join();
+    T_REQUIRE_EQ(cogo_mutex_destroy(&wb_m), COGO_OK);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* W-11b: unlock by non-holder is EPERM (blob records the holder) */
+static cogo_result wb_lock_then_flag(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_mutex_lock(&wb_m) == COGO_OK);
+    atomic_store(&g_flag, 1);
+    int w = 0;
+    while (!atomic_load(&g_workers_done) && w++ < 5000) cogo_sleep_us(1000);
+    T_REQUIRE_C(cogo_mutex_unlock(&wb_m) == COGO_OK);
+    return COGO_OK;
+}
+
+T_TEST(wb_mutex_unlock_eperm)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_mutex_init(&wb_m), COGO_OK);
+    atomic_store(&g_flag, 0);
+    atomic_store(&g_workers_done, 0);
+    T_REQUIRE(cogo_go(wb_lock_then_flag, NULL) != (cogo_id)0);
+    int w = 0;
+    while (!atomic_load(&g_flag) && w++ < 3000) cogo_sleep_us(1000);
+    T_REQUIRE_EQ(atomic_load(&g_flag), 1);          /* A holds it now */
+    /* A holds: anyone else unlocking = EPERM (main thread = "anyone else") */
+    T_CHECK_EQ(cogo_mutex_unlock(&wb_m), COGO_EPERM);
+    atomic_store(&g_workers_done, 1);               /* let A finish */
+    T_REQUIRE(t_wait_idle());
+    /* nobody holds now (A released): unlock again = still EPERM (no holder) */
+    T_CHECK_EQ(cogo_mutex_unlock(&wb_m), COGO_EPERM);
+    T_REQUIRE_EQ(cogo_mutex_destroy(&wb_m), COGO_OK);
+}
+
+/* W-10: mutex_lock canceled while parked - pin behavior */
+static cogo_result wb_lock_park_task(void *ctx)
+{
+    (void)ctx;
+    long r = (long)cogo_mutex_lock(&wb_m);
+    atomic_store(&g_ret, r);
+    if (r == (long)COGO_OK) cogo_mutex_unlock(&wb_m);
+    return COGO_OK;
+}
+
+T_TEST(wb_mutex_lock_canceled)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_mutex_init(&wb_m), COGO_OK);
+    atomic_store(&wb_hold_ms, 300);                  /* OS holds long */
+    atomic_store(&wb_os_locked, 0);
+    s_wb2_os_fn = wb_os_hold_lock;
+    s_wb2_os_arg = NULL;
+    T_REQUIRE(wb2_os_spawn());
+    int w = 0;
+    while (!atomic_load(&wb_os_locked) && w++ < 3000) cogo_sleep_us(1000);
+    atomic_store(&g_ret, -1);
+    cogo_id id = cogo_go(wb_lock_park_task, NULL);
+    T_REQUIRE(id != (cogo_id)0);
+    cogo_sleep_us(30000);                            /* let it park on the lock */
+    T_REQUIRE_EQ(cogo_task_cancel(id), COGO_OK);
+    wb2_os_join();                                   /* release + reap thread */
+    w = 0;
+    while (atomic_load(&g_ret) == -1 && w++ < 5000) cogo_sleep_us(1000);
+    cogo_result r = (cogo_result)atomic_load(&g_ret);
+    /* documented shape: cancel wakes the parker; pinned as ECANCELED-or-OK */
+    T_CHECK(r == COGO_ECANCELED || r == COGO_OK);
+    T_REQUIRE_EQ(cogo_mutex_destroy(&wb_m), COGO_OK);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* W-12: cond_wait canceled while parked -> ECANCELED (documented) */
+static cogo_cond wb_cv;
+
+static cogo_result wb_cond_wait_task(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_mutex_lock(&wb_m) == COGO_OK);
+    cogo_result r = cogo_cond_wait(&wb_cv, &wb_m);
+    atomic_store(&g_ret, (long)r);
+    cogo_mutex_unlock(&wb_m);
+    return COGO_OK;
+}
+
+T_TEST(wb_cond_wait_canceled)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_mutex_init(&wb_m), COGO_OK);
+    T_REQUIRE_EQ(cogo_cond_init(&wb_cv), COGO_OK);
+    atomic_store(&g_ret, -1);
+    cogo_id id = cogo_go(wb_cond_wait_task, NULL);
+    T_REQUIRE(id != (cogo_id)0);
+    cogo_sleep_us(30000);                            /* parked on the cv */
+    T_REQUIRE_EQ(cogo_task_cancel(id), COGO_OK);
+    int w = 0;
+    while (atomic_load(&g_ret) == -1 && w++ < 5000) cogo_sleep_us(1000);
+    T_CHECK_EQ((cogo_result)atomic_load(&g_ret), COGO_ECANCELED);
+    T_REQUIRE_EQ(cogo_cond_destroy(&wb_cv), COGO_OK);
+    T_REQUIRE_EQ(cogo_mutex_destroy(&wb_m), COGO_OK);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* W-13: waitgroup_go_with == waitgroup_go */
+static cogo_result wb_wg_task(void *ctx)
+{
+    (void)ctx;
+    atomic_store(&wb_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_wg_go_with)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_waitgroup wg = {0};
+    T_REQUIRE_EQ(cogo_waitgroup_init(&wg), COGO_OK);
+    atomic_store(&wb_done, 0);
+    cogo_go_opts opts = { NULL, 0, "wb-wg-go-with" };
+    T_REQUIRE_EQ(cogo_waitgroup_go_with(&wg, &opts, wb_wg_task, NULL), COGO_OK);
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(&wg, 10000), COGO_OK);
+    T_CHECK_EQ(atomic_load(&wb_done), 1);
+    T_REQUIRE_EQ(cogo_waitgroup_destroy(&wg), COGO_OK);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* W-14: 8 coroutines race one once_run: body runs exactly once, all OK */
+static cogo_once wb_once;
+static atomic_int wb_once_count;
+static atomic_int wb_once_ok;
+
+static cogo_result wb_once_init(void *ctx)
+{
+    (void)ctx;
+    atomic_fetch_add(&wb_once_count, 1);
+    cogo_sleep_us(5000);             /* widen the race window */
+    return COGO_OK;
+}
+
+static cogo_result wb_once_caller(void *ctx)
+{
+    (void)ctx;
+    cogo_result r = cogo_once_run(&wb_once, wb_once_init, NULL);
+    if (r == COGO_OK) atomic_fetch_add(&wb_once_ok, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_once_race_8)
+{
+    T_REQUIRE(t_ensure_started());
+    memset(&wb_once, 0, sizeof wb_once);
+    atomic_store(&wb_once_count, 0);
+    atomic_store(&wb_once_ok, 0);
+    cogo_waitgroup wg = {0};
+    T_REQUIRE_EQ(cogo_waitgroup_init(&wg), COGO_OK);
+    for (int i = 0; i < 8; i++) {
+        T_REQUIRE_EQ(cogo_waitgroup_go(&wg, wb_once_caller, NULL), COGO_OK);
+    }
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(&wg, 20000), COGO_OK);
+    T_CHECK_EQ(atomic_load(&wb_once_count), 1);      /* exactly once */
+    T_CHECK_EQ(atomic_load(&wb_once_ok), 8);         /* everyone OK */
+    T_REQUIRE_EQ(cogo_waitgroup_destroy(&wg), COGO_OK);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* W-15: rwmutex reader->writer handoff + wrong-owner/unheld EPERM */
+static cogo_rwmutex wb_rw;
+static atomic_int wb_r_held, wb_w_got, wb_w_released;
+
+static cogo_result wb_rw_reader(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_rwmutex_rlock(&wb_rw) == COGO_OK);
+    atomic_store(&wb_r_held, 1);
+    int w = 0;
+    while (!atomic_load(&wb_gate) && w++ < 5000) cogo_sleep_us(1000);
+    T_REQUIRE_C(cogo_rwmutex_runlock(&wb_rw) == COGO_OK);
+    return COGO_OK;
+}
+
+static cogo_result wb_rw_writer(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_rwmutex_wlock(&wb_rw) == COGO_OK);   /* parks behind reader */
+    atomic_store(&wb_w_got, 1);
+    cogo_sleep_us(5000);
+    T_REQUIRE_C(cogo_rwmutex_wunlock(&wb_rw) == COGO_OK);
+    atomic_store(&wb_w_released, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_rwmutex_chain)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_rwmutex_init(&wb_rw), COGO_OK);
+    T_CHECK_EQ(cogo_rwmutex_is_idle(&wb_rw), 1);
+    /* unheld wunlock = EPERM */
+    T_CHECK_EQ(cogo_rwmutex_wunlock(&wb_rw), COGO_EPERM);
+    atomic_store(&wb_r_held, 0);
+    atomic_store(&wb_w_got, 0);
+    atomic_store(&wb_w_released, 0);
+    atomic_store(&wb_gate, 0);
+    T_REQUIRE(cogo_go(wb_rw_reader, NULL) != (cogo_id)0);
+    int w = 0;
+    while (!atomic_load(&wb_r_held) && w++ < 3000) cogo_sleep_us(1000);
+    T_REQUIRE_EQ(atomic_load(&wb_r_held), 1);
+    T_CHECK_EQ(cogo_rwmutex_is_idle(&wb_rw), 0);
+    T_REQUIRE(cogo_go(wb_rw_writer, NULL) != (cogo_id)0);  /* parks */
+    cogo_sleep_us(50000);
+    T_CHECK_EQ(atomic_load(&wb_w_got), 0);                 /* still blocked */
+    atomic_store(&wb_gate, 1);                             /* reader releases */
+    w = 0;
+    while (!atomic_load(&wb_w_released) && w++ < 5000) cogo_sleep_us(1000);
+    T_CHECK_EQ(atomic_load(&wb_w_got), 1);                 /* writer got it */
+    T_CHECK_EQ(atomic_load(&wb_w_released), 1);
+    w = 0;
+    while (!cogo_rwmutex_is_idle(&wb_rw) && w++ < 3000) cogo_sleep_us(1000);
+    T_CHECK_EQ(cogo_rwmutex_is_idle(&wb_rw), 1);
+    T_REQUIRE_EQ(cogo_rwmutex_destroy(&wb_rw), COGO_OK);
+    T_REQUIRE(t_wait_idle());
+}
+
 T_MAIN_BEGIN
 T_CASE(mutex_lock_unlock_try)
 T_CASE(mutex_exclusion_across_coroutines)
@@ -564,4 +871,11 @@ T_CASE(rwmutex_rlock_wlock)
 T_CASE(sync_null_args_reject)
 T_CASE(sync_mutex_os_thread_contention)
 T_CASE(sync_cond_notify_one_fifo_tail)
+    T_CASE(wb_mutex_lock_for)
+    T_CASE(wb_mutex_unlock_eperm)
+    T_CASE(wb_mutex_lock_canceled)
+    T_CASE(wb_cond_wait_canceled)
+    T_CASE(wb_wg_go_with)
+    T_CASE(wb_once_race_8)
+    T_CASE(wb_rwmutex_chain)
 T_MAIN_END

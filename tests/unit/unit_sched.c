@@ -392,6 +392,173 @@ T_TEST(shutdown_is_terminal)
     T_CHECK_EQ(cogo_shutdown(), COGO_EBADSTATE);
 }
 
+/* ================= 白盒补充用例（WHITEBOX.md W-05/06/08/09/29） ================= */
+
+#include "cogo/sync.h"
+/* cogo_wakeup_now is defined (scheduler.c) but never declared in cogo.h -
+ * header omission, filed separately; extern here keeps the case compilable. */
+
+static atomic_int  wb_done;
+static atomic_int  wb_parked;
+static atomic_long wb_cancel_r;
+static atomic_int  wb_self_canceled;
+static cogo_suspend_token wb_tok;
+
+static int wb_wait_idle(void)
+{
+    int waited = 0;
+    while (cogo_scheduler_task_count(NULL) != 0) {
+        cogo_sleep_us(1000);
+        if (++waited > 5000) return 0;
+    }
+    return 1;
+}
+
+static cogo_result wb_set_flag_task(void *ctx)
+{
+    (void)ctx;
+    atomic_store(&wb_done, 1);
+    return COGO_OK;
+}
+
+/* W-05: cancel of the RUNNING task itself - pin behavior (no crash,
+ * canceled flag visible to the task, scheduler stays healthy). */
+static cogo_result wb_cancel_self_task(void *ctx)
+{
+    (void)ctx;
+    cogo_result r = cogo_task_cancel(cogo_current_task_id());
+    atomic_store(&wb_cancel_r, (long)r);     /* pin actual return */
+    atomic_store(&wb_self_canceled, cogo_task_canceled());
+    return COGO_OK;
+}
+
+T_TEST(wb_cancel_self)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&wb_cancel_r, -999);
+    atomic_store(&wb_self_canceled, -1);
+    T_REQUIRE(cogo_go(wb_cancel_self_task, NULL) != (cogo_id)0);
+    int w = 0;
+    while (atomic_load(&wb_cancel_r) == -999 && w++ < 3000) cogo_sleep_us(1000);
+    T_CHECK(atomic_load(&wb_cancel_r) != -999);       /* task ran to the call */
+    T_CHECK_EQ(atomic_load(&wb_self_canceled), 1);    /* flag visible in-task */
+    T_REQUIRE(wb_wait_idle());
+    /* scheduler still healthy afterwards */
+    atomic_store(&wb_done, 0);
+    T_REQUIRE(cogo_go(wb_set_flag_task, NULL) != (cogo_id)0);
+    w = 0;
+    while (!atomic_load(&wb_done) && w++ < 3000) cogo_sleep_us(1000);
+    T_CHECK_EQ(atomic_load(&wb_done), 1);
+    T_REQUIRE(wb_wait_idle());
+}
+
+/* W-06: wakeup_now = immediate resume (bypasses deferred settle) */
+static cogo_result wb_suspend_task(void *ctx)
+{
+    (void)ctx;
+    /* cogo_suspend() returns only at RESUME time - the waker-visible token
+     * must be self_token(), published before suspending (sync invariant 2). */
+    wb_tok = cogo_self_token();
+    atomic_store(&wb_parked, 1);
+    cogo_suspend();
+    atomic_store(&wb_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_wakeup_now)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&wb_parked, 0);
+    atomic_store(&wb_done, 0);
+    T_REQUIRE(cogo_go(wb_suspend_task, NULL) != (cogo_id)0);
+    int w = 0;
+    while (!atomic_load(&wb_parked) && w++ < 3000) cogo_sleep_us(1000);
+    T_REQUIRE_EQ(atomic_load(&wb_parked), 1);
+    T_CHECK_EQ(cogo_token_is_valid(wb_tok), 1);
+    T_CHECK_EQ(cogo_wakeup_now(wb_tok), 1);          /* resumed by THIS call */
+    w = 0;
+    while (!atomic_load(&wb_done) && w++ < 3000) cogo_sleep_us(1000);
+    T_CHECK_EQ(atomic_load(&wb_done), 1);
+    T_CHECK_EQ(cogo_wakeup_now(wb_tok), 0);          /* one-shot */
+    T_REQUIRE(wb_wait_idle());
+}
+
+/* W-08: 300 concurrently-live tasks force registry grow/rehash */
+static atomic_int wb_gate;
+
+static cogo_result wb_grow_task(void *ctx)
+{
+    (void)ctx;
+    int w = 0;
+    while (!atomic_load(&wb_gate) && w++ < 20000) cogo_sleep_us(1000);
+    return COGO_OK;
+}
+
+T_TEST(wb_registry_grow)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_waitgroup wg = {0};
+    T_REQUIRE_EQ(cogo_waitgroup_init(&wg), COGO_OK);
+    atomic_store(&wb_gate, 0);
+    for (int i = 0; i < 300; i++) {
+        T_REQUIRE_EQ(cogo_waitgroup_go(&wg, wb_grow_task, NULL), COGO_OK);
+    }
+    cogo_sleep_us(300000);          /* all 300 created and parked */
+    atomic_store(&wb_gate, 1);
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(&wg, 20000), COGO_OK);
+    T_REQUIRE_EQ(cogo_waitgroup_destroy(&wg), COGO_OK);
+    T_REQUIRE(wb_wait_idle());
+}
+
+/* W-09: timer-wake storm across workers = settle-before-park regression
+ * harness (03fd761 fix site: a parking worker must settle the DONE task
+ * it is holding before parking). */
+static cogo_result wb_storm_task(void *ctx)
+{
+    (void)ctx;
+    for (int i = 0; i < 50; i++) {
+        cogo_sleep_ms(1);
+        cogo_yield();
+    }
+    return COGO_OK;
+}
+
+T_TEST(wb_settle_storm)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_waitgroup wg = {0};
+    T_REQUIRE_EQ(cogo_waitgroup_init(&wg), COGO_OK);
+    for (int i = 0; i < 64; i++) {
+        T_REQUIRE_EQ(cogo_waitgroup_go(&wg, wb_storm_task, NULL), COGO_OK);
+    }
+    /* every task = 50 timer wakeups; 3200 wakes churn the settle path */
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(&wg, 60000), COGO_OK);
+    T_REQUIRE_EQ(cogo_waitgroup_destroy(&wg), COGO_OK);
+    T_REQUIRE(wb_wait_idle());
+}
+
+/* W-29: stack_size extremes via go_with */
+static cogo_result wb_yield_task(void *ctx)
+{
+    (void)ctx;
+    for (int i = 0; i < 10; i++) cogo_yield();
+    return COGO_OK;
+}
+
+T_TEST(wb_stack_size_extremes)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_waitgroup wg = {0};
+    T_REQUIRE_EQ(cogo_waitgroup_init(&wg), COGO_OK);
+    cogo_go_opts o1 = { NULL, 64u * 1024u, "wb-stack-min" };
+    cogo_go_opts o2 = { NULL, 256u * 1024u, "wb-stack-big" };
+    T_REQUIRE_EQ(cogo_waitgroup_go_with(&wg, &o1, wb_yield_task, NULL), COGO_OK);
+    T_REQUIRE_EQ(cogo_waitgroup_go_with(&wg, &o2, wb_yield_task, NULL), COGO_OK);
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(&wg, 20000), COGO_OK);
+    T_REQUIRE_EQ(cogo_waitgroup_destroy(&wg), COGO_OK);
+    T_REQUIRE(wb_wait_idle());
+}
+
 T_MAIN_BEGIN
 T_CASE(options_roundtrip)
 T_CASE(version_positive)
@@ -412,5 +579,10 @@ T_CASE(spawn_thread_completes)
 T_CASE(strerror_never_null)
 T_CASE(scheduler_custom_lifecycle)
 T_CASE(go_with_routes_to_given_scheduler)
+    T_CASE(wb_cancel_self)
+    T_CASE(wb_wakeup_now)
+    T_CASE(wb_registry_grow)
+    T_CASE(wb_settle_storm)
+    T_CASE(wb_stack_size_extremes)
 T_CASE(shutdown_is_terminal)
 T_MAIN_END

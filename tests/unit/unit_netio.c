@@ -387,6 +387,164 @@ T_TEST(netio_install_none_and_describe)
     T_CHECK_EQ(cogo_netio_is_installed(), 0);
 }
 
+/* ================= 白盒补充用例（WHITEBOX.md W-25: UDP/msg/poll family） ================= */
+
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <unistd.h>
+#endif
+
+static int t_udp_bind(int *out_fd, int *out_port)
+{
+#if defined(_WIN32)
+    t_wsa_init();
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return -1;
+#else
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+#endif
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+#if defined(_WIN32)
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) { closesocket(s); return -1; }
+    int al = (int)sizeof(a);
+    if (getsockname(s, (struct sockaddr *)&a, &al) != 0) { closesocket(s); return -1; }
+    *out_fd = (int)s;
+#else
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) { close(s); return -1; }
+    socklen_t al = sizeof(a);
+    if (getsockname(s, (struct sockaddr *)&a, &al) != 0) { close(s); return -1; }
+    *out_fd = s;
+#endif
+    *out_port = ntohs(a.sin_port);
+    return 0;
+}
+
+#if !defined(_WIN32)
+static int t_udp_close(int fd) { return close(fd); }
+#else
+static int t_udp_close(int fd) { return closesocket((SOCKET)fd); }
+#endif
+
+/* W-25a: recvfrom parks; sendto from a sibling coroutine delivers */
+static atomic_long g_val;   /* local for these cases */
+static int wb_udp_a, wb_udp_b;
+static int wb_udp_b_port;
+static atomic_long wb_udp_r;
+static atomic_int wb_udp_done;
+
+static cogo_result wb_udp_recv_task(void *ctx)
+{
+    (void)ctx;
+    char buf[64];
+    struct sockaddr_in src;
+    socklen_t slen = sizeof(src);
+    memset(buf, 0, sizeof buf);
+    ssize_t n = cogo_net_recvfrom(wb_udp_a, buf, sizeof buf, 0,
+                                  (struct sockaddr *)&src, &slen);
+    atomic_store(&wb_udp_r, (long)n);
+    if (n == 4 && memcmp(buf, "ping", 4) == 0) atomic_store(&wb_udp_r, 4);
+    atomic_store(&wb_udp_done, 1);
+    return COGO_OK;
+}
+
+static cogo_result wb_udp_send_task(void *ctx)
+{
+    (void)ctx;
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons((uint16_t)wb_udp_b_port);
+    ssize_t n = cogo_net_sendto(wb_udp_b, "ping", 4, 0,
+                                (struct sockaddr *)&dst, sizeof(dst));
+    atomic_store(&g_val, (long)n);
+    return COGO_OK;
+}
+
+T_TEST(wb_udp_sendto_recvfrom)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE(t_udp_bind(&wb_udp_a, &wb_udp_b_port) == 0);
+    T_REQUIRE(t_udp_bind(&wb_udp_b, &(int){0}) == 0);
+    T_REQUIRE_EQ(cogo_fd_register(wb_udp_a), COGO_OK);
+    T_REQUIRE_EQ(cogo_fd_register(wb_udp_b), COGO_OK);
+    /* fd_wait contract: registered fds must be non-blocking */
+    T_REQUIRE_EQ(cogo_fd_set_nonblocking(wb_udp_a, 1), COGO_OK);
+    T_REQUIRE_EQ(cogo_fd_set_nonblocking(wb_udp_b, 1), COGO_OK);
+    atomic_store(&wb_udp_r, -1);
+    atomic_store(&wb_udp_done, 0);
+    atomic_store(&g_val, -1);
+    T_REQUIRE(cogo_go(wb_udp_recv_task, NULL) != (cogo_id)0);
+    cogo_sleep_us(20000);                    /* receiver parked on the fd */
+    T_REQUIRE(cogo_go(wb_udp_send_task, NULL) != (cogo_id)0);
+    int w = 0;
+    while (!atomic_load(&wb_udp_done) && w++ < 5000) cogo_sleep_us(1000);
+    T_CHECK_EQ(atomic_load(&wb_udp_r), 4);           /* "ping" delivered */
+    T_CHECK_EQ(atomic_load(&g_val), 4);              /* sendto sent 4 */
+    T_REQUIRE_EQ(cogo_fd_unregister(wb_udp_a), COGO_OK);
+    T_REQUIRE_EQ(cogo_fd_unregister(wb_udp_b), COGO_OK);
+    T_CHECK_EQ(t_udp_close(wb_udp_a), 0);
+    T_CHECK_EQ(t_udp_close(wb_udp_b), 0);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* W-25c: cogo_net_poll reports readable after data arrives */
+static atomic_int wb_poll_r;
+
+static cogo_result wb_poll_task(void *ctx)
+{
+    (void)ctx;
+    struct pollfd p;
+    memset(&p, 0, sizeof(p));
+    p.fd = wb_udp_a;
+    p.events = 0x0001;                       /* POLLIN (cogo EV_READ value) */
+    cogo_sleep_us(20000);                    /* let the datagram land */
+    int r = cogo_net_poll(&p, 1, 1000);
+    atomic_store(&wb_poll_r, (r > 0 && (p.revents & 0x0001)) ? 1 : 0);
+    return COGO_OK;
+}
+
+T_TEST(wb_udp_poll_readable)
+{
+    T_REQUIRE(t_ensure_started());
+    int portA = 0, portB = 0;
+    T_REQUIRE(t_udp_bind(&wb_udp_a, &portA) == 0);
+    T_REQUIRE(t_udp_bind(&wb_udp_b, &portB) == 0);
+    T_REQUIRE_EQ(cogo_fd_register(wb_udp_a), COGO_OK);
+    T_REQUIRE_EQ(cogo_fd_register(wb_udp_b), COGO_OK);
+    T_REQUIRE_EQ(cogo_fd_set_nonblocking(wb_udp_a, 1), COGO_OK);
+    T_REQUIRE_EQ(cogo_fd_set_nonblocking(wb_udp_b, 1), COGO_OK);
+    /* datagram lands at A before the poller even starts */
+    struct sockaddr_in da;
+    memset(&da, 0, sizeof(da));
+    da.sin_family = AF_INET;
+    da.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    da.sin_port = htons((uint16_t)portA);
+#if defined(_WIN32)
+    T_CHECK(sendto((SOCKET)wb_udp_b, "hb", 2, 0, (struct sockaddr *)&da, sizeof(da)) == 2);
+#else
+    T_CHECK(sendto(wb_udp_b, "hb", 2, 0, (struct sockaddr *)&da, sizeof(da)) == 2);
+#endif
+    atomic_store(&wb_poll_r, -1);
+    T_REQUIRE(cogo_go(wb_poll_task, NULL) != (cogo_id)0);
+    int w = 0;
+    while (atomic_load(&wb_poll_r) == -1 && w++ < 5000) cogo_sleep_us(1000);
+    T_CHECK_EQ(atomic_load(&wb_poll_r), 1);          /* POLLIN seen */
+    T_REQUIRE_EQ(cogo_fd_unregister(wb_udp_a), COGO_OK);
+    T_REQUIRE_EQ(cogo_fd_unregister(wb_udp_b), COGO_OK);
+    t_udp_close(wb_udp_a);
+    t_udp_close(wb_udp_b);
+    T_REQUIRE(t_wait_idle());
+}
+
 T_MAIN_BEGIN
 T_CASE(netio_fd_state_helpers)
 T_CASE(netio_register_unregister_roundtrip)
@@ -401,4 +559,6 @@ T_CASE(netio_fd_wait_sees_hup)
 #endif
 T_CASE(netio_read_write_full)
 T_CASE(netio_install_none_and_describe)
+    T_CASE(wb_udp_sendto_recvfrom)
+    T_CASE(wb_udp_poll_readable)
 T_MAIN_END

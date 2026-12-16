@@ -646,6 +646,262 @@ T_TEST(chan_deadline_push_close)
     T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
 }
 
+/* ================= 白盒补充用例（WHITEBOX.md W-18/19/20/21） ================= */
+
+static atomic_int  wb_done;
+static atomic_long wb_dl_r;
+static atomic_int  wb_grant_done;
+
+/* W-19: push_until/pop_until absolute-deadline variants */
+static cogo_result wb_until_pop_empty_task(void *ctx)
+{
+    dl_arg *a = (dl_arg *)ctx;
+    long v = 0;
+    long r = (long)cogo_chan_pop_until(a->ch, &v, cogo_now_us() - 1);
+    atomic_store(&wb_dl_r, (long)r);
+    atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+static cogo_result wb_until_expired_task(void *ctx)
+{
+    dl_arg *a = (dl_arg *)ctx;
+    long v = 1;
+    cogo_us past = cogo_now_us() - 1;
+    long r1 = (long)cogo_chan_push_until(a->ch, &v, past);   /* already expired */
+    long r2 = (long)cogo_chan_pop_until(a->ch, &v, past);
+    atomic_store(&wb_dl_r, r1 * 100 + r2);
+    atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_chan_until_expired)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_chan *ch = cogo_chan_create("wb-u1", sizeof(long), 1,
+                                     COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    dl_arg a = { ch, 0, 0, 0, 0 };
+    /* push_until(past) on a NON-full chan: deadline checked before park ->
+     * ETIMEDOUT immediately (no parking; an OS-thread push on a full chan
+     * would block this test - W-19 covers the deadline paths only). */
+    atomic_store(&g_flag, 0);
+    T_REQUIRE(cogo_go(wb_until_expired_task, &a) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    /* push_until(past) with buffer room -> immediate OK; pop_until(past)
+     * with an item buffered -> immediate OK (deadline gates only the PARK
+     * path). The park-path ETIMEDOUT is the second go below (empty chan). */
+    T_CHECK_EQ((cogo_result)(atomic_load(&wb_dl_r) / 100), COGO_OK);
+    T_CHECK_EQ((cogo_result)(atomic_load(&wb_dl_r) % 100), COGO_OK);
+    /* empty chan + expired deadline pop -> ETIMEDOUT immediately */
+    atomic_store(&g_flag, 0);
+    atomic_store(&wb_dl_r, -1);
+    T_REQUIRE(cogo_go(wb_until_pop_empty_task, &a) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_CHECK_EQ((cogo_result)atomic_load(&wb_dl_r), COGO_ETIMEDOUT);
+    T_REQUIRE(t_wait_idle());
+    T_REQUIRE_EQ(cogo_chan_close(ch), COGO_OK);   /* close-before-destroy */
+    T_REQUIRE_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
+static cogo_chan *wb_grant_ch;
+static atomic_int wb_grant_r;
+
+static cogo_result wb_grant_pusher(void *ctx)
+{
+    (void)ctx;
+    cogo_us dl = cogo_now_us() + 300 * 1000;   /* 300ms window */
+    long v = 42;
+    cogo_result r = cogo_chan_push_until(wb_grant_ch, &v, dl);
+    atomic_store(&wb_grant_r, (long)r);
+    atomic_store(&wb_grant_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_chan_until_granted)
+{
+    T_REQUIRE(t_ensure_started());
+    wb_grant_ch = cogo_chan_create("wb-u2", sizeof(long), 0,   /* rendezvous */
+                                   COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(wb_grant_ch != NULL);
+    atomic_store(&wb_grant_r, -1);
+    atomic_store(&wb_grant_done, 0);
+    T_REQUIRE(cogo_go(wb_grant_pusher, NULL) != (cogo_id)0);
+    cogo_sleep_us(20000);                      /* pusher parked */
+    long out = 0;
+    T_CHECK_EQ(cogo_chan_pop(wb_grant_ch, &out), COGO_OK);  /* grant beats dl */
+    T_CHECK_EQ(out, 42);
+    T_REQUIRE(t_wait_flag(&wb_grant_done));
+    T_CHECK_EQ((cogo_result)atomic_load(&wb_grant_r), COGO_OK);
+    T_REQUIRE(t_wait_idle());                  /* reaped before destroy */
+    T_REQUIRE_EQ(cogo_chan_close(wb_grant_ch), COGO_OK);
+    T_REQUIRE_EQ(cogo_chan_destroy(wb_grant_ch), COGO_OK);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* W-20: prime capacity ring wrap (7 slots) */
+T_TEST(wb_chan_prime_wrap)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_chan *ch = cogo_chan_create("wb-prime7", sizeof(long), 7,
+                                     COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    for (int cycle = 0; cycle < 3; cycle++) {
+        long base = cycle * 100;
+        long out = -99;
+        for (long i = 0; i < 7; i++) {
+            long v = base + i;
+            T_CHECK_EQ(cogo_chan_push(ch, &v), COGO_OK);
+        }
+        T_CHECK_EQ(cogo_chan_size(ch), (size_t)7);
+        T_CHECK_EQ(cogo_chan_try_push(ch, (long[]){-1}), COGO_EAGAIN);
+        for (long i = 0; i < 7; i++) {
+            out = -99;
+            T_CHECK_EQ(cogo_chan_pop(ch, &out), COGO_OK);
+            T_CHECK_EQ(out, base + i);         /* FIFO across the wrap */
+        }
+        T_CHECK_EQ(cogo_chan_size(ch), (size_t)0);
+        T_CHECK_EQ(cogo_chan_try_pop(ch, &out), COGO_EAGAIN);
+    }
+    T_REQUIRE_EQ(cogo_chan_close(ch), COGO_OK);
+    T_REQUIRE_EQ(cogo_chan_destroy(ch), COGO_OK);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* W-18: OS-thread pusher (symmetric to the existing os_popper case) */
+#define WB_OS_N 20
+static cogo_chan *wb_os_ch;
+static atomic_int wb_os_pushed;
+
+#if defined(_WIN32)
+static DWORD WINAPI wb_os_pusher(LPVOID arg)
+{
+    (void)arg;
+    for (long i = 1; i <= WB_OS_N; i++) {
+        if (cogo_chan_push(wb_os_ch, &i) == COGO_OK) atomic_fetch_add(&wb_os_pushed, 1);
+    }
+    return 0;
+}
+#else
+static void *wb_os_pusher(void *arg)
+{
+    (void)arg;
+    for (long i = 1; i <= WB_OS_N; i++) {
+        if (cogo_chan_push(wb_os_ch, &i) == COGO_OK) atomic_fetch_add(&wb_os_pushed, 1);
+    }
+    return NULL;
+}
+#endif
+
+static cogo_result wb_os_popper_task(void *ctx)
+{
+    (void)ctx;
+    long expect = 1;
+    while (expect <= WB_OS_N) {
+        long out = 0;
+        if (cogo_chan_pop(wb_os_ch, &out) == COGO_OK) {
+            if (out != expect) return COGO_ERROR;   /* order broken */
+            expect++;
+        }
+    }
+    atomic_store(&wb_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_chan_os_push)
+{
+    T_REQUIRE(t_ensure_started());
+    wb_os_ch = cogo_chan_create("wb-ospush", sizeof(long), 4,
+                                COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(wb_os_ch != NULL);
+    atomic_store(&wb_os_pushed, 0);
+    atomic_store(&wb_done, 0);
+#if defined(_WIN32)
+    HANDLE th = CreateThread(NULL, 0, wb_os_pusher, NULL, 0, NULL);
+    T_REQUIRE(th != NULL);
+#else
+    pthread_t th;
+    T_REQUIRE(pthread_create(&th, NULL, wb_os_pusher, NULL) == 0);
+#endif
+    T_REQUIRE(cogo_go(wb_os_popper_task, NULL) != (cogo_id)0);
+    int w = 0;
+    while (!atomic_load(&wb_done) && w++ < 10000) cogo_sleep_us(1000);
+    T_CHECK_EQ(atomic_load(&wb_done), 1);            /* all 20 in order */
+    T_CHECK_EQ(atomic_load(&wb_os_pushed), WB_OS_N);
+#if defined(_WIN32)
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+#else
+    pthread_join(th, NULL);
+#endif
+    T_REQUIRE(t_wait_idle());
+    T_REQUIRE_EQ(cogo_chan_close(wb_os_ch), COGO_OK);
+    T_REQUIRE_EQ(cogo_chan_destroy(wb_os_ch), COGO_OK);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* W-20b/W-21: spsc prime wrap + blocking read + size monotonic */
+T_TEST(wb_spsc_prime_wrap)
+{
+    cogo_spsc *q = cogo_spsc_create(7, sizeof(long));
+    T_REQUIRE(q != NULL);
+    T_CHECK_EQ(cogo_spsc_capacity(q), (size_t)8);  /* capacity rounds up to pow2 */
+    for (int cycle = 0; cycle < 3; cycle++) {
+        long base = cycle * 50;
+        for (long i = 0; i < 8; i++) {
+            long v = base + i;
+            T_CHECK_EQ(cogo_spsc_try_write(q, &v), 1);
+        }
+        T_CHECK_EQ(cogo_spsc_size(q), (size_t)8);
+        long v9 = -1;
+        T_CHECK_EQ(cogo_spsc_try_write(q, &v9), 0);  /* full */
+        for (long i = 0; i < 8; i++) {
+            long out = -99;
+            T_CHECK_EQ(cogo_spsc_try_read(q, &out), 1);
+            T_CHECK_EQ(out, base + i);
+        }
+        T_CHECK_EQ(cogo_spsc_size(q), (size_t)0);
+        long out;
+        T_CHECK_EQ(cogo_spsc_try_read(q, &out), 0);  /* empty */
+    }
+    T_REQUIRE_EQ(cogo_spsc_destroy(q), COGO_OK);
+}
+
+static cogo_spsc *wb_spq;
+static atomic_int wb_sp_parked;
+static atomic_long wb_sp_val;
+
+static cogo_result wb_sp_reader(void *ctx)
+{
+    (void)ctx;
+    long out = 0;
+    atomic_store(&wb_sp_parked, 1);
+    cogo_result r = cogo_spsc_read(wb_spq, &out);    /* parks until data */
+    if (r == COGO_OK) atomic_store(&wb_sp_val, out);
+    return r;
+}
+
+T_TEST(wb_spsc_blocking_read)
+{
+    T_REQUIRE(t_ensure_started());
+    wb_spq = cogo_spsc_create(4, sizeof(long));
+    T_REQUIRE(wb_spq != NULL);
+    atomic_store(&wb_sp_parked, 0);
+    atomic_store(&wb_sp_val, -1);
+    T_REQUIRE(cogo_go(wb_sp_reader, NULL) != (cogo_id)0);
+    cogo_sleep_us(20000);                    /* reader parked on empty */
+    T_CHECK_EQ(cogo_spsc_size(wb_spq), (size_t)0);
+    long v = 777;
+    T_CHECK_EQ(cogo_spsc_try_write(wb_spq, &v), 1);
+    cogo_spsc_notify(wb_spq);                  /* explicit wake contract (void ret) */
+    int w = 0;
+    while (atomic_load(&wb_sp_val) == -1 && w++ < 3000) cogo_sleep_us(1000);
+    T_CHECK_EQ(atomic_load(&wb_sp_val), 777);        /* woke with the value */
+    T_CHECK_EQ(cogo_spsc_size(wb_spq), (size_t)0);
+    T_REQUIRE(t_wait_idle());
+    T_REQUIRE_EQ(cogo_spsc_destroy(wb_spq), COGO_OK);
+}
+
 T_MAIN_BEGIN
 T_CASE(chan_properties)
 T_CASE(chan_buffered_try_roundtrip)
@@ -665,4 +921,10 @@ T_CASE(chan_deadline_push_cancel)
 T_CASE(chan_deadline_push_close)
 T_CASE(spsc_ring_roundtrip)
 T_CASE(spsc_notify_wakes_blocked_reader)
+    T_CASE(wb_chan_until_expired)
+    T_CASE(wb_chan_until_granted)
+    T_CASE(wb_chan_prime_wrap)
+    T_CASE(wb_chan_os_push)
+    T_CASE(wb_spsc_prime_wrap)
+    T_CASE(wb_spsc_blocking_read)
 T_MAIN_END
