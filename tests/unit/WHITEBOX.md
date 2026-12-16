@@ -601,10 +601,25 @@ glibc 未检出（直接段错误路径），故消息时有时无。非缺陷�
   注入、malloc 失败、OS 方向零星、close 清空语义下的竞态窗——
   设计内不达或竞态，RAW 记录。
 
-### 16.8 总账（第 3 轮终点）
+### 16.9 TSan timer exit=66（测试竞态，第 3 轮后修复）
 
-x86 六套 **155 cases / 2082 checks** 全绿（sched 29/537、chan 30/490、
-sync 31/277、timer 20/374、netio 24/231、boundary 21/173）。
+TSan timer 一轮 `cases=20 failed=0` 但进程 exit=66（TSan 检出
+data race）：`wb_timer_suspend_for_zero_yields` 的任务在 stage=2
+store 之后还有 `T_CHECK_EQ`——main 见 stage==2 即继续/收尾，任务协程
+里迟到的 testlib 断言与 main 并发写 testlib 的 case-name 全局
+（`cogo_t`）。**上轮 timer 15 连中 1 次 failed=1 的未复现偶发同根**。
+修复：任务函数最后一动作之后零 testlib 触碰（r 存 atomic，由 main
+在 `wb_wait_idle()`（改 T_REQUIRE）后断言）——TSan 三连跑 0
+warnings，timer checks 374→375。教训入 case 纪律：**协程任务函数
+不得在「完成标志」store 之后调用 testlib**。
+
+### 16.10 总账（第 3 轮终点 + race 修复）
+
+x86 六套 **155 cases / 2083 checks** 全绿（sched 29/537、chan 30/490、
+sync 31/277、timer 20/375、netio 24/231、boundary 21/173）；TSan timer
+race 修复后三连 0 warnings（§16.9）；板端 aarch64 155/2082 全绿
+（race 修复前的边界计数）。
 行覆盖 3199/3199=100%（gcov 实测、0 空洞）；分支两方向
 412/834=49.4%。过程揪出并修复库 bug 1 个（§15 stop-drain）、
-澄清契约 2 个（blob 惰性初始化、c_* double-free 消息）。
+测试竞态 1 个（§16.9）、澄清契约 2 个（blob 惰性初始化、
+c_* double-free 消息）。

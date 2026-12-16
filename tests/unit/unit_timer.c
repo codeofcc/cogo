@@ -567,15 +567,19 @@ T_TEST(wb_timer_reschedule_refusals)
 }
 
 /* suspend_for(0) degenerates to a yield */
-static atomic_int wbt_sf0_stage; /* 1=entered, 2=suspend_for returned */
+static atomic_int wbt_sf0_stage;  /* 1=entered, 2=suspend_for returned */
+static atomic_long wbt_sf0_r;
 
 static cogo_result wbt_sf0_task(void *ctx)
 {
     (void)ctx;
     atomic_store(&wbt_sf0_stage, 1);
     cogo_result r = cogo_suspend_for(0, NULL);
-    atomic_store(&wbt_sf0_stage, 2);
-    T_CHECK_EQ(r, COGO_OK);
+    atomic_store(&wbt_sf0_r, (long)r);
+    atomic_store(&wbt_sf0_stage, 2); /* last touch - no testlib calls after
+                                      * this: main resumes once stage==2 and
+                                      * a late T_CHECK here would race the
+                                      * case-name global (TSan timer #66) */
     return COGO_OK;
 }
 
@@ -590,7 +594,8 @@ T_TEST(wb_timer_suspend_for_zero_yields)
         if (++waited > 8000) break;
     }
     T_CHECK_EQ(atomic_load(&wbt_sf0_stage), 2);
-    wb_wait_idle();
+    T_REQUIRE(wb_wait_idle());      /* task fully retired before asserting */
+    T_CHECK_EQ((cogo_result)atomic_load(&wbt_sf0_r), COGO_OK);
 }
 
 /* private timer set lifecycle: arm, stop (joins thread, drains pending),
