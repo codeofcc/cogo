@@ -23,8 +23,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
-#include <unistd.h>
 #include <stdatomic.h>
+#if !defined(_WIN32)
+#include <unistd.h> /* alarm */
+#else
+/* Win32 watchdog: SetTimer + a console ctrl handler is overkill; the
+ * alarm() watchdog only exists to abort a hung run with rc=2, so on
+ * Windows a watchdog thread + _exit(2) gives the same guarantee. */
+#include <windows.h>
+static DWORD WINAPI wdt_thread(LPVOID p)
+{
+    (void)p;
+    Sleep(600UL * 1000); /* must match ALARM_SEC below */
+    fprintf(stderr, "WATCHDOG: timeout, aborting\n");
+    _exit(2);
+    return 0;
+}
+#define alarm(sec) do { \
+    HANDLE h_ = CreateThread(NULL, 0, wdt_thread, NULL, 0, NULL); \
+    (void)h_; \
+} while (0)
+#endif
 
 #include "cogo/cogo.h"
 #include "cogo/sync.h"
@@ -436,7 +455,11 @@ static int s5(int reps, int workers)
 
 int main(int argc, char **argv)
 {
-    signal(SIGALRM, on_alarm);
+#if !defined(_WIN32)
+    signal(SIGALRM, on_alarm);   /* watchdog: on_alarm aborts with rc=2 */
+#else
+    /* Windows: no SIGALRM; the watchdog thread _exit(2)s directly */
+#endif
     t_start = now_s();
     alarm(ALARM_SEC);
 
