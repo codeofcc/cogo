@@ -902,6 +902,66 @@ T_TEST(wb_spsc_blocking_read)
     T_REQUIRE_EQ(cogo_spsc_destroy(wb_spq), COGO_OK);
 }
 
+/* ================= 白盒补充用例（WHITEBOX.md W-26: chan_drain / ptr 族） ================= */
+
+/* drain contract (sync.h): buffered elems in order; partial drains leave
+ * the rest; count 0 when empty; stride < elem_size rejected; an
+ * unbuffered channel never has anything buffered. [ANY] - no parking. */
+T_TEST(wb_chan_drain_order_partial_stride)
+{
+    cogo_chan *ch = cogo_chan_create("wb-drain", sizeof(int), 8,
+                                     COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    int v[3] = {11, 22, 33};
+    int out[8];
+    for (int i = 0; i < 3; i++) {
+        T_CHECK_EQ(cogo_chan_push(ch, &v[i]), COGO_OK);
+    }
+    T_CHECK_EQ(cogo_chan_drain(ch, out, 8, sizeof(int)), 3);
+    T_CHECK(out[0] == 11 && out[1] == 22 && out[2] == 33); /* in order */
+
+    for (int i = 0; i < 3; i++) {
+        int w = 40 + i;
+        T_CHECK_EQ(cogo_chan_push(ch, &w), COGO_OK);
+    }
+    T_CHECK_EQ(cogo_chan_drain(ch, out, 2, sizeof(int)), 2);   /* partial */
+    T_CHECK_EQ(cogo_chan_drain(ch, out + 2, 8, sizeof(int)), 1);
+    T_CHECK_EQ(cogo_chan_drain(ch, out, 8, sizeof(int)), 0);   /* empty */
+    T_CHECK(cogo_chan_drain(ch, out, 8, 2) < 0); /* stride < elem_size */
+
+    /* unbuffered: capacity 0 -> nothing is ever buffered */
+    cogo_chan *u = cogo_chan_create("wb-drain0", sizeof(int), 0,
+                                    COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(u != NULL);
+    T_CHECK_EQ(cogo_chan_drain(u, out, 8, sizeof(int)), 0);
+    T_CHECK_EQ(cogo_chan_close(u), COGO_OK);  /* destroy requires closed */
+    T_CHECK_EQ(cogo_chan_destroy(u), COGO_OK);
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK);
+    T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
+/* ptr convenience family: "same semantics as cogo_chan_push/pop". */
+T_TEST(wb_chan_ptr_roundtrip_closed)
+{
+    cogo_chan *ch = cogo_chan_create("wb-ptr", sizeof(void *), 4,
+                                     COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    void *p = NULL;
+    T_CHECK_EQ(cogo_chan_push_ptr(ch, (void *)(intptr_t)0xABCD), COGO_OK);
+    T_CHECK_EQ(cogo_chan_pop_ptr(ch, &p), COGO_OK);
+    T_CHECK_EQ((intptr_t)p, (intptr_t)0xABCD);
+    T_CHECK_EQ(cogo_chan_try_pop_ptr(ch, &p), COGO_EAGAIN); /* empty */
+    T_CHECK_EQ(cogo_chan_push_ptr(ch, (void *)(intptr_t)0xBEEF), COGO_OK);
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK);
+    T_CHECK_EQ(cogo_chan_push_ptr(ch, NULL), COGO_ECLOSED); /* push to closed */
+    /* close drops buffered elements (sync.h: pop on a closed channel
+     * returns ECLOSED, "nothing written to out") */
+    T_CHECK_EQ(cogo_chan_pop_ptr(ch, &p), COGO_ECLOSED);
+    T_CHECK_EQ(cogo_chan_try_pop_ptr(ch, &p), COGO_ECLOSED); /* closed+empty */
+    T_CHECK_EQ(cogo_chan_pop_ptr(ch, &p), COGO_ECLOSED);
+    T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
 T_MAIN_BEGIN
 T_CASE(chan_properties)
 T_CASE(chan_buffered_try_roundtrip)
@@ -927,4 +987,6 @@ T_CASE(spsc_notify_wakes_blocked_reader)
     T_CASE(wb_chan_os_push)
     T_CASE(wb_spsc_prime_wrap)
     T_CASE(wb_spsc_blocking_read)
+    T_CASE(wb_chan_drain_order_partial_stride)
+    T_CASE(wb_chan_ptr_roundtrip_closed)
 T_MAIN_END

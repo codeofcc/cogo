@@ -16,6 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#if !defined(_WIN32)
+#include <signal.h>
+#endif
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -1631,6 +1635,65 @@ cogo_result cogo_shutdown(void)
     /* every scheduler is stopped and joined: no settle can run anymore;
      * each worker drained its TLS stack cache at exit */
     return COGO_OK;
+}
+
+/* ---- signal-driven shutdown ------------------------------------------ */
+
+#if !defined(_WIN32)
+static atomic_int g_sigshut_on;
+
+/* The watcher thread blocks on sigwait: the signal NEVER runs a handler,
+ * so cogo_shutdown() (which takes cogo_g_lock and joins workers) is called
+ * from a normal thread context - the async-signal-safe way to do this. */
+static void *sigshut_thread(void *arg)
+{
+    (void)arg;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);
+    int sig = 0;
+    if (sigwait(&set, &sig) != 0) {
+        return NULL;
+    }
+    cogo_shutdown();
+    return NULL;
+}
+#endif /* !_WIN32 */
+
+/* Turn SIGINT/SIGTERM into a cogo_shutdown() on the default scheduler
+ * (cogo.h contract). One watcher thread per process; re-calling is a
+ * no-op OK. */
+cogo_result cogo_install_signal_shutdown(void)
+{
+#if defined(_WIN32)
+    set_errf("install_signal_shutdown: not on Windows yet (v0.1)");
+    return COGO_EUNSUPPORTED;
+#else
+    if (atomic_load(&g_sigshut_on)) {
+        return COGO_OK;                /* idempotent: one watcher only */
+    }
+    /* block first so delivery lands on sigwait, not the default action */
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);
+    if (pthread_sigmask(SIG_BLOCK, &set, NULL) != 0) {
+        set_errf("install_signal_shutdown: pthread_sigmask failed");
+        return COGO_EPERM;
+    }
+    if (atomic_exchange(&g_sigshut_on, 1) == 1) {
+        return COGO_OK;                /* lost the race: watcher exists */
+    }
+    cogo_os_thread t;
+    if (cogo_os_thread_create(&t, sigshut_thread, NULL) != 0) {
+        atomic_store(&g_sigshut_on, 0);
+        set_errf("install_signal_shutdown: watcher thread failed");
+        return COGO_EPERM;
+    }
+    cogo_os_thread_detach(t);
+    return COGO_OK;
+#endif
 }
 
 void cogo_options_init(cogo_options *opt)

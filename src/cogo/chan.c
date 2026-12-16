@@ -857,7 +857,11 @@ COGO_EXPORT int cogo_chan_drain(cogo_chan *ch, void *out_elems, size_t max,
         return 0;                            /* nothing is ever buffered  */
     }
     if (elem_stride < ch->elem_size) {
-        return COGO_EINVAL;
+        /* Negative on purpose: the return value doubles as a drained
+         * count, so a positive errno (2) would be indistinguishable
+         * from "drained 2 elements" (sync.h: ">=0 or a negative
+         * cogo_result"). */
+        return -COGO_EINVAL;
     }
     size_t n = 0;
 

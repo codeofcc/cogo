@@ -401,3 +401,48 @@ static 函数的函数头注释（功能一句 + 关键约定，体内已有详�
   diff 审阅时发现并恢复。
 - 门：x86 六套 **115/1661 复绿**、zig windows-x64/android-arm64 built、
   check_headers PASSED。
+
+## 15. 按注释完善白盒用例——全函数覆盖闭环（2026-12-16）
+
+用户令：「根据所有函数的注释，完善白盒子测试用例，需要包含所有函数」。
+
+- **盘点**：161 个导出（162 减 1 个 __attribute__ 正则误报）逐一 grep
+  六套件源码，缺口 24 个：chan_drain + ptr 三件套、cond_wait_for/until、
+  default_scheduler、fd_set_deadline、install_signal_shutdown、
+  mutex_lock_until、net accept/connect/recv/send/recvmsg/sendmsg/
+  epoll_wait、netio get_hooks/hook_active/reactor_count、pacer_rebase/
+  tick、suspend_until、timer_at。
+- **新增 17 个 case**（sync 4 / timer 3 / chan 2 / netio 8），断言全部
+  来自头文件契约：lock_until 超时未获得+竞速授予、OS 线程 EUNSUPPORTED；
+  suspend_until 超时/唤醒（wakeup_now 返 1）；timer_at 绝对时间+过去时间
+  即发+坏参 {0,0}+last_error；pacer tick 间距=interval+落后上报不补发+
+  rebase 清账；drain 保序/部分/空/unbuffered/stride<elem；ptr 族
+  roundtrip/closed；net_accept 回环（accepted fd 到手即注册+非阻塞）；
+  net_connect 停 EINPROGRESS+SO_ERROR+发数据；recvmsg/sendmsg 双 iov；
+  epoll_wait 协程 park 在 epfd（epoll-in-epoll）+OS 直通；fd_set_deadline
+  挂/摘/EINVAL；install_signal_shutdown 幂等；default_scheduler 非 NULL
+  稳定+提交即跑；hooks 内省（NONE 全 NULL、hook_active NULL/bogus=0、
+  reactor_count=1）。
+- **期间揪出并修掉 4 个实现问题**（先写用例就炸，符合白盒方法预期）：
+  1. `cogo_chan_drain` stride 错误路径返回正 EINVAL(2)——与 "返回 drained
+     count" 语义冲突（2 分不清是错误还是排空 2 个）；改返 -COGO_EINVAL。
+  2. `cogo_install_signal_shutdown` **只有声明没有实现**（链接期暴露，
+     WHITEBOX §11 曾标 ❌ 无调用点）；按 cogo.h 契约补最小实现：sigwait
+     专用 watcher 线程（信号永不进 handler，cogo_shutdown 拿 g_lock+join
+     不能在信号上下文跑——sigwait 是 async-signal-safe 正解），幂等，
+     Windows v0.1 返 EUNSUPPORTED。连带 internal.h/os.h 的
+     _POSIX_C_SOURCE 199309→199506（sigwait 族）。
+  3. sync.h cond_wait_for/until **注释撒谎**：描述了 OK/ETIMEDOUT/ECANCELED
+     语义，实现是 EUNSUPPORTED stub（"timer module pending"）；注释改为
+     stub 真相，用例锁定 stub 行为（将来接线会响亮翻转）。
+  4. 用例笔误两次自查修掉：chan ptr close 语义（close 丢 buffered，
+     pop 一律 ECLOSED——sync.h 本就如此写）、epoll task 误传 g_sv[0]
+     （EINVAL -1，现场 errno=22 定位）。
+- **总账**：x86 六套 **132 cases / 2235 checks**（sched 25/497、
+  chan 26/453、sync 25/243、timer 15/341、netio 21/204、boundary
+  20/99）；板端同数全绿；zig windows-x64/android-arm64 built；
+  check_headers PASSED。161/161 导出全部有断言；static 函数经由导出
+  传递覆盖（24 个缺口函数带出 27 个仅此可达的 internal：ring_*、
+  cw_pop、rw_generic、msg_generic、raw/orig accept/connect、
+  mux_handoff_locked、pacer_commit、timer_add、lazy_init_locked、
+  name_matches 等）。

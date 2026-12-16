@@ -856,6 +856,149 @@ T_TEST(wb_rwmutex_chain)
     T_REQUIRE(t_wait_idle());
 }
 
+/* ================= 白盒补充用例（WHITEBOX.md W-26: lock_until / cond stubs / suspend_until） ================= */
+
+/* lock_until contract (sync.h): ETIMEDOUT leaves the mutex NOT acquired;
+ * a grant that races the deadline resolves to COGO_OK; OS-thread calls
+ * are COGO_EUNSUPPORTED (no deadline park on the OS path). */
+static cogo_mutex wblu_mu;
+static atomic_int  wblu_held;
+static atomic_long wblu_r1, wblu_r2;
+static atomic_int  wblu_done;
+
+static cogo_result wblu_holder(void *ctx)
+{
+    (void)ctx;
+    cogo_result r = cogo_mutex_lock(&wblu_mu);
+    atomic_store(&wblu_held, r == COGO_OK ? 1 : -1);
+    cogo_sleep_us(120 * 1000);
+    atomic_store(&wblu_held, 2); /* released */
+    cogo_mutex_unlock(&wblu_mu);
+    return COGO_OK;
+}
+
+static cogo_result wblu_contender(void *ctx)
+{
+    (void)ctx;
+    /* deadline short of the holder's release */
+    atomic_store(&wblu_r1, (long)cogo_mutex_lock_until(&wblu_mu,
+                                                      cogo_now_us() + 40 * 1000));
+    /* generous deadline: grant lands once the holder releases */
+    cogo_result r = cogo_mutex_lock_until(&wblu_mu, cogo_now_us() + 5000 * 1000);
+    atomic_store(&wblu_r2, (long)r);
+    if (r == COGO_OK) {
+        cogo_mutex_unlock(&wblu_mu);
+    }
+    atomic_store(&wblu_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_mutex_lock_until)
+{
+    T_REQUIRE_EQ(cogo_mutex_init(&wblu_mu), COGO_OK);
+    /* OS-thread contract (run before any coroutine muddies the state) */
+    T_CHECK_EQ(cogo_mutex_lock_until(&wblu_mu, cogo_now_us() + 1000),
+               COGO_EUNSUPPORTED);
+    T_CHECK_EQ(cogo_mutex_lock_until(NULL, cogo_now_us() + 1000), COGO_EINVAL);
+
+    atomic_store(&wblu_held, 0);
+    atomic_store(&wblu_r1, 0);
+    atomic_store(&wblu_r2, 0);
+    atomic_store(&wblu_done, 0);
+    T_REQUIRE(cogo_go(wblu_holder, NULL) != (cogo_id)0);
+    int w = 0;
+    while (atomic_load(&wblu_held) != 1 && w++ < 2000) cogo_sleep_us(1000);
+    T_REQUIRE_EQ(atomic_load(&wblu_held), 1); /* holder owns the mutex */
+
+    T_REQUIRE(cogo_go(wblu_contender, NULL) != (cogo_id)0);
+    w = 0;
+    while (!atomic_load(&wblu_done) && w++ < 8000) cogo_sleep_us(1000);
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ((cogo_result)atomic_load(&wblu_r1), COGO_ETIMEDOUT);
+    T_CHECK_EQ((cogo_result)atomic_load(&wblu_r2), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_is_locked(&wblu_mu), 0); /* contender unlocked */
+    T_REQUIRE_EQ(cogo_mutex_destroy(&wblu_mu), COGO_OK);
+}
+
+/* Predicate-form cond waits are v0.1 stubs (sync.h comment). Locked here so
+ * wiring the real implementation flips this loudly instead of silently. */
+static int wbstub_pred(void *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
+T_TEST(wb_cond_wait_pred_stubs)
+{
+    cogo_mutex m;
+    cogo_cond cv;
+    T_REQUIRE_EQ(cogo_mutex_init(&m), COGO_OK);
+    T_REQUIRE_EQ(cogo_cond_init(&cv), COGO_OK);
+    T_CHECK_EQ(cogo_cond_wait_for(&cv, &m, wbstub_pred, NULL),
+               COGO_EUNSUPPORTED);
+    T_CHECK_EQ(cogo_cond_wait_until(&cv, &m, cogo_now_us() + 1000,
+                                    wbstub_pred, NULL),
+               COGO_EUNSUPPORTED);
+    T_CHECK_EQ(cogo_cond_destroy(&cv), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_destroy(&m), COGO_OK);
+}
+
+/* suspend_until (cogo.h): ETIMEDOUT when the deadline arrives with no
+ * wakeup; woken path returns COGO_OK. */
+static atomic_long wbsu_r;
+static atomic_int  wbsu_done;
+
+static cogo_result wbsu_timeout_task(void *ctx)
+{
+    (void)ctx;
+    atomic_store(&wbsu_r, (long)cogo_suspend_until(cogo_now_us() + 60 * 1000,
+                                                   NULL));
+    atomic_store(&wbsu_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_suspend_until_timeout)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&wbsu_r, 0);
+    atomic_store(&wbsu_done, 0);
+    T_REQUIRE(cogo_go(wbsu_timeout_task, NULL) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&wbsu_done));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ((cogo_result)atomic_load(&wbsu_r), COGO_ETIMEDOUT);
+}
+
+/* woken path: another thread's cogo_wakeup_now(token) resumes the parked
+ * coroutine and reports 1 ("this call resumed you"). */
+static cogo_suspend_token wbsu_tok;
+static atomic_int         wbsu_tok_set;
+
+static cogo_result wbsu_wake_task(void *ctx)
+{
+    (void)ctx;
+    cogo_suspend_token tok = cogo_self_token();
+    wbsu_tok = tok; /* token read after the atomic publish below */
+    atomic_store(&wbsu_tok_set, 1);
+    atomic_store(&wbsu_r, (long)cogo_suspend_until(COGO_NO_DEADLINE, NULL));
+    atomic_store(&wbsu_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_suspend_until_woken)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&wbsu_r, 0);
+    atomic_store(&wbsu_done, 0);
+    atomic_store(&wbsu_tok_set, 0);
+    T_REQUIRE(cogo_go(wbsu_wake_task, NULL) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&wbsu_tok_set)); /* token published, task parked */
+    cogo_sleep_us(10000);                  /* let it actually park */
+    T_CHECK_EQ(cogo_wakeup_now(wbsu_tok), 1);
+    T_REQUIRE(t_wait_flag(&wbsu_done));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ((cogo_result)atomic_load(&wbsu_r), COGO_OK);
+}
+
 T_MAIN_BEGIN
 T_CASE(mutex_lock_unlock_try)
 T_CASE(mutex_exclusion_across_coroutines)
@@ -878,4 +1021,8 @@ T_CASE(sync_cond_notify_one_fifo_tail)
     T_CASE(wb_wg_go_with)
     T_CASE(wb_once_race_8)
     T_CASE(wb_rwmutex_chain)
+    T_CASE(wb_mutex_lock_until)
+    T_CASE(wb_cond_wait_pred_stubs)
+    T_CASE(wb_suspend_until_timeout)
+    T_CASE(wb_suspend_until_woken)
 T_MAIN_END

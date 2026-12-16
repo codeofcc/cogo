@@ -12,6 +12,7 @@
 #include "test.h"
 #include "cogo/cogo.h"
 #include "cogo/netio.h"
+#include "cogo/timer.h" /* fd_set_deadline / deadline_new (declared here) */
 
 #include <stdatomic.h>
 #include <string.h>
@@ -545,6 +546,448 @@ T_TEST(wb_udp_poll_readable)
     T_REQUIRE(t_wait_idle());
 }
 
+/* ================= 白盒补充用例（WHITEBOX.md W-27: accept/connect/msg/epoll/introspection） ================= */
+
+/* loopback TCP listener helper (blocking; raw libc calls - NONE mode has
+ * no hooks installed, so these are the originals) */
+static int wb_tcp_listen(int *out_fd, int *out_port)
+{
+#if defined(_WIN32)
+    t_wsa_init();
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return -1;
+#else
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+#endif
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+#if defined(_WIN32)
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 8) != 0) {
+        closesocket(s);
+        return -1;
+    }
+    int al = (int)sizeof(a);
+    if (getsockname(s, (struct sockaddr *)&a, &al) != 0) { closesocket(s); return -1; }
+    *out_fd = (int)(intptr_t)s;
+#else
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 8) != 0) {
+        close(s);
+        return -1;
+    }
+    socklen_t al = sizeof(a);
+    if (getsockname(s, (struct sockaddr *)&a, &al) != 0) { close(s); return -1; }
+    *out_fd = s;
+#endif
+    *out_port = ntohs(a.sin_port);
+    return 0;
+}
+
+/* net_accept contract (netio.h): parks on the listen fd; the accepted fd
+ * is returned ALREADY registered and non-blocking. */
+static int wb_lfd;            /* shared listener for the accept/connect cases */
+static int wb_conn_port;      /* loopback port for the connect case */
+static atomic_int wb_acc_cfd;
+static atomic_int wb_acc_flag;
+static atomic_long wb_n;      /* task -> main result slot (bytes/rc) */
+static atomic_int  wb_flag;   /* task -> main done flag */
+
+static cogo_result wb_accept_task(void *ctx)
+{
+    (void)ctx;
+    struct sockaddr_in sa;
+    socklen_t slen = sizeof(sa);
+    int cfd = cogo_net_accept(wb_lfd, (struct sockaddr *)&sa, &slen);
+    atomic_store(&wb_acc_cfd, cfd);
+    atomic_store(&wb_acc_flag, 1);
+    return COGO_OK;
+}
+
+/* recv/send helpers over the accepted fd (results in wb_n/wb_flag) */
+static cogo_result wb_recv_task(void *ctx)
+{
+    (void)ctx;
+    char buf[8];
+    ssize_t n = cogo_net_recv((int)atomic_load(&wb_acc_cfd), buf, sizeof(buf), 0);
+    atomic_store(&wb_n, (long)n);
+    atomic_store(&wb_flag, 1);
+    return COGO_OK;
+}
+
+static cogo_result wb_send_task(void *ctx)
+{
+    (void)ctx;
+    ssize_t n = cogo_net_send((int)atomic_load(&wb_acc_cfd), "ok", 2, 0);
+    atomic_store(&wb_n, (long)n);
+    atomic_store(&wb_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_net_accept_registered_nonblocking)
+{
+    T_REQUIRE(t_ensure_started());
+    int lport = 0;
+    T_REQUIRE(wb_tcp_listen(&wb_lfd, &lport) == 0);
+    T_REQUIRE_EQ(cogo_fd_register(wb_lfd), COGO_OK);
+    T_REQUIRE_EQ(cogo_fd_set_nonblocking(wb_lfd, 1), COGO_OK);
+
+    atomic_store(&wb_acc_cfd, -1);
+    atomic_store(&wb_acc_flag, 0);
+    T_REQUIRE(cogo_go(wb_accept_task, NULL) != (cogo_id)0);
+    cogo_sleep_us(50000); /* accept parked on the listener */
+
+    /* raw blocking connect from main - loopback completes immediately */
+#if defined(_WIN32)
+    t_wsa_init();
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int c_is_socket = 1;
+#else
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    int c_is_socket = (c >= 0);
+#endif
+    T_REQUIRE(c_is_socket);
+    struct sockaddr_in da;
+    memset(&da, 0, sizeof(da));
+    da.sin_family = AF_INET;
+    da.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    da.sin_port = htons((uint16_t)lport);
+#if defined(_WIN32)
+    T_REQUIRE(connect(c, (struct sockaddr *)&da, sizeof(da)) == 0);
+#else
+    T_REQUIRE(connect(c, (struct sockaddr *)&da, sizeof(da)) == 0);
+#endif
+
+    T_REQUIRE(t_wait_flag(&wb_acc_flag));
+    T_REQUIRE(t_wait_idle());
+    int cfd = (int)atomic_load(&wb_acc_cfd);
+    T_CHECK(cfd >= 0);
+    if (cfd >= 0) {
+        /* contract: accepted fd arrives registered + non-blocking */
+        T_CHECK_EQ(cogo_fd_is_nonblocking(cfd), 1);
+
+        /* data path over the accepted fd via the coroutine API */
+        const char *msg = "hi";
+#if defined(_WIN32)
+        T_CHECK(send(c, msg, 2, 0) == 2);
+#else
+        T_CHECK(send(c, msg, 2, 0) == 2);
+#endif
+        atomic_store(&wb_n, 0);
+        atomic_store(&wb_flag, 0);
+        T_REQUIRE(cogo_go(wb_recv_task, NULL) != (cogo_id)0);
+        T_REQUIRE(t_wait_flag(&wb_flag));
+        T_CHECK_EQ(atomic_load(&wb_n), 2); /* recv got "hi" */
+
+        atomic_store(&wb_flag, 0);
+        T_REQUIRE(cogo_go(wb_send_task, NULL) != (cogo_id)0);
+        char rb[2];
+        int rr = 0;
+#if defined(_WIN32)
+        while ((rr = recv(c, rb, 2, 0)) < 0) {}
+#else
+        while ((rr = (int)recv(c, rb, 2, 0)) < 0) {}
+#endif
+        T_CHECK_EQ(rr, 2);
+        T_CHECK(rb[0] == 'o' && rb[1] == 'k'); /* send pushed "ok" */
+        T_REQUIRE(t_wait_flag(&wb_flag));
+        T_REQUIRE(t_wait_idle());
+
+        T_CHECK_EQ(cogo_fd_unregister(cfd), COGO_OK);
+        T_CHECK_EQ(cogo_fd_on_close(cfd), COGO_OK);
+        x_close(cfd);
+    }
+#if defined(_WIN32)
+    closesocket(c);
+#else
+    close(c);
+#endif
+    T_CHECK_EQ(cogo_fd_unregister(wb_lfd), COGO_OK);
+    T_CHECK_EQ(cogo_fd_on_close(wb_lfd), COGO_OK);
+    x_close(wb_lfd);
+}
+
+/* net_connect contract (netio.h): forces non-blocking, parks during
+ * EINPROGRESS, checks SO_ERROR; on success the peer can accept. */
+static atomic_int wb_conn_rc, wb_conn_flag;
+static atomic_int wb_conn_sfd;
+
+static cogo_result wb_connect_task(void *ctx)
+{
+    (void)ctx;
+    int s = (int)(intptr_t)socket(AF_INET, SOCK_STREAM, 0);
+    atomic_store(&wb_conn_sfd, s);
+    if (s < 0) {
+        atomic_store(&wb_conn_rc, -1000);
+        atomic_store(&wb_conn_flag, 1);
+        return COGO_OK;
+    }
+    cogo_fd_register(s);
+    cogo_fd_set_nonblocking(s, 1);
+    struct sockaddr_in da;
+    memset(&da, 0, sizeof(da));
+    da.sin_family = AF_INET;
+    da.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    da.sin_port = htons((uint16_t)wb_conn_port);
+    int rc = cogo_net_connect(s, (struct sockaddr *)&da, sizeof(da));
+    atomic_store(&wb_conn_rc, rc);
+    if (rc == 0) {
+        atomic_store(&wb_n, (long)cogo_net_send(s, "ab", 2, 0));
+    }
+    atomic_store(&wb_conn_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_net_connect_establishes)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE(wb_tcp_listen(&wb_lfd, &wb_conn_port) == 0);
+    atomic_store(&wb_conn_rc, 0);
+    atomic_store(&wb_conn_flag, 0);
+    atomic_store(&wb_conn_sfd, -1);
+    atomic_store(&wb_n, 0);
+    T_REQUIRE(cogo_go(wb_connect_task, NULL) != (cogo_id)0);
+    cogo_sleep_us(50000); /* connect in EINPROGRESS / parked */
+
+#if defined(_WIN32)
+    SOCKET peer = accept((SOCKET)(intptr_t)wb_lfd, NULL, NULL);
+    T_CHECK(peer != INVALID_SOCKET);
+#else
+    int peer = (int)accept(wb_lfd, NULL, NULL);
+    T_CHECK(peer >= 0);
+#endif
+    T_REQUIRE(t_wait_flag(&wb_conn_flag));
+    T_CHECK_EQ(atomic_load(&wb_conn_rc), 0);      /* SO_ERROR clean */
+    T_CHECK_EQ(atomic_load(&wb_n), 2);            /* send wrote 2 */
+    char rb[2];
+    memset(rb, 0, sizeof(rb));
+#if defined(_WIN32)
+    int rn = (int)recv(peer, rb, 2, 0);
+    closesocket(peer);
+    closesocket((SOCKET)(intptr_t)wb_lfd);
+#else
+    int rn = (int)recv(peer, rb, 2, 0);
+    close(peer);
+    close(wb_lfd);
+#endif
+    T_CHECK_EQ(rn, 2);
+    T_CHECK(rb[0] == 'a' && rb[1] == 'b');
+    int s = (int)atomic_load(&wb_conn_sfd);
+    if (s >= 0) {
+        cogo_fd_unregister(s);
+        cogo_fd_on_close(s);
+        x_close(s);
+    }
+    cogo_fd_unregister(wb_lfd);
+    cogo_fd_on_close(wb_lfd);
+    T_REQUIRE(t_wait_idle());
+}
+
+/* recvmsg/sendmsg: scatter/gather over the same reactor loop (POSIX:
+ * msghdr shape; covered per-family on POSIX only). */
+#if !defined(_WIN32)
+static atomic_long wb_msg_n1, wb_msg_n2;
+static atomic_int  wb_msg_flag;
+
+static cogo_result wb_msg_task(void *ctx)
+{
+    (void)ctx;
+    struct msghdr mh;
+    struct iovec iov[2];
+    char b1[2], b2[3];
+    memset(&mh, 0, sizeof(mh));
+    iov[0].iov_base = b1;
+    iov[0].iov_len = 2;
+    iov[1].iov_base = b2;
+    iov[1].iov_len = 3;
+    mh.msg_iov = iov;
+    mh.msg_iovlen = 2;
+    ssize_t n = cogo_net_recvmsg(g_sv[0], &mh, 0);
+    atomic_store(&wb_msg_n1, (long)n);
+    atomic_store(&wb_msg_flag, (n == 5 && b1[0] == 'h' && b2[2] == 'o') ? 2 : 1);
+
+    char s1[] = "ab", s2[] = "cd";
+    iov[0].iov_base = s1;
+    iov[0].iov_len = 2;
+    iov[1].iov_base = s2;
+    iov[1].iov_len = 2;
+    mh.msg_iov = iov;
+    mh.msg_iovlen = 2;
+    n = cogo_net_sendmsg(g_sv[0], &mh, 0);
+    atomic_store(&wb_msg_n2, (long)n);
+    atomic_store(&wb_msg_flag, 3);
+    return COGO_OK;
+}
+
+T_TEST(wb_net_recvmsg_sendmsg_iovec)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE(t_managed_pair(g_sv));
+    atomic_store(&wb_msg_n1, -1);
+    atomic_store(&wb_msg_n2, -1);
+    atomic_store(&wb_msg_flag, 0);
+    T_REQUIRE(write(g_sv[1], "hello", 5) == 5); /* data ready */
+    T_REQUIRE(cogo_go(wb_msg_task, NULL) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&wb_msg_flag));
+    T_CHECK_EQ(atomic_load(&wb_msg_n1), 5);   /* both iovs filled */
+    char rb[4];
+    T_CHECK_EQ((int)read(g_sv[1], rb, 4), 4);
+    T_CHECK(rb[0] == 'a' && rb[3] == 'd');    /* sendmsg sent both iovs */
+    T_CHECK_EQ(atomic_load(&wb_msg_n2), 4);
+    T_CHECK_EQ(cogo_fd_on_close(g_sv[0]), COGO_OK);
+    T_CHECK_EQ(cogo_fd_on_close(g_sv[1]), COGO_OK);
+    x_close(g_sv[0]);
+    x_close(g_sv[1]);
+    T_REQUIRE(t_wait_idle());
+}
+#endif /* !_WIN32 */
+
+/* epoll_wait (netio.h): coroutine path parks on the epfd itself
+ * ("epoll-in-epoll is legal"); OS-thread path is a plain passthrough. */
+#if !defined(_WIN32)
+#include <sys/epoll.h>
+#include <errno.h>
+#include <stdio.h>
+
+static atomic_int wb_ep_n, wb_ep_fd, wb_ep_ev, wb_ep_flag;
+static int wb_epfd; /* the case sets this before going the task */
+
+static cogo_result wb_epoll_task(void *ctx)
+{
+    (void)ctx;
+    struct epoll_event evs[8];
+    memset(evs, 0, sizeof(evs));
+    int n = cogo_net_epoll_wait(wb_epfd, evs, 8, 2000);
+    atomic_store(&wb_ep_n, n);
+    if (n == 1) {
+        atomic_store(&wb_ep_fd, evs[0].data.fd);
+        atomic_store(&wb_ep_ev, (int)evs[0].events);
+    }
+    atomic_store(&wb_ep_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_net_epoll_wait_coroutine_and_os)
+{
+    T_REQUIRE(t_ensure_started());
+    int epfd = epoll_create1(0);
+    T_REQUIRE(epfd >= 0);
+    T_REQUIRE(t_managed_pair(g_sv));
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.fd = g_sv[0];
+    T_REQUIRE(epoll_ctl(epfd, EPOLL_CTL_ADD, g_sv[0], &ev) == 0);
+    /* the coroutine parks on the epfd via fd_wait -> must be registered */
+    wb_epfd = epfd;
+    T_REQUIRE_EQ(cogo_fd_register(epfd), COGO_OK);
+    T_REQUIRE_EQ(cogo_fd_set_nonblocking(epfd, 1), COGO_OK);
+    T_REQUIRE(write(g_sv[1], "x", 1) == 1); /* event already pending */
+
+    atomic_store(&wb_ep_n, -1);
+    atomic_store(&wb_ep_fd, -1);
+    atomic_store(&wb_ep_ev, 0);
+    atomic_store(&wb_ep_flag, 0);
+    T_REQUIRE(cogo_go(wb_epoll_task, NULL) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&wb_ep_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(atomic_load(&wb_ep_n), 1);
+    T_CHECK_EQ(atomic_load(&wb_ep_fd), g_sv[0]);
+    T_CHECK((atomic_load(&wb_ep_ev) & (int)EPOLLIN) != 0);
+
+    /* OS-thread path: passthrough epoll_pwait (empty set, timeout 0) */
+    int epfd2 = epoll_create1(0);
+    T_REQUIRE(epfd2 >= 0);
+    struct epoll_event evs2[2];
+    T_CHECK_EQ(cogo_net_epoll_wait(epfd2, evs2, 2, 0), 0);
+    close(epfd2);
+
+    cogo_fd_unregister(epfd);
+    cogo_fd_on_close(epfd);
+    close(epfd);
+    cogo_fd_on_close(g_sv[0]);
+    cogo_fd_on_close(g_sv[1]);
+    x_close(g_sv[0]);
+    x_close(g_sv[1]);
+    T_REQUIRE(t_wait_idle());
+}
+#endif /* !_WIN32 */
+
+/* fd_set_deadline (timer.h): attach/detach by fd; bad fd -> EINVAL;
+ * >= table max -> EINVAL. */
+T_TEST(wb_fd_set_deadline_attach_detach)
+{
+    cogo_deadline *dl = cogo_deadline_new(cogo_now_us() + 1000 * 1000);
+    T_REQUIRE(dl != NULL);
+    T_CHECK_EQ(cogo_fd_set_deadline(1234, dl), COGO_OK);
+    T_CHECK_EQ(cogo_fd_set_deadline(1234, NULL), COGO_OK); /* detach */
+    T_CHECK_EQ(cogo_fd_set_deadline(-1, NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_fd_set_deadline(5000, dl), COGO_EINVAL); /* > table max */
+    T_CHECK_EQ(cogo_deadline_free(dl), COGO_OK);
+}
+
+/* install_signal_shutdown (cogo.h): off unless called; safe to re-call. */
+T_TEST(wb_install_signal_shutdown_idempotent)
+{
+    T_CHECK_EQ(cogo_install_signal_shutdown(), COGO_OK);
+    T_CHECK_EQ(cogo_install_signal_shutdown(), COGO_OK);
+}
+
+/* default_scheduler (cogo.h): always non-NULL, stable, and submissions
+ * run. */
+static atomic_int wb_ds_flag;
+
+static cogo_result wb_ds_task(void *ctx)
+{
+    (void)ctx;
+    atomic_store(&wb_ds_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_default_scheduler_nonnull_runs)
+{
+    cogo_scheduler *s = cogo_default_scheduler();
+    T_CHECK(s != NULL);
+    T_CHECK(s == cogo_default_scheduler()); /* stable pointer */
+    atomic_store(&wb_ds_flag, 0);
+    T_CHECK(cogo_go(wb_ds_task, NULL) != (cogo_id)0);
+    T_REQUIRE(t_wait_flag(&wb_ds_flag));
+    T_REQUIRE(t_wait_idle());
+}
+
+/* introspection (netio.h): get_hooks fills the struct (EINVAL on NULL);
+ * hook_active is 0 for NULL/unknown/uninstalled; reactor_count reflects
+ * the running reactor (forced up by an fd_wait first). */
+T_TEST(wb_netio_introspection)
+{
+    T_REQUIRE(t_ensure_started());
+    /* force the reactor up so the count reflects the running state */
+    int sv[2];
+    T_REQUIRE(t_managed_pair(sv));
+    T_CHECK_EQ(cogo_fd_wait_writable(sv[0], cogo_now_us() + 500 * 1000),
+               COGO_OK);
+    T_CHECK_EQ(cogo_netio_reactor_count(), 1);
+
+    T_CHECK_EQ(cogo_netio_install(COGO_HOOK_NONE), COGO_OK);
+    cogo_libc_hooks h;
+    memset(&h, 0, sizeof(h));
+    T_CHECK_EQ(cogo_netio_get_hooks(&h), COGO_OK);
+    T_CHECK_EQ(cogo_netio_get_hooks(NULL), COGO_EINVAL);
+#if !defined(_WIN32)
+    T_CHECK(h.read == NULL && h.write == NULL); /* NONE hooks nothing */
+#endif
+    T_CHECK_EQ(cogo_netio_hook_active("recv"), 0); /* nothing hooked */
+    T_CHECK_EQ(cogo_netio_hook_active(NULL), 0);
+    T_CHECK_EQ(cogo_netio_hook_active("bogus"), 0);
+    T_CHECK_EQ(cogo_netio_uninstall(), COGO_OK);
+    T_CHECK_EQ(cogo_fd_on_close(sv[0]), COGO_OK);
+    T_CHECK_EQ(cogo_fd_on_close(sv[1]), COGO_OK);
+    x_close(sv[0]);
+    x_close(sv[1]);
+}
+
 T_MAIN_BEGIN
 T_CASE(netio_fd_state_helpers)
 T_CASE(netio_register_unregister_roundtrip)
@@ -561,4 +1004,14 @@ T_CASE(netio_read_write_full)
 T_CASE(netio_install_none_and_describe)
     T_CASE(wb_udp_sendto_recvfrom)
     T_CASE(wb_udp_poll_readable)
+    T_CASE(wb_net_accept_registered_nonblocking)
+    T_CASE(wb_net_connect_establishes)
+#if !defined(_WIN32)
+    T_CASE(wb_net_recvmsg_sendmsg_iovec)
+    T_CASE(wb_net_epoll_wait_coroutine_and_os)
+#endif
+    T_CASE(wb_fd_set_deadline_attach_detach)
+    T_CASE(wb_install_signal_shutdown_idempotent)
+    T_CASE(wb_default_scheduler_nonnull_runs)
+    T_CASE(wb_netio_introspection)
 T_MAIN_END

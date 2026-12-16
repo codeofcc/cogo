@@ -242,6 +242,16 @@ T_TEST(timer_null_args_rejected)
 
 extern int cogo_wakeup_now(cogo_suspend_token token); /* scheduler.c 定义，cogo.h 漏声明 */
 static atomic_int wb_parked;
+/* local flag waiter (netio's t_wait_flag shape, kept suite-local) */
+static int wb_wait_flag(atomic_int *flag)
+{
+    int waited = 0;
+    while (!atomic_load(flag)) {
+        cogo_sleep_us(1000);
+        if (++waited > 8000) return 0;
+    }
+    return 1;
+}
 static int wb_wait_idle(void)
 {
     int waited = 0;
@@ -378,6 +388,129 @@ T_TEST(wb_timer_alone_thread_toggle)
     T_REQUIRE(wb_wait_idle());
 }
 
+/* ================= 白盒补充用例（WHITEBOX.md W-26: timer_at / pacer tick+slip+rebase） ================= */
+
+static atomic_long wbat_fired_abs, wbat_fired_past;
+
+static cogo_result wbat_cb(void *ctx)
+{
+    atomic_fetch_add((atomic_long *)ctx, 1);
+    return COGO_OK;
+}
+
+/* timer_at contract (timer.h): ABSOLUTE time; a time in the past fires as
+ * soon as possible - not skipped, not an error. */
+T_TEST(wb_timer_at_absolute_and_past)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_timer_set *ts = cogo_default_timer();
+    T_REQUIRE(ts != NULL);
+    atomic_store(&wbat_fired_abs, 0);
+    atomic_store(&wbat_fired_past, 0);
+
+    cogo_timer_id id1 = cogo_timer_at(ts, cogo_now_us() + 40 * 1000,
+                                      wbat_cb, &wbat_fired_abs);
+    T_REQUIRE(!t_id_is_zero(id1));
+    /* past deadline: legal, fires on the next dispatch pass */
+    cogo_timer_id id2 = cogo_timer_at(ts, cogo_now_us() - 1000,
+                                      wbat_cb, &wbat_fired_past);
+    T_REQUIRE(!t_id_is_zero(id2));
+
+    int w = 0;
+    while ((atomic_load(&wbat_fired_abs) < 1 ||
+            atomic_load(&wbat_fired_past) < 1) &&
+           w++ < 2000) {
+        cogo_sleep_us(1000);
+    }
+    T_CHECK_EQ(atomic_load(&wbat_fired_abs), 1);
+    T_CHECK(atomic_load(&wbat_fired_past) >= 1); /* not skipped */
+}
+
+/* failure contract: {0,0} id + a message in cogo_last_error(). */
+T_TEST(wb_timer_at_bad_args_zero_id)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_timer_set *ts = cogo_default_timer();
+    T_REQUIRE(ts != NULL);
+    cogo_timer_id z = cogo_timer_at(NULL, cogo_now_us(), wbat_cb, NULL);
+    T_CHECK(t_id_is_zero(z));
+    z = cogo_timer_at(ts, cogo_now_us(), NULL, NULL);
+    T_CHECK(t_id_is_zero(z));
+    const char *err = cogo_last_error();
+    T_CHECK(err != NULL && err[0] != '\0');
+}
+
+/* pacer_tick contract (timer.h): sleeps until the next tick; a slipped
+ * schedule does NOT burst-fire - behind_us_out reports the lateness and
+ * the schedule is rebased to now. pacer_rebase drops accumulated
+ * lateness. Tick must run in a coroutine (it suspends). */
+static atomic_long wbp_spacing_us, wbp_behind_us, wbp_after_rebase_us;
+static atomic_long wbp_tick_r, wbp_rebase_r;
+static atomic_int  wbp_done;
+
+static cogo_result wbp_tick_task(void *ctx)
+{
+    (void)ctx;
+    cogo_pacer *p = cogo_pacer_new(20 * 1000);
+    if (!p) {
+        atomic_store(&wbp_tick_r, -1);
+        atomic_store(&wbp_done, 1);
+        return COGO_OK;
+    }
+    cogo_us behind = 999;
+    cogo_pacer_tick(p, &behind);              /* first tick: arms the pace */
+    cogo_us t0 = cogo_now_us();
+    cogo_result r = cogo_pacer_tick(p, &behind); /* waits ~one interval */
+    cogo_us dt = cogo_now_us() - t0;
+    atomic_store(&wbp_spacing_us, (long)dt);
+    atomic_store(&wbp_tick_r, (long)r);
+
+    cogo_sleep_us(60 * 1000);                 /* slip badly past due */
+    behind = 0;
+    r = cogo_pacer_tick(p, &behind);          /* no burst: report + rebase */
+    atomic_store(&wbp_behind_us, (long)behind);
+    atomic_store(&wbp_tick_r, (long)r);
+
+    atomic_store(&wbp_rebase_r, (long)cogo_pacer_rebase(p));
+    behind = 999;
+    cogo_pacer_tick(p, &behind);              /* lateness dropped */
+    atomic_store(&wbp_after_rebase_us, (long)behind);
+    cogo_pacer_destroy(p);
+    atomic_store(&wbp_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_pacer_tick_slip_rebase)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&wbp_spacing_us, -1);
+    atomic_store(&wbp_behind_us, -1);
+    atomic_store(&wbp_after_rebase_us, -1);
+    atomic_store(&wbp_tick_r, 0);
+    atomic_store(&wbp_rebase_r, 0);
+    atomic_store(&wbp_done, 0);
+    T_REQUIRE(cogo_go(wbp_tick_task, NULL) != (cogo_id)0);
+    T_REQUIRE(wb_wait_flag(&wbp_done));
+    T_REQUIRE(wb_wait_idle());
+    T_CHECK((long)atomic_load(&wbp_spacing_us) >= 18 * 1000); /* interval */
+    T_CHECK_EQ((cogo_result)atomic_load(&wbp_tick_r), COGO_OK);
+    T_CHECK((long)atomic_load(&wbp_behind_us) > 0);  /* slip reported */
+    T_CHECK_EQ((cogo_result)atomic_load(&wbp_rebase_r), COGO_OK);
+    T_CHECK((long)atomic_load(&wbp_after_rebase_us) < 5000); /* rebased */
+
+    /* [ANY] OS-side contracts: NULL rejects; a disabled pacer (interval 0)
+     * ticks immediately without ever suspending. */
+    T_CHECK_EQ(cogo_pacer_tick(NULL, NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_pacer_rebase(NULL), COGO_EINVAL);
+    cogo_pacer *p0 = cogo_pacer_new(0);
+    T_REQUIRE(p0 != NULL);
+    cogo_us behind = 7;
+    T_CHECK_EQ(cogo_pacer_tick(p0, &behind), COGO_OK); /* disabled: immediate */
+    T_CHECK_EQ((long)behind, 0);
+    T_CHECK_EQ(cogo_pacer_rebase(p0), COGO_OK);
+    cogo_pacer_destroy(p0);
+}
+
 T_MAIN_BEGIN
 T_CASE(timer_after_fires_once)
 T_CASE(timer_cancel_drops_pending)
@@ -391,4 +524,7 @@ T_CASE(timer_cancel_half_of_many)
     T_CASE(wb_suspend_for_woken)
     T_CASE(wb_timer_pending_and_same_deadline)
     T_CASE(wb_timer_alone_thread_toggle)
+    T_CASE(wb_timer_at_absolute_and_past)
+    T_CASE(wb_timer_at_bad_args_zero_id)
+    T_CASE(wb_pacer_tick_slip_rebase)
 T_MAIN_END

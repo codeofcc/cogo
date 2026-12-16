@@ -133,9 +133,11 @@ COGO_EXPORT int cogo_mutex_is_locked(const cogo_mutex *m);
 COGO_EXPORT cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m);
 
 /* [ANY] Predicate form, so the loop above is one call and cannot be written
- * wrong. Evaluates `pred(pred_ctx)` while holding `m`.
- * Returns COGO_OK when pred is true, COGO_ETIMEDOUT on deadline,
- * COGO_ECANCELED on cancellation. */
+ * wrong. v0.1 STUB: always COGO_EUNSUPPORTED ("timer module pending" in
+ * sync.c - the timer-driven park is not wired yet). Today's working form is
+ * cogo_cond_wait + a manual predicate loop. When implemented this returns
+ * COGO_OK when pred is true, COGO_ETIMEDOUT on deadline, COGO_ECANCELED on
+ * cancellation. */
 typedef int (*cogo_predicate)(void *pred_ctx);
 COGO_EXPORT cogo_result cogo_cond_wait_for(cogo_cond *c, cogo_mutex *m,
                                            cogo_predicate pred, void *pred_ctx);

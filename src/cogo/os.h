@@ -171,7 +171,7 @@ static __inline void cogo_os_sleep_us(uint64_t us)
 #define _GNU_SOURCE                     /* PTHREAD_MUTEX_ADAPTIVE_NP      */
 #endif
 #if !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 199309L
+#define _POSIX_C_SOURCE 199506L         /* sigwait/pthread_sigmask family */
 #endif
 #include <pthread.h>
 #include <sched.h>
