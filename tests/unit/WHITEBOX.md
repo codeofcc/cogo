@@ -1,0 +1,251 @@
+# cogo 白盒测试用例册（函数级）
+
+> 口径：以 `src/cogo/*.c` 的**每一个函数**为行，列出现有覆盖（用例 ID）、
+> 白盒分支/路径要点、缺口与建议新用例（编号 W-xx）。
+> 与 `tests/unit/README.md`（case×契约台账）配套：那边是「case 看什么」，
+> 这里是「函数被什么看」。用例 ID 一律用 `T_TEST` 名。
+> 提取基线：main @ aa62364（2026-12-16）；净函数 ≈200（导出 ~110 / 内部 ~90），
+> netio 的 raw_*/orig_* 钩子族按族处理（机械包装，共享同一策略）。
+
+判定记号：✅=有用例覆盖；🟡=仅间接/碰边；❌=无任何用例触达。
+
+---
+
+## 1. scheduler.c（38 导出 + 23 内部）
+
+### 1.1 导出函数
+
+| 函数 | 现覆盖 | 白盒分支/路径 | 缺口 → 建议用例 |
+|---|---|---|---|
+| cogo_version | version_positive | 常量拼装 | — |
+| cogo_options_init / set_options / get_options | options_roundtrip | 逐字段 round-trip、非法值钳制 | 🟡 非法值钳制分支未逐项断言 → W-01 |
+| cogo_init | 🟡（各套件隐式走） | 显式 init 与 lazy 路径汇合 | 🟡 init-后-go 前置 vs lazy 等价性 → W-02 |
+| cogo_shutdown | shutdown_is_terminal | 终态不可逆、join 全 worker、拒绝新 go | ✅；再加「shutdown 时有 parked 任务」分支 → W-03 |
+| cogo_default_scheduler | 🟡 隐式 | 静态槽惰性初始化 | 🟡 显式断言两次取同址 → 并入 W-02 |
+| cogo_scheduler_create | scheduler_custom_lifecycle | calloc qs[256] 全槽 | 见「API 缺口」§8 |
+| cogo_scheduler_start | scheduler_custom_lifecycle | min/max 钳制、线程数上限、spawn 失败回滚 | 🟡 spawn 失败回滚分支 → W-04 |
+| cogo_start | start_is_idempotent_or_ebadstate | EBADSTATE / EINVAL(min<1, max<min) / 内部线程路径 | ✅ 主分支；EINVAL 两子分支未逐个断言 → 并入 W-01 |
+| cogo_scheduler_stop | scheduler_custom_lifecycle / shutdown_is_terminal | bcast 全 qs[i]、join 场外、threads 数组释放、重复 stop EBADSTATE | ✅；「parked 任务占着 worker 时 stop」文档化分支 → W-03 |
+| cogo_scheduler_is_running | 🟡 | NULL→default、启动前后 | 🟡 显式断言 → 并入 W-02 |
+| cogo_scheduler_task_count | task_count_tracks_running | 计数与生命周期同步 | ✅ |
+| cogo_go / cogo_go_with | 全套件 | lazy default、shutdown 拒绝、ENOMEM、routes 到指定 sched | ✅；ENOMEM 分支（分配失败注入）不可测，注明 |
+| cogo_spawn_thread | spawn_thread_completes | OS 线程任务 join、栈来源 | ✅ |
+| cogo_task_stats | task_stats_done_counts_coroutines | done 协程路径（m15 修复点）/pthread 路径/canceled 计数 | ✅；canceled 分支已有 stress_cancel 对账 |
+| cogo_task_cancel | smoke_sched 全 cancel 组 + stress_cancel + unit cancel_parked_coroutine | ENOENT(已回收/坏 id)、READY-lane 扫描、FIFO 扫描、RUNNING requeue、SUSPENDED 唤醒、epoch 校验、pre-start 全槽扫描(c60ce32) | ✅；「cancel 自身任务」分支 → W-05 |
+| cogo_task_canceled | 全套件 | TLS 标志直读 | ✅ |
+| cogo_yield | yield_* 两 case | 让出→settle→requeue | ✅ |
+| cogo_suspend / cogo_wakeup / cogo_wakeup_now / cogo_token_is_valid | suspend_wake_from_main / wakeup_stale_token_returns_zero | token 发布纪律、one-shot、旧 epoch 返 0 | ✅；wakeup_now（不等 settle 立即踢）分支 → W-06 |
+| cogo_set_task_name | task_name_setter | 名称写读 | ✅ |
+| cogo_cls_get / cogo_cls_set | cls_roundtrip_in_coroutine | 协程本地存储；主线程 get 返 NULL | ✅ |
+| cogo_current_yield_count | yield_count_increments | 计数器跨 jump | ✅ |
+| cogo_is_coroutine / cogo_current_scheduler / cogo_current_task_id / cogo_self_token | is_coroutine_false_on_main 等 | 主线程/协程双面 | ✅ |
+| cogo_now_us | sleep_ms_ok | 时钟单调读 | ✅ |
+| cogo_in_coroutine | 同上 | — | ✅ |
+| cogo_set_last_error / cogo_last_error / cogo_strerror | strerror_never_null | 错误码→串、未知码兜底、NULL 入参 | ✅ |
+| cogo_fault_report | ❌ | 故障上报钩子（崩溃路径） | ❌ 不可直接触发（panic 路径），标注为「不可注入」 |
+
+### 1.2 内部函数（经公共路径覆盖）
+
+| 函数 | 角色 | 现覆盖 | 备注/缺口 |
+|---|---|---|---|
+| set_errf | 错误信息装配 | 错误分支全走 | ✅ |
+| tls_stack_take / tls_stack_put / tls_stack_drop_all | **per-P mcache**（5c504fb） | 全套件间接 | 🟡 hit/miss/满弃/退出 drain 四分支无直接观测 → W-07（COGO_TEST_TRACE 计数断言：CAP=8 环、同线程命中） |
+| lazy_init_locked / reg_hash / reg_grow_locked / reg_insert_locked / reg_find_locked / reg_remove_locked | 任务注册表 | cancel/wakeup 间接 | 🟡 **reg_grow 从未触发过断言**（rehash 迁移分支）→ W-08（300 并发 go+cancel，跨 grow 边界 + 哈希碰撞） |
+| runq_fifo_push / runq_fifo_pop / runq_push_locked / runq_try_pop / runq_pop / runq_waker | per-P runq + FIFO 溢出 | smoke_sched + stress | 🟡 FIFO 溢出到全局队列的阈值分支 → 并入 W-08（突发 go 驱动） |
+| task_tramp | 任务首跑跳板（stats 修复点） | task_stats_done_counts_coroutines | ✅ |
+| task_alloc_locked | 任务头分配（go 出 g_lock） | 全套件 | ✅ |
+| worker_settle_locked | **settle-before-park**（03fd761 修复点） | 🟡 只有历史回归（timer 挂死）压过 | ❌ **无直接用例**！park 前 settle 的 DONE 任务交接 → W-09（timer 风暴唤醒挂起 worker，断言无丢失唤醒） |
+| worker_main / thread_main | worker 循环 | 全套件 | ✅ |
+| cores_online | 默认线程数 | cogo_start(0) | ✅ |
+| go_impl | go 核心（全分支见 cogo_go 行） | 全套件 | ✅ |
+
+---
+
+## 2. sync.c（38 导出 + 32 内部）
+
+### 2.1 导出函数
+
+| 函数 | 现覆盖 | 白盒分支/路径 | 缺口 → 建议用例 |
+|---|---|---|---|
+| cogo_mutex_init / destroy | sync_null_args_reject + 各 case | 零初始化惰性 impl、SLOT_MAGIC | ✅；blob_garbage_init_rebuilds 锁垃圾分支 |
+| cogo_mutex_lock | mutex_lock_unlock_try / mutex_exclusion / os_thread_contention | 快路径 CAS、park、handoff(mux_handoff_locked)、被 cancel → ECANCELED | ✅；**lock 中被 task_cancel** 分支 → W-10（ECANCELED 路径仅 smoke 碰边） |
+| cogo_mutex_try_lock | mutex_lock_unlock_try | EBUSY 快返 | ✅ |
+| cogo_mutex_lock_until / lock_for | 🟡（cond 侧覆盖多） | 绝对/相对 deadline、超时 ETIMEDOUT 不占锁 | ❌ 无直接 case → W-11（mutex_lock_for 满窗超时 + 到手两分支） |
+| cogo_mutex_unlock | 同 lock | 非持有者 EPERM（blob 记 holder） | 🟡 EPERM 分支无显式 case → 并入 W-11 |
+| cogo_mutex_is_locked | 🟡 | — | 🟡 → 并入 W-11 |
+| cogo_cond_init / destroy | cond 组 | — | ✅ |
+| cogo_cond_wait | cond_notify_all_wakes_waiters | 挂起/唤醒、**cond_wait 中被 cancel** → ECANCELED | ❌ cancel 分支无 case → W-12 |
+| cogo_cond_wait_for / until / for_ms | cond_wait_for_times_out | EUNSUPPORTED（OS 线程路径锁契约）+ 协程路径按钟 | ✅（stub 契约 + m14d 实装两路） |
+| cogo_cond_notify_one / all | cond_notify_all + notify_one_fifo_tail | FIFO 尾重算、全量唤醒 | ✅ |
+| cogo_cond_waiter_count | 🟡 | — | 🟡 → 并入 W-12 |
+| cogo_waitgroup_init / destroy | wg 组 | 惰性 impl | ✅ |
+| cogo_waitgroup_add / done / count | wg_go_waits_for_all | go 自动 add、**禁手动 done**（负计数 EINVAL） | ✅ |
+| cogo_waitgroup_wait / wait_ms | wg_wait_ms_times_out / wakes_on_done | 0 值快返、按钟超时、done 提前唤醒 | ✅ |
+| cogo_waitgroup_go | wg_go_waits_for_all | spawn+add+tramp | ✅ |
+| cogo_waitgroup_go_with | **❌ 无任何调用点** | 自定义任务函数变体 | ❌ → W-13（go_with 与 go 等价性） |
+| cogo_once_init / run | once_runs_exactly_once | 快路径已跑、首跑者执行、**并发 callee 排队**（once_waiter_push/take_waiters） | 🟡 并发竞争分支只有单线程 case → W-14（8 协程抢同一 once） |
+| cogo_rwmutex_init / destroy | rwmutex_rlock_wlock | — | ✅ 基础 |
+| cogo_rwmutex_rlock / try_rlock | 同上 | 读者计数、writer 在场阻塞 | ✅ |
+| cogo_rwmutex_wlock / try_wlock | 同上 | 写互斥、读者在场阻塞 | ✅ |
+| cogo_rwmutex_runlock / wunlock | 同上 | **非持有者 EPERM**、唤醒链（rwm_wake_chain：多读者↔写者交替） | ❌ EPERM + 唤醒链分支 → W-15（r→w→r 交替 3 轮 + 错主解锁） |
+| cogo_rwmutex_is_idle | rwm_idle_locked | — | 🟡 → 并入 W-15 |
+
+### 2.2 内部函数
+
+| 函数 | 角色 | 现覆盖 | 备注 |
+|---|---|---|---|
+| slot_ptr / slot_clear / slot_lazy_init | blob 槽位管理 | blob 两 case | ✅（SLOT_MAGIC 契约） |
+| sync_zomb_add / cogo_sync_zomb_reap | 僵尸 blob 延迟回收 | wg_late_done_outlives_blob 间接 | 🟡 reap 触发时机无断言 → W-16（制造僵尸后断言 reap 清空） |
+| swait_push / swait_unlink | 挂起等待队列 | cond/wg/chan 共用 | ✅ 间接 |
+| dbg_ec_mu_init | EC 调试锁（#if 门控） | **默认构建不编译** | ❌ 门控变体无 CI 档 → W-17（-DCOGO_SYNC_DEBUG_EC 构建跑 unit_sync） |
+| mux_build / mux_of / whoami_now / mux_owner_is_me / mux_handoff_locked / mux_release_wake_locked | mutex 内核 | lock 全路径 | ✅ 间接 |
+| cond_build / cond_of / cond_take_all_locked | cond 内核 | cond 全路径 | ✅ 间接 |
+| wg_build / wg_of / wg_wake_zero / wg_release / wg_trampoline / wg_go_common | waitgroup 内核 | wg 全路径 | ✅ 间接 |
+| once_waiter_push / once_take_waiters / once_find_runner / once_state | once 内核 | 🟡 竞争分支缺（W-14） | — |
+| rwm_build / rwm_of / rwm_writer_is_me / rwm_release_locked / rwm_wake_chain / rwm_idle_locked | rwmutex 内核 | 🟡 W-15 | — |
+
+---
+
+## 3. chan.c（18 导出 + 14 内部）
+
+| 函数 | 现覆盖 | 白盒分支/路径 | 缺口 → 建议用例 |
+|---|---|---|---|
+| cogo_chan_create（宏/变体） | chan_properties / create_rejects_bad_args | elem=0、>MAX_ELEM、SHARE 无 destroy_fn → NULL | ✅ |
+| cogo_chan_close | close 组 4 case | 立即作废缓冲（≠Go drain）、唤醒全部 waiter、重入 close | ✅ |
+| cogo_chan_destroy | chan_consumer_in_coroutine（m14d 补 close） | OPEN 时 EBADSTATE（waiter 可能 parked） | ✅ 契约已锁 |
+| cogo_chan_push / try_push | buffered 组 | 缓冲快路径、满 park、**OS 线程 push**（chan_push_os） | ✅（os_popper 有；os push 无对称 case → W-18） |
+| cogo_chan_push_for / pop_for | deadline 6 case | 按钟超时、granted>canceled>close>deadline 恢复分类 | ✅ m14d 全链 |
+| cogo_chan_push_until / pop_until | **❌ 无直接调用**（deadline case 全走 _for） | 绝对 deadline 变体 | ❌ → W-19（until=_for(now+Δ) 等价性 + 已过期立即返） |
+| cogo_chan_pop / try_pop | buffered 组 | 空 park、close 后 ECLOSED | ✅ |
+| cogo_chan_drain | smoke_chan（close+drain） | close 后清缓冲 | ✅ |
+| cogo_chan_capacity / size / is_closed / name | chan_properties | 只读回读 | ✅ |
+| cogo_chan_push_ptr / pop_ptr / try_pop_ptr | smoke_chan | 零拷贝变体 | ✅ |
+| cw_push / cw_pop / cw_unlink / chan_resume / ref_of | waiter 队列内核 | deadline/cancel/close 全走 | ✅ 间接 |
+| ring_push_slot / ring_head_slot / ring_advance | 环形缓冲索引 | 回绕边界 | 🟡 大容量回绕无专测 → W-20（cap 素数容量填满→空→填满，索引对齐） |
+| chan_push_fast / push_park / push_os / pop_fast / pop_park / pop_os | 快慢路径分派 | 协程/OS 线程双面 | 🟡 W-18 |
+
+---
+
+## 4. spsc.c（8 导出）
+
+| 函数 | 现覆盖 | 白盒分支/路径 | 缺口 → 建议用例 |
+|---|---|---|---|
+| cogo_spsc_create / destroy | spsc_ring_roundtrip | 对齐分配（_Alignas）、幂等 destroy | ✅ |
+| cogo_spsc_try_write / try_read | 同上 | 满 EAGAIN、空 EAGAIN、**索引回绕** | 🟡 回绕无专测 → 并入 W-20 |
+| cogo_spsc_read | ❌（阻塞读） | 空→挂起，notify/写方唤醒 | ❌ → W-21（阻塞 read 唤醒时序） |
+| cogo_spsc_notify | spsc_notify_wakes_blocked_reader | **允许 spurious wake，读者复查条件** | ✅ 契约锁死 |
+| cogo_spsc_size / capacity | 🟡 | 生产者/消费者视角 size 单调 | 🟡 → 并入 W-21 |
+
+---
+
+## 5. timer.c（28 导出 + 13 内部）
+
+| 函数 | 现覆盖 | 白盒分支/路径 | 缺口 → 建议用例 |
+|---|---|---|---|
+| cogo_timer_at / after / after_ms | timer_after_fires_once 等 | **回调需 scheduler 在跑**（t_ensure_started 纪律）、绝对/相对 | ✅ |
+| cogo_timer_cancel | timer_cancel_drops_pending / cancel_half_of_many | heap 摘除、已触发后 cancel | ✅ |
+| cogo_timer_reschedule | timer_reschedule_pushes_due | 重排 = 摘除+重插、due_us 只读 | ✅ |
+| cogo_timer_pending | 🟡 | pending 计数 | 🟡 → 并入 W-22 |
+| cogo_timer_arm_wake | m14d chan deadline 6 case 间接 | 协程挂起+定时唤醒（sync.c 联动） | ✅ 间接 |
+| cogo_timer_set_alone_thread | **❌ 无调用点** | 独立 timer 线程模式 | ❌ → W-23 |
+| cogo_timer_set_stop | ❌ | timer 线程停止/排空 | ❌ → W-23 |
+| cogo_suspend_until / cogo_suspend_for | chan deadline / wg_ms 间接 | 睡到墙钟点、提前唤醒 | ✅ 间接；直接断言 → 并入 W-22 |
+| cogo_sleep_us / sleep_ms | sleep_ms_ok | 时序下界、短睡退化 | ✅ |
+| cogo_deadline_new / free / reset / cancel / expired | deadline_lifecycle | **expired 后 reset=ETIMEDOUT（不许复活）**、cancel 后 expired=1 | ✅（m14d 锁死） |
+| cogo_fd_set_deadline | 🟡（netio 侧） | fd+deadline 联动 | 🟡 → 并入 netio W 组 |
+| cogo_pacer_new / destroy / set_interval / due_us / advance | pacer_intervals | due 只读、显式 advance 才滚动 | ✅（m14d 锁死） |
+| cogo_pacer_rebase / cogo_pacer_tick | smoke_timer | rebase 重置相位、tick 批量触发 | ✅（unit 侧无专 case，smoke 覆盖） |
+| heap_swap / heap_sift_up / heap_sift_down | timer_heap_random_order_fires_sorted + cancel_half | 双向 sift、同 deadline 稳定性 | 🟡 同 deadline 插入序 → 并入 W-22 |
+| timer_thread / ts_create_locked / ts_spawn_thread_locked / ts_free_all_locked / condattr_monotonic | timer 线程生命周期 | CLOCK_MONOTONIC condattr、线程停启 | 🟡 W-23 |
+| timer_add | 全 timer 路径 | realloc 扩容分支 | 🟡 扩容分支（>初容量）→ 并入 W-22 |
+| sleep_plain / abs_timespec_us / dl_expired_locked / pacer_commit | 工具 | — | ✅ 间接 |
+
+---
+
+## 6. netio.c（≈50 导出 + raw/orig 钩子族）
+
+### 6.1 fd / fd_wait API
+
+| 函数 | 现覆盖 | 白盒分支/路径 | 缺口 → 建议用例 |
+|---|---|---|---|
+| cogo_fd_set_nonblocking / is_nonblocking | netio_fd_state_helpers | 往返、重复设置 | ✅ |
+| cogo_fd_register / unregister | register_unregister_roundtrip | 幂等、坏 fd EINVAL | ✅ |
+| cogo_fd_set_recv/send_timeout / get_recv_timeout | fd_state 组 + smoke_netio | **逐字往返 0 stays 0**（netio.h:193，m14d 锁死） | ✅（:188 断言已对齐） |
+| cogo_fd_set_connect_timeout | fd_wait_einval_and_stubs | v0.1 EUNSUPPORTED 桩 | ✅ 桩契约 |
+| cogo_fd_wait | fd_wait_readable_wakes 等 7 case | EAGAIN park、唤醒重试、EBUSY（一 fd 一 waiter，仅协程路径强制）、cancel→ECANCELED、deadline→ETIMEDOUT | ✅；OS 线程路径 fd_wait_os 不占 slot 的契约边界已注 |
+| cogo_fd_wait_for / readable / writable | writable_and_for | 包装路径 | ✅ |
+| cogo_fd_on_close | 🟡（hook close 走） | 清 ctx + waiter stale-fire 守卫 | 🟡 **:706 fd-reuse 继承 timeout = 本函数覆盖缺口**（另案票据） |
+| cogo_net_read / write / read_full / write_full | netio_read_write_full | 部分读循环、EAGAIN、EOF | ✅ |
+| cogo_net_accept / connect | 🟡（integ echo 走） | 阻塞语义经 fd_wait | ✅ 间接 |
+| cogo_net_recv / send / recvfrom / sendto / recvmsg / sendmsg / poll / epoll_wait | **❌ 全部无调用点** | UDP/msg 边界/poll 族 | ❌ → W-25（UDP socketpair 回环 recvfrom/sendto + recvmsg/sendmsg 最小 case） |
+| cogo_netio_install / uninstall / describe / is_installed / get_hooks / hook_active / reactor_count | install_none_and_describe | NONE/STATIC/NETIO 三档、**POSIX 不置 installed 标志（平台分叉）**、重复 install | ✅；reactor_count ❌ 无调用 → 并入 W-25 |
+| cogo_install_signal_shutdown | **❌ 无调用点** | 信号优雅停机 | ❌ → W-26 |
+| fd_ok / fd_registered / fd_timeout_get / waiter_finish_locked / epoll_to_ev / ev_to_epoll / fd_wait_os / wait_deadline_for_fd / rw_generic / msg_generic / reactor_main / reactor_start_locked / name_matches | 内核 | epoll 映射、等待簿记 | ✅ 经由上述 case |
+
+### 6.2 raw_*/orig_* libc 钩子族（≈35 函数，机械包装）
+
+策略行：全部函数共享「install(NONE) 直通真 libc / install(NETIO) 走 cogo 包装 / 无钩子弱符号回退 raw_」三分支。
+现覆盖：unit_netio + smoke_netio（LIBC_HOOK=NETIO 默认构建）+ abi/headers 契约检查。
+缺口：**每类一代表**即可，不必逐函数——read/write 族（net_read_write_full）、recv/send 族（W-25）、close 族（fd_on_close 守卫）、dup/dup2/dup3/pipe2 族（fd 继承语义 🟡 无 case）、__read_chk/__recv_chk/_chk 族（FORTIFY 路径，6b3d922 结案后无回归 case → W-27 一例）。
+fclose 钩子=COGO_HOOK_FCLOSE 编译期门控（默认 0，glibc 2.43 地雷案），门控变体 → W-17 同批。
+
+---
+
+## 7. netio_win.c（IOCP 后端，73 函数）——MSVC/0.12 档专测
+
+| 函数 | 现覆盖 | 备注 |
+|---|---|---|
+| wsa2errno / wsa_start_once / raw_* / orig 等价族 | 盒上 unit_netio + smoke | ✅ |
+| fd_set/get_nonblocking / register / unregister / timeout 组 | 盒上 unit_netio（10/81→10/0/81 m14d 后） | ✅（getter 折叠已镜像 round-trip 契约） |
+| ev_kind_to_cogo / ev_to_poll / ev_from_poll | **m14d 修复点**（COGO 位 ↔ Winsock 位映射） | ✅ 盒上 deadline_times_out/writable_and_for 双 case 锁死 |
+| reactor_handle / reactor_poll_accepts / reactor_main / reactor_start_locked / bind_iocp / op_submit / op_cancel / fd_is_listening | integ echo（IOCP）+ smoke_netio | ✅ 间接；op_cancel（CancelIoEx）分支 🟡 无专测 → W-28（盒上 cancel 挂起读） |
+| fd_wait / wait_for / readable / writable / wait_deadline_for_fd / rw_generic / msg_generic | 盒上 unit_netio 7 case 对应 | ✅ |
+| cogo_net_* 全族 | echo 走 read/write/accept/connect；recv 族同 POSIX 缺口（W-25 在盒上跑） | 🟡 |
+
+---
+
+## 8. context.c + asm（7 函数 + 24 对 .S）
+
+| 函数 | 现覆盖 | 白盒分支 | 缺口 |
+|---|---|---|---|
+| cogo_ctx_make / destroy | 全套件（每个任务） | 栈对齐、大小边界 | ✅；栈极值（min/max stack_size options）无专测 → W-29 |
+| make_fcontext / jump_fcontext /（asm 24 对） | asm-check 24 对 ALL OK + 全套件 | ABI 寄存器保存/恢复 | ✅ asm-check 契约门 |
+| cogo_tsan_fiber_new / free / current / switch | TSan 构建全套件 | 仅 -DCOGO_TSAN 编译 | ✅ TSan 档覆盖 |
+| cogo_suspend_for（scheduler 声明） | ❌ 无调用点 | 相对时长挂起 | ❌ → 并入 W-22 |
+
+---
+
+## 9. 缺口汇总（建议新用例，按价值排序）
+
+| 编号 | 用例 | 触达函数 | 优先级理由 |
+|---|---|---|---|
+| **W-09** | timer 风暴唤醒挂起 worker，断言零丢失（settle-before-park 直接回归） | worker_settle_locked | 03fd761 修复点至今无直接用例，回归只能靠历史复现器 |
+| **W-08** | 300 并发 go+cancel 跨注册表 grow 边界 | reg_grow_locked 等 | rehash 迁移分支从未被断言过 |
+| **W-25** | UDP 回环 recvfrom/sendto + recvmsg/sendmsg 最小 case | cogo_net_recv 族（7 函数） | 整个 UDP/msg 族零覆盖 |
+| **W-19** | push_until/pop_until + drain + ptr 变体 | chan 6 函数 | 绝对 deadline/零拷贝变体无直接 case |
+| **W-15** | rwmutex 交替唤醒链 + 错主 EPERM | rwm_wake_chain 等 6 函数 | 现有 case 只走基础路 |
+| **W-12** | cond_wait 中被 cancel → ECANCELED | cogo_cond_wait | 取消语义在 cond 上无 case |
+| **W-10** | mutex_lock 中被 cancel → ECANCELED | cogo_mutex_lock | 同上 |
+| **W-14** | 8 协程竞争 once | once_waiter_push 族 | 竞争分支无并发 case |
+| **W-20** | 素数容量回绕（chan ring + spsc） | ring_advance / spsc 索引 | 回绕边界只有自然碰 |
+| **W-11** | mutex_lock_for 超时/到手 + EPERM | cogo_mutex_lock_for 等 4 函数 | 相对锁 deadline 无 case |
+| **W-07** | mcache 计数断言（--trace 探针） | tls_stack_take/put/drop_all | m15 核心优化无直接观测 |
+| **W-13** | waitgroup_go_with 等价性 | cogo_waitgroup_go_with | 零调用点 |
+| **W-21** | spsc 阻塞 read + size 视角 | cogo_spsc_read 等 | 阻塞路径零覆盖 |
+| **W-17** | COGO_SYNC_DEBUG_EC 构建档 + COGO_HOOK_FCLOSE 门控档 | dbg_ec_mu_init / fclose 钩子 | 门控变体无 CI 档 |
+| **W-23** | timer_set_alone_thread/set_stop | 2 函数 + timer 线程生命周期 | 零覆盖 |
+| **W-05** | task_cancel 自身任务 | cogo_task_cancel 自指分支 | 未定义行为未钉死 |
+| **W-06** | wakeup_now 立即踢 | cogo_wakeup_now | 与 wakeup 差异无 case |
+| **W-18** | OS 线程 push 对称 case | chan_push_os | 只有 os_popper 方向 |
+| **W-26** | install_signal_shutdown | 1 函数 | 零覆盖 |
+| **W-27** | _chk FORTIFY 一例 | __read_chk 等 | 结案后无回归钉 |
+| **W-28** | IOCP op_cancel（盒上） | op_cancel | CancelIoEx 分支 🟡 |
+| **W-29** | 栈极值 options | cogo_ctx_make | 边界无 case |
+| **W-16** | 僵尸 reap 时机断言 | cogo_sync_zomb_reap | 无直接观测 |
+| **W-01..04** | options 钳制/init 等价/spawn 失败回滚/shutdown parked | 零散分支 | 低危补齐 |
+
+## 10. 不可注入项（明示不测）
+
+- cogo_fault_report（panic 路径）、go ENOMEM（分配失败需注入器）、
+- reactor epoll_create1 失败清理（需 mock，README 已注）、
+- OS 线程创建失败回滚（W-04 仅本地可注入 pthread_create mock，另案）。
