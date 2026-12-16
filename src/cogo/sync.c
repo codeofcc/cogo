@@ -713,14 +713,153 @@ cogo_result cogo_mutex_try_lock(cogo_mutex *m)
 
 cogo_result cogo_mutex_lock_until(cogo_mutex *m, cogo_us deadline_us)
 {
-    (void)m; (void)deadline_us;
-    return COGO_EUNSUPPORTED;          /* timer module pending */
+    if (!m) {
+        return COGO_EINVAL;
+    }
+    mux_impl *mi = mux_of(m);
+    if (!mi) {
+        return COGO_ENOMEM;
+    }
+    if (deadline_us == COGO_NO_DEADLINE) {
+        return cogo_mutex_lock(m);
+    }
+    whoami me = whoami_now();
+    if (!me.coro) {
+        /* Coroutine-only contract (sync.h): the OS-thread path has no
+         * deadline park. */
+        return COGO_EUNSUPPORTED;
+    }
+    cogo_timer_set *ts = cogo_default_timer();
+    if (!ts) {
+        return COGO_ENOMEM;
+    }
+
+    /* Same claim/queue protocol as the cogo_mutex_lock slow path, with a
+     * timer WAKE entry armed after queueing and before every suspension
+     * (publish-before-suspend) and a cancel + classify after every
+     * resume. A grant racing the deadline fire resolves to COGO_OK: the
+     * caller owns the lock and must unlock it (returning ETIMEDOUT with
+     * a granted lock would leak it - owner_task points at a task that
+     * believes it timed out). The lock()'s spin phase is skipped on
+     * purpose: a deadline caller is already willing to park, and spinning
+     * only skews the effective deadline. */
+    swait w;
+    for (;;) {
+        cogo_suspend_token tok = cogo_self_token();
+        cogo_os_mu_lock(&mi->mu);
+        {
+            /* Claim ATOMICALLY from the exact read state (same rule as
+             * the lock() slow path - a blind fetch_or double-holds). */
+            int st = atomic_load(&mi->state);
+            if (!(st & MUX_LOCKED) &&
+                atomic_compare_exchange_strong(&mi->state, &st,
+                                               st | MUX_LOCKED)) {
+                atomic_store(&mi->owner_task, tok.task_id);
+                mi->owner_tid = cogo_os_tid_self();
+                cogo_os_mu_unlock(&mi->mu);
+                return COGO_OK;
+            }
+        }
+        if (mi->owner_task == tok.task_id && tok.task_id != 0) {
+            /* Handoff predates our suspend: the grant is already ours. */
+            cogo_os_mu_unlock(&mi->mu);
+            return COGO_OK;
+        }
+        w.tok = tok;
+        w.granted = 0;
+        swait_push(&mi->q, &w);
+        atomic_fetch_add(&mi->state, MUX_WAITER);
+        /* Final recheck under mu (same as lock()): claim and self-unlink
+         * instead of sleeping on a wake that already happened. Nothing is
+         * armed yet, so this return needs no timer cleanup. */
+        int st2 = atomic_load(&mi->state);
+        if (!(st2 & MUX_LOCKED) &&
+            atomic_compare_exchange_strong(&mi->state, &st2,
+                                           st2 | MUX_LOCKED)) {
+            atomic_store(&mi->owner_task, tok.task_id);
+            if (swait_unlink(&mi->q, &w)) {
+                atomic_fetch_sub(&mi->state, MUX_WAITER);
+            }
+            cogo_os_mu_unlock(&mi->mu);
+            return COGO_OK;
+        }
+        cogo_os_mu_unlock(&mi->mu);
+
+        /* Arm AFTER queueing, BEFORE parking: the wake entry exists in
+         * the heap before we can be missed, and a fire between arm and
+         * suspend lands as a wake_flag on the SUSPENDING task. */
+        cogo_timer_id tid = cogo_timer_arm_wake(deadline_us);
+        if (tid.id == 0) {
+            /* Could not arm: leave the queue cleanly, never park. */
+            cogo_os_mu_lock(&mi->mu);
+            if (swait_unlink(&mi->q, &w)) {
+                atomic_fetch_sub(&mi->state, MUX_WAITER);
+            }
+            cogo_os_mu_unlock(&mi->mu);
+            return COGO_ERROR;
+        }
+
+        cogo_suspend();                /* publish-before-suspend done    */
+
+        /* Resumed: unlink ourselves (may already be gone via handoff). */
+        cogo_os_mu_lock(&mi->mu);
+        if (swait_unlink(&mi->q, &w)) {
+            atomic_fetch_sub(&mi->state, MUX_WAITER);
+        }
+        int granted = w.granted;
+        cogo_os_mu_unlock(&mi->mu);
+
+        /* 1 = the WAKE entry was still in the heap = the deadline did
+         * NOT fire; we were woken by someone else. 0 = it fired (or was
+         * mid-dispatch) and that is what woke us. */
+        int fired_away = cogo_timer_cancel(ts, tid);
+
+        if (granted) {
+            if (cogo_task_canceled()) {
+                /* Handed to us but we are dead: return it right here so
+                 * the lock can never leak to a canceled task. */
+                cogo_suspend_token next;
+                int handed, os_post;
+                cogo_os_mu_lock(&mi->mu);
+                handed = mux_handoff_locked(mi, &next, &os_post);
+                cogo_os_mu_unlock(&mi->mu);
+                if (os_post) {
+                    cogo_os_mu_lock(&mi->mu_os);
+                    mi->os_wake_pending = 1;
+                    cogo_os_cv_signal(&mi->cv_os);
+                    cogo_os_mu_unlock(&mi->mu_os);
+                }
+                if (handed) {
+                    cogo_wakeup_now(next);
+                }
+                return COGO_ECANCELED;
+            }
+            return COGO_OK;            /* grant beat the deadline       */
+        }
+        if (!fired_away) {
+            if (cogo_task_canceled()) {
+                return COGO_ECANCELED;
+            }
+            return COGO_ETIMEDOUT;
+        }
+        if (cogo_task_canceled()) {
+            return COGO_ECANCELED;
+        }
+        /* Spurious wake before the deadline (cancel-requeue race):
+         * re-run the whole race; the loop re-arms the WAKE entry. */
+    }
 }
 
 cogo_result cogo_mutex_lock_for(cogo_mutex *m, cogo_us duration_us)
 {
-    (void)m; (void)duration_us;
-    return COGO_EUNSUPPORTED;          /* timer module pending */
+    if (duration_us == COGO_NO_DEADLINE) {
+        return cogo_mutex_lock(m);
+    }
+    cogo_us now = cogo_now_us();
+    cogo_us at = ((uint64_t)duration_us > UINT64_MAX - (uint64_t)now)
+                     ? (cogo_us)UINT64_MAX
+                     : now + duration_us;
+    return cogo_mutex_lock_until(m, at);
 }
 
 cogo_result cogo_mutex_unlock(cogo_mutex *m)

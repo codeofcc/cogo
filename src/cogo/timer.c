@@ -476,25 +476,32 @@ cogo_result cogo_suspend_until(cogo_us deadline_us, cogo_suspend_token *out)
         return COGO_ENOMEM;
     }
     if (deadline_us == COGO_NO_DEADLINE) {
-        cogo_suspend_token t = cogo_suspend();
+        /* Publish-before-suspend (sync invariant 2): the waker must be
+         * able to read *out while we are parked - cogo_suspend()'s own
+         * return value only exists at RESUME time. */
         if (out) {
-            *out = t;
+            *out = cogo_self_token();
         }
+        cogo_suspend_token t = cogo_suspend();
+        (void)t;
         return COGO_OK;
     }
 
     /* Publish-before-suspend (sync invariant 2): the WAKE entry carries
      * our token into the shared heap BEFORE we suspend, so the deadline
-     * can never miss us. */
+     * can never miss us. *out is likewise published BEFORE suspending:
+     * an external waker reads it while we are parked (cogo_suspend()
+     * only returns a token at RESUME time). */
     cogo_timer_id tid = cogo_timer_arm_wake(deadline_us);
     if (tid.id == 0) {
         return COGO_ERROR;
     }
+    if (out) {
+        *out = cogo_self_token();
+    }
 
     cogo_suspend_token t = cogo_suspend();
-    if (out) {
-        *out = t;
-    }
+    (void)t;
 
     /* 1 = the entry was still in the heap = the deadline did NOT fire;
      * we were woken by someone else. 0 = it fired (or was mid-dispatch),

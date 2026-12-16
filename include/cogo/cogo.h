@@ -231,6 +231,19 @@ COGO_EXPORT int cogo_wakeup(cogo_suspend_token token,
  * it just returns 0. */
 COGO_EXPORT int cogo_token_is_valid(cogo_suspend_token token);
 
+/* [ANY] The current coroutine's own token (zero outside a coroutine).
+ * This is how a task publishes its token for a waker BEFORE suspending:
+ * cogo_suspend() only returns a token at RESUME time, so
+ *   my_tok = cogo_self_token(); ... ; cogo_suspend();
+ * is the documented wakeup pattern's first two steps in code. */
+COGO_EXPORT cogo_suspend_token cogo_self_token(void);
+
+/* [ANY] cogo_wakeup without the `then` trampoline: resume the parked
+ * coroutine immediately on the caller's thread. Same one-shot contract
+ * and return value as cogo_wakeup(token, NULL, NULL). Internal emitters
+ * (timer dispatch, sync primitives) use this for guaranteed delivery. */
+COGO_EXPORT int cogo_wakeup_now(cogo_suspend_token token);
+
 /* ------------------------------------------------------------------ */
 /* Time                                                                */
 /* ------------------------------------------------------------------ */

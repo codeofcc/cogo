@@ -84,8 +84,12 @@ COGO_EXPORT cogo_result cogo_mutex_lock(cogo_mutex *m);
 /* [ANY] 1 = acquired now, 0 = held by someone else. Never blocks. */
 COGO_EXPORT cogo_result cogo_mutex_try_lock(cogo_mutex *m);
 
-/* [ANY] Lock with a deadline (from cogo_now_us) or a duration.
- * COGO_ETIMEDOUT on failure; on timeout the mutex is NOT acquired. */
+/* [CORO] Lock with a deadline (from cogo_now_us) or a duration.
+ * COGO_ETIMEDOUT on failure; on timeout the mutex is NOT acquired.
+ * Coroutine-only: from a plain OS thread these return COGO_EUNSUPPORTED
+ * (the OS path has no deadline park; use lock() there). A grant that
+ * races the deadline resolves to COGO_OK - the caller owns the lock and
+ * must unlock it. */
 COGO_EXPORT cogo_result cogo_mutex_lock_until(cogo_mutex *m, cogo_us deadline_us);
 COGO_EXPORT cogo_result cogo_mutex_lock_for(cogo_mutex *m, cogo_us duration_us);
 
