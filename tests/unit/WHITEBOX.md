@@ -249,3 +249,41 @@ fclose 钩子=COGO_HOOK_FCLOSE 编译期门控（默认 0，glibc 2.43 地雷案
 - cogo_fault_report（panic 路径）、go ENOMEM（分配失败需注入器）、
 - reactor epoll_create1 失败清理（需 mock，README 已注）、
 - OS 线程创建失败回滚（W-04 仅本地可注入 pthread_create mock，另案）。
+
+## 11. W 系实施记录（2026-12-16，m16）
+
+**已落地 24 用例**（x86 clang + Firefly arm64 双平台全绿，cases 71→95，checks 820→1542）：
+
+| 文件 | 新 case | 覆盖 W 号 |
+|---|---|---|
+| unit_sched | wb_cancel_self / wb_wakeup_now / wb_registry_grow / wb_settle_storm / wb_stack_size_extremes | W-05/06/08/09/29 |
+| unit_sync | wb_mutex_lock_for / wb_mutex_unlock_eperm / wb_mutex_lock_canceled / wb_cond_wait_canceled / wb_wg_go_with / wb_once_race_8 / wb_rwmutex_chain | W-10..15 |
+| unit_chan | wb_chan_until_expired / wb_chan_until_granted / wb_chan_prime_wrap / wb_chan_os_push / wb_spsc_prime_wrap / wb_spsc_blocking_read | W-18..21 |
+| unit_timer | wb_suspend_for_expiry / wb_suspend_for_woken / wb_timer_pending_and_same_deadline / wb_timer_alone_thread_toggle | W-22/23 |
+| unit_netio | wb_udp_sendto_recvfrom / wb_udp_poll_readable | W-25 |
+
+**未落地（后续）**：W-01..04（低危零散）、W-07（mcache 探针，需 --trace 计数）、
+W-16（僵尸 reap 断言）、W-17（门控构建档）、W-26/27、W-28（IOCP，需盒）。
+
+### 白盒测试换来的契约细化（写代码/写用例前先读这节）
+
+1. **push_until/pop_until 的 deadline 只管 park 路径**：缓冲有位（push）或有数据
+   （pop）时立即成功返回 OK，deadline 不生效；必须 park 且已过期才 ETIMEDOUT。
+2. **cogo_suspend() 的返回值只在 resume 后存在**。挂起前自发布 token 的唯一途径
+   是 `cogo_self_token()`（挂起前调用有效）。cogo.h 旧文档模式「token = cogo_suspend()」
+   具误导性，已由 suspend_until 的 *out 提前发布 + cogo.h 注释澄清。
+3. **cogo_spsc_create 容量向上取整 2 的幂**：create(7) → capacity 8；满判定按 8。
+4. **chan 必须 close 才能 destroy**：开放 chan destroy 返回 EBADSTATE（防挂起者悬空）。
+5. **fd_wait 契约：注册 fd 必须非阻塞**。阻塞 socket 上 recvfrom 会卡死 worker
+   线程（不 park、不超时、单 worker 全局卡死）——测试与生产代码同罚。
+6. **spsc_notify 是显式调用**：try_write 不自动唤醒 park 在 spsc_read 上的读者。
+7. **mutex lock_for/until 是 [CORO]**：OS 线程路径返回 EUNSUPPORTED（sync.h 已注明）；
+   grant 与 deadline 火花竞态时按 OK 判（caller 持锁须 unlock），防锁泄漏。
+8. **测试设计禁忌**：单 worker 调度器里，主线程（OS 上下文）对满缓冲 chan push
+   会阻塞整个测试进程；白盒 case 的 deadline 路径要走协程内调用。
+
+### 关联 issue（本轮修复闭环）
+
+- issues/2026-12-16-mutex-lock-for-until-eunsupported-stub.md（W-11 发现）
+- issues/2026-12-16-suspend-until-out-token-not-published.md（W-22/W-05 发现）
+- issues/2026-12-16-wakeup-now-self-token-missing-header-decls.md（W-05/06 发现）

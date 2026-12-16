@@ -20,7 +20,9 @@ bash scripts/test_unit.sh --filter rendezvous
 # 见 scripts/msvc_x64.bat unit_<t>；盒路径 C:\Users\yanfa\cogo
 ```
 
-判定标准（2026-12-16 实测，clang 本地）：`cases=71 failed=0`，五套件 checks 合计 820；
+判定标准（2026-12-16 白盒 W 系落地后实测，clang 本地）：`cases=95 failed=0`，
+五套件 checks 合计 1542（sched 25/497、sync 21/214、chan 24/422、timer 12/314、
+netio 13/115）；x86 与 Firefly arm64 双平台一致。W 系前基线 71/820；
 trace 模式六套件 75/868。netio 的 HUP case 是 POSIX-only `#if !defined(_WIN32)`，
 平台分叉处差异见各 case 注释；盒上 MSVC 全套计数以盒上实测为准（m14 时点 59/700）。
 
@@ -301,7 +303,7 @@ T_CHECK_EQ/NE 里放函数调用先问副作用；②「asan 绿」必须确认�
 
 | 套件 | x86 clang | Firefly arm64 | Win x64 MSVC | 0.12 win-arm64 (zig) | android 门 |
 |---|---|---|---|---|---|
-| unit ×5 | **71/820 绿** | **71/820 绿** | sync 14/144 绿，×4 待盒补跑（盒锁定） | 5 exe 已推，待跑（盒锁定） | n/a（仅冒烟编译门） |
+| unit ×5（W 系后 95 case） | **95/1542 绿** | **95/1542 绿** | sync 档待盒补跑（盒锁定） | 待盒补跑（盒锁定） | n/a（仅冒烟编译门） |
 | unit_trace（--trace 六套件） | **75/868 绿** | — | — | — | — |
 | smoke context/sched/sync/chan/spsc/timer | 6/6 绿 | 6/6 绿 | 6/6 绿 | 6/6 绿 | 编译门 7/7+7/7 |
 | smoke_netio | **断言已对齐契约待复跑** | 同左 | 同左 | 同左 | 门过 |
@@ -309,6 +311,18 @@ T_CHECK_EQ/NE 里放函数调用先问副作用；②「asan 绿」必须确认�
 | stress_cancel（200 iters） | 绿×3（去竞态后） | 绿 | 待盒补跑 | n/a | n/a |
 | abi_check / check_headers / asm-check | PASS / PASS / 24 对 ALL OK | — | — | — | — |
 | integ_core ×4 / stress_writable / bench | 本轮未复测（m14d 全绿基线） | — | — | — | — |
+
+## m16（2026-12-16）：白盒 W 系首轮落地（24 用例 ×5 文件，x86+arm64 双绿）
+
+用例落位（块注释统一「白盒补充用例（WHITEBOX.md W-xx/yy）」）：
+sched +5（W-05/06/08/09/29）、sync +7（W-10..15）、chan +6（W-18..21）、
+timer +4（W-22/23）、netio +2（W-25）。
+发现并修复：`cogo_mutex_lock_for/until` EUNSUPPORTED 陈旧桩（实装 timer 接线）、
+`suspend_until/for` out token 挂起期间未发布（提前到 suspend 前）、
+`cogo_wakeup_now/cogo_self_token` 头文件漏声明（补 cogo.h）——三案见 issues/
+2026-12-16-*.md。首轮 9 failed + chan 段错误的其余项全部定性为用例自身设计问题
+（OS 阻塞 push 卡单 worker、漏 close、漏非阻塞、漏 notify、spsc 容量 pow2 取整、
+wb 案排序撞 shutdown_is_terminal），已随修。
 
 ### 本轮用例侧修复与发现
 
