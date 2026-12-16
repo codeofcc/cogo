@@ -343,3 +343,24 @@ wb 案排序撞 shutdown_is_terminal），已随修。
    asan 判读：unit_chan/netio/timer 零泄漏；sync 112B 设计内；sched 61.5KB=第 5 条。
 7. **运维**：两台 Windows 盒（x64 隧道 / 0.12）连续快速连接会触发疑似账户锁定
    （同凭据数分钟内从可连变 Permission denied）——批量跑套件须串行+间隔。
+
+## m17（2026-12-16）：检查策略分层（崩溃利用论）+ 边界套件 20 用例
+
+方法学定案（README 设计立场 9 / API_DECISIONS §19）：崩溃是高优先级、修一个
+少一个的 bug；防御检查吞错导致故障延迟爆发、现场远离根因。落地为三层：
+
+1. **L1 数据面 `[RAW]`**：chan/spsc 全部每消息入口删 NULL 检查（chan 13 处、
+   spsc 6 处 + 2 三目），坏指针当场崩=现场即根因；sync.h 段注写明。
+   现有 95 用例零改动全绿——证明这些检查没有语义价值。
+2. **L2 管理面**：create/destroy/close/init/start 保留检查。
+3. **L3 语义返回**：EAGAIN/ECLOSED/EPERM/ETIMEDOUT/EBADSTATE、值域 EINVAL、
+   stale-id no-op 是功能不是防御。
+
+新增 tests/unit/unit_boundary.c（20 case / 98 checks）：`b_*` 断契约域值、
+`c_*` fork 断「该崩就崩」（chan/spsc NULL、destroy double → 异常退出）。
+x86 + 板（arm64）均 20/20。总量 6 套件 **115 cases / 1661 checks**。
+
+本轮实锤契约：chan close 拒绝一切后续（含缓冲元素）；deadline cancel 非幂等
+（二次 ENOENT）；once init 返回值透传、失败可重试；once **OS 线程自死锁原本
+挂死**（runner_task=0 哨兵跳过检测）→ 修（once_is_self_run 按 tid 比对），
+issues/2026-12-16-once-os-thread-self-deadlock-hang.md。

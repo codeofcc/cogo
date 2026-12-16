@@ -287,3 +287,47 @@ W-16（僵尸 reap 断言）、W-17（门控构建档）、W-26/27、W-28（IOCP
 - issues/2026-12-16-mutex-lock-for-until-eunsupported-stub.md（W-11 发现）
 - issues/2026-12-16-suspend-until-out-token-not-published.md（W-22/W-05 发现）
 - issues/2026-12-16-wakeup-now-self-token-missing-header-decls.md（W-05/06 发现）
+
+## 12. 检查策略分层与边界套件（2026-12-16，m17）
+
+方法学转折：**崩溃利用论**（README 设计立场 9 / API_DECISIONS §19）。崩溃是
+高优先级、修一个少一个的 bug；防御性检查把错误吞掉，故障延迟数步才爆，现场
+远离根因。据此把 154 个导出函数重新分层：
+
+| 层 | 策略 | 函数域 | 断言方式 |
+|---|---|---|---|
+| L1 数据面 | `[RAW]` 无检查，坏指针当场崩 | chan 全数据面（push/try_push/push_until/push_for/pop 族/drain/size/is_closed/capacity/name/ptr 族）、spsc 数据面（try_write/try_read/read/notify/size/capacity） | `c_*` fork 断言异常退出（信号或 sanitizer 非零码） |
+| L2 管理面 | 保留检查，错误码即诊断 | create/destroy/close/init/start/stop、deadline_new/free、pacer_new/destroy | `b_*` 断言文档化错误码 |
+| L3 语义返回 | 是功能不是防御，保留 | EAGAIN/ECLOSED/EPERM/ETIMEDOUT/EBADSTATE、值域 EINVAL（wg 负数、elem_size 域）、stale-id 无害 no-op | `b_*` 断言语义值 |
+
+### 本轮实锤的契约（此前未写明）
+
+- chan close **拒绝一切后续操作**，含已缓冲元素（OWN_NONE 丢指针 / OWN_* 销毁）
+- deadline cancel 非幂等：第二次 `COGO_ENOENT`
+- deadline 已过期时 reset 返 `COGO_ETIMEDOUT`
+- once init 非零返回值**透传**给调用方；失败后状态复位可重试
+- once **OS 线程自死锁检测缺失 → 挂死**（契约承诺 EINTERNAL）→ 已修
+  （issues/2026-12-16-once-os-thread-self-deadlock-hang.md，OS 路径比对 tid）
+- pacer interval ≤ 0 = 禁用档（due = NO_DEADLINE，advance 无害）
+- spsc capacity pow2 取整：create(1)=1、create(7)=8
+- wg_wait_ms(0) 且仍有计数 → 立即 ETIMEDOUT（零预算语义）
+
+### 边界套件（tests/unit/unit_boundary.c，20 case / 98 checks）
+
+`b_sync_null_args` · `b_wg_value_domain` · `b_chan_create_domain` ·
+`b_chan_close_idempotent` · `b_chan_rendezvous_try` · `b_spsc_domain` ·
+`b_rwm_state_rules` · `b_once_contracts` · `b_once_propagate` ·
+`b_once_os_self_deadlock_detected` · `b_token_domain` · `b_diag_never_null` ·
+`b_timer_domain` · `b_deadline_domain` · `b_pacer_domain` · `b_fd_domain` ·
+`b_coro_only_on_os_thread` · `c_raw_chan_null_faults` ·
+`c_raw_spsc_null_faults` · `c_raw_destroy_double_faults`
+
+X86/板均 20/20 绿。C 系子进程判据 = 异常退出（信号或 sanitizer 非零码），
+Windows 档跳过 fork 部分（MSVC 档待补：可用 SEH/__try 等价物）。
+
+### 台账
+
+- 放权改动：chan.c 删 13 处检查、spsc.c 删 6 处检查 + 2 处三目 → 现有 95 用例
+  全绿（证明防御检查无语义价值）；sync.h 补 `[RAW]` 段注 ×2。
+- 总量：6 套件 **115 cases / 1661 checks**（sched 25/497、chan 24/422、
+  sync 21/214、timer 12/315、netio 13/115、boundary 20/98）。

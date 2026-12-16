@@ -20,7 +20,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-SUITE="sched chan sync timer netio"
+SUITE="sched chan sync timer netio boundary"
 if [ "$MODE" = "trace" ]; then SUITE="$SUITE trace"; fi
 SRC="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c"
 OUT="/tmp/cogo-unit-$$"; mkdir -p "$OUT"
