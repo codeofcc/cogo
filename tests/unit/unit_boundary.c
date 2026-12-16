@@ -339,6 +339,138 @@ T_TEST(c_raw_destroy_double_faults)
 }
 #endif /* !_WIN32 */
 
+/* ---- 全面白盒：NULL/参数 guard sweep（分支闭环 W-30） ----------------
+ * 管理面函数的拒绝分支（if (!x) -> EINVAL/OK/0/1/NULL）在既有用例里
+ * 大多只走过放行方向；这里把每个导出函数的 guard 拒绝方向显式吃掉。
+ * 断言全部取自源码 guard 的 return 表达式（WHITEBOX §16 对照表）。 */
+static cogo_result wbng_once_probe(void *ctx)
+{
+    (void)ctx;
+    return COGO_OK;
+}
+
+T_TEST(b_null_guards)
+{
+    /* blob contract: init() requires FRESH (all-zero) storage - a reused
+     * stack slot can carry garbage that a lazy init may misread as an
+     * in-flight BUSY (see WHITEBOX 16, slot-reuse hazard). memset first. */
+    cogo_waitgroup wg0;
+    memset(&wg0, 0, sizeof(wg0)); /* fresh-blob contract, see WHITEBOX 16 */
+    cogo_options opt_saved, opt;
+    char report[64];
+
+    /* sync.h management plane */
+    T_CHECK_EQ(cogo_mutex_init(NULL), COGO_EINVAL);
+    /* NOTE: destroy(NULL) is EINVAL - the `if (!impl) return COGO_OK` inside
+     * is the *uninitialized-slot* direction, NULL is rejected by the first
+     * guard (probed, not assumed). */
+    T_CHECK_EQ(cogo_mutex_destroy(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_mutex_is_locked(NULL), 0);
+    T_CHECK_EQ(cogo_cond_init(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_cond_destroy(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_cond_notify_one(NULL), 0);
+    T_CHECK_EQ(cogo_cond_notify_all(NULL), 0);
+    T_CHECK_EQ(cogo_cond_waiter_count(NULL), 0);
+    T_CHECK_EQ(cogo_cond_wait(NULL, NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_once_init(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_once_run(NULL, wbng_once_probe, NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_rwmutex_init(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_rwmutex_destroy(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_rwmutex_is_idle(NULL), 1);
+    T_CHECK_EQ(cogo_waitgroup_init(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_waitgroup_add(NULL, 1), COGO_EINVAL);
+    T_CHECK_EQ(cogo_waitgroup_count(NULL), 0);
+    T_CHECK_EQ(cogo_waitgroup_wait(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(NULL, 0), COGO_EINVAL);
+    T_CHECK_EQ(cogo_waitgroup_destroy(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_mutex_lock(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_mutex_try_lock(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_mutex_unlock(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_rwmutex_rlock(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_rwmutex_try_rlock(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_rwmutex_wlock(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_rwmutex_try_wlock(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_rwmutex_runlock(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_rwmutex_wunlock(NULL), COGO_EINVAL);
+    T_REQUIRE_EQ(cogo_waitgroup_init(&wg0), COGO_OK);
+    T_CHECK_EQ(cogo_waitgroup_wait_ms(&wg0, -1), COGO_EINVAL);
+    T_CHECK_EQ(cogo_waitgroup_destroy(&wg0), COGO_OK);
+
+    /* blob ops are lazy-init: an all-zero blob is a FRESH slot, not an
+     * error (probed). add() materializes the impl (count becomes 1), so
+     * wait_ms times out and destroy refuses with EBADSTATE - the impl is
+     * left behind (graveyard frees it at process exit). */
+    {
+        cogo_waitgroup wz;
+        cogo_mutex mz;
+        cogo_rwmutex rz;
+        memset(&wz, 0, sizeof(wz));
+        memset(&mz, 0, sizeof(mz));
+        memset(&rz, 0, sizeof(rz));
+        T_CHECK_EQ(cogo_mutex_lock(&mz), COGO_OK);      /* lazy init */
+        T_CHECK_EQ(cogo_mutex_unlock(&mz), COGO_OK);
+        T_CHECK_EQ(cogo_rwmutex_rlock(&rz), COGO_OK);   /* lazy init */
+        T_CHECK_EQ(cogo_rwmutex_wunlock(&rz), COGO_EPERM); /* rlock held */
+        T_CHECK_EQ(cogo_waitgroup_add(&wz, 1), COGO_OK);    /* lazy init */
+        T_CHECK_EQ(cogo_waitgroup_count(&wz), 1);
+        T_CHECK_EQ(cogo_waitgroup_wait_ms(&wz, 0), COGO_ETIMEDOUT);
+        T_CHECK_EQ(cogo_waitgroup_destroy(&wz), COGO_EBADSTATE); /* count=1 */
+    }
+
+    /* timer.h management plane */
+    T_CHECK_EQ(cogo_deadline_reset(NULL, 0), COGO_EINVAL);
+    T_CHECK_EQ(cogo_deadline_cancel(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_deadline_expired(NULL), 1);
+    T_CHECK_EQ(cogo_pacer_destroy(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_pacer_set_interval(NULL, 1000), COGO_EINVAL);
+    T_CHECK_EQ(cogo_pacer_advance(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_timer_pending(NULL), 0);
+    T_CHECK_EQ(cogo_timer_reschedule(NULL, (cogo_timer_id){0, 0}, 0), 0);
+    T_CHECK(cogo_timer_after_ms(NULL, -1, NULL, NULL).id == 0);
+    T_CHECK(cogo_scheduler_timer(NULL) == NULL);
+    T_CHECK_EQ(cogo_timer_set_stop(NULL), COGO_EINVAL);
+
+    /* chan/spsc management plane */
+    T_CHECK_EQ(cogo_chan_close(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_chan_destroy(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_spsc_destroy(NULL), COGO_EINVAL);
+
+    /* scheduler management plane (no scheduler started here) */
+    T_CHECK_EQ(cogo_scheduler_start(NULL, 1, 1), COGO_EINVAL);
+    T_CHECK_EQ(cogo_scheduler_stop(NULL), COGO_EINVAL);
+    cogo_options_init(NULL);                    /* no-op on NULL */
+    T_CHECK_EQ(cogo_set_options(NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_get_options(NULL), COGO_EINVAL);
+    /* set_options(&ok) is only legal before library init; once any lazy
+     * init has run it is EBADSTATE (probed) - the OK direction is covered
+     * by the set-before-init probe in WHITEBOX 16, not by a suite case. */
+    T_REQUIRE_EQ(cogo_get_options(&opt_saved), COGO_OK);
+    cogo_options_init(&opt);
+    T_CHECK_EQ(cogo_set_options(&opt), COGO_EBADSTATE);
+    T_CHECK_EQ(cogo_task_cancel((cogo_id)0), COGO_ENOENT);
+    T_CHECK_EQ(cogo_yield(), COGO_OK);          /* outside a coroutine: no-op */
+    T_CHECK_EQ(cogo_set_task_name("x"), COGO_EPERM);
+    T_CHECK(cogo_suspend().task_id == 0);       /* outside a coroutine: zero token */
+
+    /* netio fd-plane guards: bad fd / zero events / NULL report */
+    T_CHECK_EQ(cogo_fd_is_nonblocking(-1), 0);
+    T_CHECK_EQ(cogo_fd_on_close(-1), COGO_EINVAL);
+    T_CHECK_EQ(cogo_fd_register(-1), COGO_EINVAL);
+    T_CHECK_EQ(cogo_fd_set_send_timeout(-1, 1000), COGO_EINVAL);
+    T_CHECK_EQ(cogo_fd_wait(-1, COGO_EV_READ, COGO_NO_DEADLINE, NULL),
+               COGO_EINVAL);
+    {
+        int p[2];
+        T_REQUIRE(pipe(p) == 0);
+        T_CHECK_EQ(cogo_fd_wait(p[0], 0, COGO_NO_DEADLINE, NULL),
+                   COGO_EINVAL);                 /* events == 0 */
+        close(p[0]); close(p[1]);
+    }
+    T_CHECK_EQ(cogo_netio_describe(NULL, sizeof(report)), COGO_EINVAL);
+    T_CHECK_EQ(cogo_netio_describe(report, 0), COGO_EINVAL);
+    T_CHECK_EQ(cogo_netio_hook_active(NULL), 0);
+}
+
 T_MAIN_BEGIN
     T_CASE(b_sync_null_args)
     T_CASE(b_wg_value_domain)
@@ -357,6 +489,7 @@ T_MAIN_BEGIN
     T_CASE(b_pacer_domain)
     T_CASE(b_fd_domain)
     T_CASE(b_coro_only_on_os_thread)
+    T_CASE(b_null_guards)
 #ifndef _WIN32
     T_CASE(c_raw_chan_null_faults)
     T_CASE(c_raw_spsc_null_faults)

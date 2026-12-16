@@ -970,6 +970,75 @@ T_TEST(wb_spsc_create_zero_capacity)
     T_CHECK(cogo_spsc_create(8, 0) == NULL);
 }
 
+/* ---- 全面白盒：chan 结构组合（W-32） -------------------------------- */
+static atomic_int wbc_destroyed;
+
+static void wbc_elem_destroy(void *elem, void *ctx)
+{
+    (void)elem;
+    (void)ctx;
+    atomic_fetch_add(&wbc_destroyed, 1);
+}
+
+/* close with TAKE ownership destroys buffered leftovers via elem_destroy */
+T_TEST(wb_chan_elem_destroy_on_close)
+{
+    atomic_store(&wbc_destroyed, 0);
+    cogo_chan *ch = cogo_chan_create(NULL, 8, 4, COGO_OWN_TAKE,
+                                     wbc_elem_destroy, NULL);
+    T_REQUIRE(ch != NULL); /* name == NULL is legal (W-32 covers both) */
+    for (long i = 0; i < 3; i++) {
+        T_CHECK_EQ(cogo_chan_push(ch, &i), COGO_OK); /* buffered */
+    }
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK);
+    T_CHECK_EQ(atomic_load(&wbc_destroyed), 3); /* 3 buffered destroyed */
+    T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
+/* close is idempotent; the re-entry returns OK on the !open branch */
+T_TEST(wb_chan_close_reentry)
+{
+    cogo_chan *ch = cogo_chan_create(NULL, 8, 0, COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(ch != NULL);
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK);
+    T_CHECK_EQ(cogo_chan_close(ch), COGO_OK); /* second close: already closed */
+    T_CHECK_EQ(cogo_chan_destroy(ch), COGO_OK);
+}
+
+/* close with more parked pushers than the initial refs capacity (8) must
+ * grow the resume-ref table (nrefs == cap_refs branch) and wake them all */
+static cogo_chan *wbc_grow_ch;
+static atomic_int wbc_grow_closed_r[10];
+
+static cogo_result wbc_grow_pusher(void *ctx)
+{
+    long idx = (long)(intptr_t)ctx;
+    long v = idx;
+    cogo_result r = cogo_chan_push(wbc_grow_ch, &v); /* parks: ring full */
+    atomic_store(&wbc_grow_closed_r[idx], (int)r);
+    return COGO_OK;
+}
+
+T_TEST(wb_chan_close_refs_grow)
+{
+    wbc_grow_ch = cogo_chan_create(NULL, 8, 1, COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(wbc_grow_ch != NULL);
+    long v0 = 0;
+    T_CHECK_EQ(cogo_chan_push(wbc_grow_ch, &v0), COGO_OK); /* fills the ring */
+    cogo_id ids[10];
+    for (long i = 0; i < 10; i++) {
+        ids[i] = cogo_go(wbc_grow_pusher, (void *)(intptr_t)i);
+        T_CHECK(ids[i] != (cogo_id)0);
+    }
+    t_wait_flag(&wbc_grow_closed_r[0]); /* all 10 parked (or woken) */
+    T_CHECK_EQ(cogo_chan_close(wbc_grow_ch), COGO_OK);
+    t_wait_idle();
+    for (int i = 0; i < 10; i++) {
+        T_CHECK_EQ(atomic_load(&wbc_grow_closed_r[i]), COGO_ECLOSED);
+    }
+    T_CHECK_EQ(cogo_chan_destroy(wbc_grow_ch), COGO_OK);
+}
+
 T_MAIN_BEGIN
 T_CASE(chan_properties)
 T_CASE(chan_buffered_try_roundtrip)
@@ -998,4 +1067,7 @@ T_CASE(spsc_notify_wakes_blocked_reader)
     T_CASE(wb_chan_drain_order_partial_stride)
     T_CASE(wb_chan_ptr_roundtrip_closed)
     T_CASE(wb_spsc_create_zero_capacity)
+    T_CASE(wb_chan_elem_destroy_on_close)
+    T_CASE(wb_chan_close_reentry)
+    T_CASE(wb_chan_close_refs_grow)
 T_MAIN_END

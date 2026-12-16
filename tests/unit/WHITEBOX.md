@@ -516,3 +516,95 @@ drain ✓；B：睡任务 stop 后 flag 永 0）。修复：
 （sched 27/531、chan 27/455、sync 25/243、timer 16/348、netio 21/204、
 boundary 20/99）。行覆盖 100% 实测；分支两方向 40%（成分见上）。
 161/161 导出 + 全部 static 的断言要求维持不变。
+
+## 16. 全量白盒第 2/3 轮：覆盖闭环、数字勘误与 slot 复用坑（2026-12-16）
+
+### 16.1 数字勘误（口径修正，覆盖 §15 表）
+
+§15 的 2957/785 是**残缺聚合**：boundary 套件的二进制以相对源路径
+编译，其 9 个 gcda 被 `llvm-cov`（在 /tmp 下）解析为空壳后被静默
+丢弃——§15 表实为「5 套件」口径。第 2 轮末又发现 /tmp/cogo-cov 下
+混有绝对/相对两批 gcno（重建命令不一致）。**定版方法**：六套统一
+绝对路径重建、全跑、54 gcda 全解析。以下为干净基线：
+
+| 文件 | 可执行行 | 行覆盖 | 分支对 | 两方向覆盖 |
+|---|---|---|---|---|
+| chan.c | 452 | 100% | 109 | 71 (65.1%) |
+| context.c | 5 | 100% | 0 | - |
+| netio.c | 616 | 100% | 176 | 62 (35.2%) |
+| scheduler.c | 736 | 100% | 168 | 90 (53.6%) |
+| spsc.c | 71 | 100% | 19 | 8 (42.1%) |
+| sync.c | 902 | 100% | 250 | 108 (43.2%) |
+| timer.c | 417 | 100% | 112 | 73 (65.2%) |
+| **合计** | **3199** | **100%** | **834** | **412 (49.4%)** |
+
+### 16.2 分支方向语义（微探针校准）
+
+`llvm-cov -t` 输出里同一条件的 branch0/branch1：**branch0 = 条件为假
+（fallthrough），branch1 = 条件为真（then 边）**——用单函数探针
+`f(NULL)`（只走 true 边）实锤：branch0 0%、branch1 100%。§15/§14
+分析脚本中 d0/d1 的含义以此为准。
+
+### 16.3 第 2 轮：19 个新 case（分支缺口画像驱动）
+
+按 line→function 映射与 guard 清单 triage 后落地：
+- unit_sync +6：`wb_os_thread_cond_wait`、`wb_os_thread_waitgroup_wait`、
+  `wb_os_thread_once_competes`、`wb_os_thread_once_reentry`、
+  `wb_os_thread_rwmutex`、`wb_os_thread_spsc_read_and_net_poll`——
+  OS 线程路径（`!me.coro` 分支）是完整设计语义，此前从未测过。
+- unit_chan +3、unit_timer +4、unit_netio +3、unit_sched +2（NULL 族、
+  饱和/拒绝值域、reactor 超时清槽、hook 静态生命周期、start(0,0)）。
+- unit_boundary 断言纠偏 ×2：`waitgroup_destroy(NULL)` 实测
+  EINVAL（原期望 OK）；`set_options` 事后实测 EBADSTATE。
+
+### 16.4 第 3 轮：b_null_guards 扩充与 blob 惰性初始化契约
+
+gcov 二级 guard 分析显示一批 then 边从未走：scheduler_start/stop、
+mutex_lock/try_lock/unlock、rwmutex 六操作对 NULL 全部返回 EINVAL
+（探针实测后补 13 断言）。**blob 惰性初始化契约（实测定案）**：
+对全零 blob 直接操作不报错、等于惰性 init——
+`wg_add(zero)=OK → count=1 → wait_ms(0)=ETIMEDOUT →
+destroy=EBADSTATE(count 未归零)`；`mutex_lock/unlock(zero)=OK`；
+`rwmutex_rlock(zero)=OK → wunlock=EPERM(rlock 持有中)`。
+补 8 断言成组落地。boundary 21/173。
+
+### 16.5 库坑（非 bug 修复，契约澄清）：栈复用 blob 挂死
+
+`-O0 --coverage` 下 b_null_guards 卡死 120s（-O1 无现象——栈布局
+差异）。gdb 抓栈实锤：卡在 `slot_lazy_init` 的
+`cogo_os_yield` 自旋——**栈上未清零的 blob 复用了前序 case 的残留**，
+lazy init 把残留字样当「并发 init 进行中（BUSY）」等待发布，而发布者
+早已不存在，永转。机理为 gdb 栈帧+代码对照推断（未逐字节 dump 残留
+值）。处置：测试侧 `memset` fresh（blob 契约本就要求
+uninitialized=全零存储）；库侧 garbage-takeover 注释宣称「接管即用」
+与 BUSY 自旋分支存在混淆窗口（垃圾值恰为 SLOT_BUSY 时无法与
+fresh-CAS-failed 区分）——记录为已知坑：**复用 blob 前必须清零**，
+不在无 owner 标记的前提下改库。
+
+### 16.6 c_* fork 探针的 double-free 消息 = 设计内
+
+boundary 退出前 stderr 出现 `free(): double free detected in tcache 2`
+——valgrind 溯源：全部来自 `c_raw_*_faults` 探针的**子进程故意
+double-free**（崩溃断言判据 = 信号或非零退出），glibc abort 消息
+经共享 stderr 透出，父进程照常 21/21 绿。-O1 下 malloc 布局使
+glibc 未检出（直接段错误路径），故消息时有时无。非缺陷，免跟。
+
+### 16.7 剩余 422 个单侧分支对的 triage（第 3 轮末口径）
+
+- cond_other 227：waiter 链中删/尾删（`if (prev)`、`*tail==w`）、
+  requeue/取消组合、引用数窗口——**竞态保护方向**，归 soak/专项，
+  不在确定性单线程 case 强求。
+- short_circuit 109：短路伪方向为主（`p && p->x` 语义性未求值）。
+- other 52：syscall 函数指针二选一（hook 未装方向）、饱和运算。
+- deadline 14：until 直调路径与 `wake_tid.id==0` 竞态唤醒窗。
+- sys_err 7 / alloc 5 / coro_vs_os 7 / closed_state 1：EINTR/EAGAIN
+  注入、malloc 失败、OS 方向零星、close 清空语义下的竞态窗——
+  设计内不达或竞态，RAW 记录。
+
+### 16.8 总账（第 3 轮终点）
+
+x86 六套 **155 cases / 2082 checks** 全绿（sched 29/537、chan 30/490、
+sync 31/277、timer 20/374、netio 24/231、boundary 21/173）。
+行覆盖 3199/3199=100%（gcov 实测、0 空洞）；分支两方向
+412/834=49.4%。过程揪出并修复库 bug 1 个（§15 stop-drain）、
+澄清契约 2 个（blob 惰性初始化、c_* double-free 消息）。

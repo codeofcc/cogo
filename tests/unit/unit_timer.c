@@ -524,6 +524,106 @@ T_TEST(wb_timer_alone_thread_value_domain)
     T_CHECK_EQ(cogo_timer_set_alone_thread(ts, 0), COGO_OK);
 }
 
+/* ---- 全面白盒：timer 极值与私有 set 生命周期（W-33） ----------------- */
+static atomic_int wbt_fired;
+
+static cogo_result wbt_fire(void *ctx)
+{
+    (void)ctx;
+    atomic_fetch_add(&wbt_fired, 1);
+    return COGO_OK;
+}
+
+/* saturating arithmetic: after(UINT64_MAX) clamps at_us to UINT64_MAX
+ * and still schedules (never overflows to a past time) */
+T_TEST(wb_timer_after_saturating_max)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_timer_set *ts = cogo_default_timer();
+    T_REQUIRE(ts != NULL);
+    atomic_store(&wbt_fired, 0);
+    cogo_timer_id id = cogo_timer_after(ts, UINT64_MAX, wbt_fire, NULL);
+    T_CHECK(id.id != 0);            /* scheduled, saturating arm */
+    T_CHECK(cogo_timer_pending(ts) >= 1);
+    T_CHECK_EQ(cogo_timer_cancel(ts, id), 1); /* cancel, never fires */
+    T_CHECK_EQ(cogo_timer_cancel(ts, id), 0); /* double cancel: stale */
+    cogo_sleep_us(10 * 1000);
+    T_CHECK_EQ(atomic_load(&wbt_fired), 0);
+}
+
+/* reschedule refuses: unknown id, and an already-canceled entry */
+T_TEST(wb_timer_reschedule_refusals)
+{
+    T_REQUIRE(t_ensure_started());
+    cogo_timer_set *ts = cogo_default_timer();
+    T_REQUIRE(ts != NULL);
+    T_CHECK_EQ(cogo_timer_reschedule(ts, (cogo_timer_id){777, 1}, 0),
+               0);                        /* unknown id */
+    cogo_timer_id id = cogo_timer_after(ts, 50 * 1000, wbt_fire, NULL);
+    T_REQUIRE(id.id != 0);
+    T_CHECK_EQ(cogo_timer_cancel(ts, id), 1);
+    T_CHECK_EQ(cogo_timer_reschedule(ts, id, 60 * 1000),
+               0);                        /* canceled entry is not movable */
+}
+
+/* suspend_for(0) degenerates to a yield */
+static atomic_int wbt_sf0_stage; /* 1=entered, 2=suspend_for returned */
+
+static cogo_result wbt_sf0_task(void *ctx)
+{
+    (void)ctx;
+    atomic_store(&wbt_sf0_stage, 1);
+    cogo_result r = cogo_suspend_for(0, NULL);
+    atomic_store(&wbt_sf0_stage, 2);
+    T_CHECK_EQ(r, COGO_OK);
+    return COGO_OK;
+}
+
+T_TEST(wb_timer_suspend_for_zero_yields)
+{
+    T_REQUIRE(t_ensure_started());
+    atomic_store(&wbt_sf0_stage, 0);
+    T_REQUIRE(cogo_go(wbt_sf0_task, NULL) != (cogo_id)0);
+    int waited = 0;
+    while (atomic_load(&wbt_sf0_stage) != 2) {
+        cogo_sleep_us(1000);
+        if (++waited > 8000) break;
+    }
+    T_CHECK_EQ(atomic_load(&wbt_sf0_stage), 2);
+    wb_wait_idle();
+}
+
+/* private timer set lifecycle: arm, stop (joins thread, drains pending),
+ * refuse further arms on the stopped set */
+static cogo_scheduler *wbt_sched;
+static atomic_int wbt_stopped_fired;
+
+static cogo_result wbt_stopped_fire(void *ctx)
+{
+    (void)ctx;
+    atomic_fetch_add(&wbt_stopped_fired, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_timer_private_set_stop_lifecycle)
+{
+    wbt_sched = cogo_scheduler_create();
+    T_REQUIRE(wbt_sched != NULL);
+    T_REQUIRE_EQ(cogo_scheduler_start(wbt_sched, 1, 0), COGO_OK);
+    cogo_timer_set *ts = cogo_scheduler_timer(wbt_sched);
+    T_REQUIRE(ts != NULL);
+    atomic_store(&wbt_stopped_fired, 0);
+    cogo_timer_id id = cogo_timer_after(ts, 30 * 1000, wbt_stopped_fire, NULL);
+    T_CHECK(id.id != 0);            /* armed on the private set */
+    T_CHECK_EQ(cogo_timer_set_stop(ts), COGO_OK); /* joins thread, drains */
+    T_CHECK_EQ(atomic_load(&wbt_stopped_fired), 0); /* pending discarded */
+    T_CHECK_EQ(cogo_timer_pending(ts), 0);
+    cogo_timer_id id2 = cogo_timer_after(ts, 5 * 1000, wbt_stopped_fire, NULL);
+    T_CHECK(id2.id == 0);           /* stopped set refuses arms */
+    T_CHECK_EQ(cogo_timer_set_stop(ts), COGO_OK); /* idempotent */
+    /* no scheduler_stop here: its timer thread is already joined */
+}
+
 T_MAIN_BEGIN
 T_CASE(timer_after_fires_once)
 T_CASE(timer_cancel_drops_pending)
@@ -541,4 +641,8 @@ T_CASE(timer_cancel_half_of_many)
     T_CASE(wb_timer_at_bad_args_zero_id)
     T_CASE(wb_pacer_tick_slip_rebase)
     T_CASE(wb_timer_alone_thread_value_domain)
+    T_CASE(wb_timer_after_saturating_max)
+    T_CASE(wb_timer_reschedule_refusals)
+    T_CASE(wb_timer_suspend_for_zero_yields)
+    T_CASE(wb_timer_private_set_stop_lifecycle)
 T_MAIN_END

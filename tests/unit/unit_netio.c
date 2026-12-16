@@ -16,6 +16,8 @@
 
 #include <stdatomic.h>
 #include <string.h>
+#include <fcntl.h>     /* open / O_RDONLY (hook passthrough probe) */
+#include <errno.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -988,6 +990,107 @@ T_TEST(wb_netio_introspection)
     x_close(sv[1]);
 }
 
+/* ---- 全面白盒：netio reactor 清理 / EOF / hook 生命周期（W-34） ------ */
+static int wbn_pair[2];
+
+/* fd_wait timing out on a reactor-parked fd must clean the slot and
+ * disarm (the !fired && !canceled branch), and the fd stays usable */
+T_TEST(wb_netio_reactor_timeout_cleans_slot)
+{
+    T_REQUIRE(t_ensure_started());
+    int sv[2];
+    T_REQUIRE(t_managed_pair(sv));
+    T_CHECK_EQ(cogo_fd_wait(sv[0], COGO_EV_READ,
+                            cogo_now_us() + 50 * 1000, NULL),
+               COGO_ETIMEDOUT);            /* parked, deadline fired */
+    /* slot must be clean: the same fd can wait again and succeed */
+    T_REQUIRE(write(sv[1], "x", 1) == 1);
+    T_CHECK_EQ(cogo_fd_wait(sv[0], COGO_EV_READ,
+                            cogo_now_us() + 500 * 1000, NULL),
+               COGO_OK);
+    close(sv[0]); close(sv[1]);
+}
+
+/* read_full on a peer-closed socket: 0 bytes read, errno=ECONNRESET */
+T_TEST(wb_netio_read_full_eof)
+{
+    T_REQUIRE(t_ensure_started());
+    int sv[2];
+    T_REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    T_REQUIRE_EQ(cogo_fd_register(sv[0]), COGO_OK);
+    close(sv[1]);                          /* peer gone */
+    cogo_sleep_us(20 * 1000);
+    char buf[8];
+    errno = 0;
+    T_CHECK_EQ(cogo_net_read_full(sv[0], buf, sizeof(buf)), 0);
+    T_CHECK_EQ(errno, ECONNRESET);
+    cogo_fd_on_close(sv[0]);
+    close(sv[0]);
+}
+
+/* STATIC hook lifecycle: install (idempotent), hook_active truth table,
+ * socketpair auto-registers, describe truncation, coroutine read takes
+ * the managed path while unregistered fds pass straight through */
+static char wbn_report[512];
+
+static atomic_int wbn_read_r;
+
+static cogo_result wbn_hook_reader(void *ctx)
+{
+    (void)ctx;
+    char b[4];
+    /* unregistered fd while installed: straight passthrough, no park */
+    int dn = open("/dev/null", O_RDONLY);
+    if (dn < 0) {
+        atomic_store(&wbn_read_r, -100);
+        return COGO_OK;
+    }
+    ssize_t r1 = read(dn, b, sizeof(b)); /* 0 = EOF, delivered directly */
+    close(dn);
+    /* registered socketpair with data: the hook takes the managed path */
+    ssize_t r2 = read(wbn_pair[0], b, sizeof(b));
+    atomic_store(&wbn_read_r, (r1 == 0 && r2 == 2) ? 0 : -200);
+    return COGO_OK;
+}
+
+T_TEST(wb_netio_hook_static_lifecycle)
+{
+    T_REQUIRE(t_ensure_started());
+    T_CHECK_EQ(cogo_netio_install(COGO_HOOK_STATIC), COGO_OK);
+    T_CHECK_EQ(cogo_netio_install(COGO_HOOK_STATIC), COGO_OK); /* idempotent */
+    T_CHECK_EQ(cogo_netio_hook_active("read"), 1);
+    T_CHECK_EQ(cogo_netio_hook_active("sendmsg"), 1);
+    T_CHECK_EQ(cogo_netio_hook_active("bogus_name"), 0);
+
+    T_REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, wbn_pair) == 0);
+    /* installed: socketpair auto-registers both ends nonblocking */
+    T_CHECK_EQ(cogo_fd_is_nonblocking(wbn_pair[0]), 1);
+    T_CHECK_EQ(cogo_fd_is_nonblocking(wbn_pair[1]), 1);
+
+    T_CHECK_EQ(cogo_netio_describe(wbn_report, sizeof(wbn_report)), COGO_OK);
+    T_CHECK_EQ(cogo_netio_describe(wbn_report, 8), COGO_ERROR); /* truncated */
+
+    T_REQUIRE(write(wbn_pair[1], "ok", 2) == 2);
+    atomic_store(&wbn_read_r, -1);
+    cogo_id id = cogo_go(wbn_hook_reader, NULL);
+    T_REQUIRE(id != (cogo_id)0);
+    int waited = 0;
+    while (atomic_load(&wbn_read_r) == -1) {
+        cogo_sleep_us(1000);
+        if (++waited > 4000) break;
+    }
+    T_CHECK_EQ(atomic_load(&wbn_read_r), 0);
+    t_wait_idle();
+
+    cogo_fd_on_close(wbn_pair[0]);
+    cogo_fd_on_close(wbn_pair[1]);
+    close(wbn_pair[0]); close(wbn_pair[1]);
+
+    T_CHECK_EQ(cogo_netio_uninstall(), COGO_OK);
+    T_CHECK_EQ(cogo_netio_uninstall(), COGO_OK); /* idempotent */
+    T_CHECK_EQ(cogo_netio_hook_active("read"), 0);
+}
+
 T_MAIN_BEGIN
 T_CASE(netio_fd_state_helpers)
 T_CASE(netio_register_unregister_roundtrip)
@@ -1014,4 +1117,7 @@ T_CASE(netio_install_none_and_describe)
     T_CASE(wb_install_signal_shutdown_idempotent)
     T_CASE(wb_default_scheduler_nonnull_runs)
     T_CASE(wb_netio_introspection)
+    T_CASE(wb_netio_reactor_timeout_cleans_slot)
+    T_CASE(wb_netio_read_full_eof)
+    T_CASE(wb_netio_hook_static_lifecycle)
 T_MAIN_END

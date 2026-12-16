@@ -10,6 +10,7 @@
 #include "test.h"
 #include "cogo/cogo.h"
 #include "cogo/sync.h"
+#include "cogo/netio.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -999,6 +1000,152 @@ T_TEST(wb_suspend_until_woken)
     T_CHECK_EQ((cogo_result)atomic_load(&wbsu_r), COGO_OK);
 }
 
+/* ---- 全面白盒：OS 线程上下文的同步原语路径（W-31） -------------------
+ * cond/wg/once/rwmutex/spsc_read/net_poll 的 `!me.coro` / `!in_coroutine`
+ * 方向（OS 线程合法语义）从未被套件走过；这里逐条显式走通。 */
+static cogo_result wbos_once_init_fn(void *ctx)
+{
+    (void)ctx;
+    cogo_sleep_us(80 * 1000); /* the OTHER thread must enter once_run meanwhile */
+    return COGO_OK;
+}
+
+static cogo_cond  wbos_cond;
+static cogo_mutex wbos_mu;
+
+static void *wbos_cond_notifier(void *arg)
+{
+    (void)arg;
+    cogo_sleep_us(40 * 1000);
+    cogo_cond_notify_one(&wbos_cond);
+    return NULL;
+}
+
+T_TEST(wb_os_thread_cond_wait)
+{
+    T_REQUIRE_EQ(cogo_mutex_init(&wbos_mu), COGO_OK);
+    T_REQUIRE_EQ(cogo_cond_init(&wbos_cond), COGO_OK);
+    T_REQUIRE_EQ(cogo_mutex_lock(&wbos_mu), COGO_OK); /* OS-thread lock path */
+    pthread_t t;
+    T_REQUIRE(pthread_create(&t, NULL, wbos_cond_notifier, NULL) == 0);
+    /* OS-thread cond_wait: release m, block on the cv, retake m */
+    T_CHECK_EQ(cogo_cond_wait(&wbos_cond, &wbos_mu), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_unlock(&wbos_mu), COGO_OK);
+    pthread_join(t, NULL);
+    T_CHECK_EQ(cogo_cond_destroy(&wbos_cond), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_destroy(&wbos_mu), COGO_OK);
+}
+
+static cogo_waitgroup wbos_wg;
+
+static void *wbos_wg_doner(void *arg)
+{
+    (void)arg;
+    cogo_sleep_us(40 * 1000);
+    cogo_waitgroup_add(&wbos_wg, -1);
+    return NULL;
+}
+
+T_TEST(wb_os_thread_waitgroup_wait)
+{
+    T_REQUIRE_EQ(cogo_waitgroup_init(&wbos_wg), COGO_OK);
+    T_REQUIRE_EQ(cogo_waitgroup_add(&wbos_wg, 1), COGO_OK);
+    pthread_t t;
+    T_REQUIRE(pthread_create(&t, NULL, wbos_wg_doner, NULL) == 0);
+    /* OS-thread wait: count != 0 -> block on cv_os until done */
+    T_CHECK_EQ(cogo_waitgroup_wait(&wbos_wg), COGO_OK);
+    pthread_join(t, NULL);
+    T_CHECK_EQ(cogo_waitgroup_destroy(&wbos_wg), COGO_OK);
+}
+
+static cogo_once wbos_once;
+static int wbos_once_loser_done;
+
+static void *wbos_once_runner(void *arg)
+{
+    (void)arg;
+    /* runs first and slowly; the main thread's once_run must park on the
+     * OS condvar until this returns */
+    cogo_result r = cogo_once_run(&wbos_once, wbos_once_init_fn, NULL);
+    if (r == COGO_OK) {
+        wbos_once_loser_done = 1;
+    }
+    return NULL;
+}
+
+T_TEST(wb_os_thread_once_competes)
+{
+    T_REQUIRE_EQ(cogo_once_init(&wbos_once), COGO_OK);
+    pthread_t t;
+    T_REQUIRE(pthread_create(&t, NULL, wbos_once_runner, NULL) == 0);
+    cogo_sleep_us(15 * 1000); /* let the runner take BUSY and start sleeping */
+    T_CHECK_EQ(cogo_once_run(&wbos_once, wbos_once_init_fn, NULL), COGO_OK);
+    pthread_join(t, NULL);
+    T_CHECK_EQ(wbos_once_loser_done, 1);
+}
+
+/* once re-entry from its own init = EINTERNAL (once_is_self_run) */
+static cogo_once wbos_once2;
+
+static cogo_result wbos_once_reenter(void *ctx)
+{
+    (void)ctx;
+    return cogo_once_run(&wbos_once2, wbos_once_reenter, NULL);
+}
+
+T_TEST(wb_os_thread_once_reentry)
+{
+    T_REQUIRE_EQ(cogo_once_init(&wbos_once2), COGO_OK);
+    T_CHECK_EQ(cogo_once_run(&wbos_once2, wbos_once_reenter, NULL),
+               COGO_EINTERNAL);
+}
+
+static cogo_rwmutex wbos_rwm;
+
+static void *wbos_rwm_rlocker(void *arg)
+{
+    (void)arg;
+    cogo_sleep_us(40 * 1000);
+    if (cogo_rwmutex_rlock(&wbos_rwm) != COGO_OK) { /* blocked by wlock */
+        return (void *)1;
+    }
+    cogo_sleep_us(20 * 1000);
+    cogo_rwmutex_runlock(&wbos_rwm);
+    return NULL;
+}
+
+T_TEST(wb_os_thread_rwmutex)
+{
+    T_REQUIRE_EQ(cogo_rwmutex_init(&wbos_rwm), COGO_OK);
+    T_CHECK_EQ(cogo_rwmutex_is_idle(&wbos_rwm), 1);
+    T_REQUIRE_EQ(cogo_rwmutex_wlock(&wbos_rwm), COGO_OK); /* OS-thread path */
+    T_CHECK_EQ(cogo_rwmutex_is_idle(&wbos_rwm), 0);
+    pthread_t t;
+    T_REQUIRE(pthread_create(&t, NULL, wbos_rwm_rlocker, NULL) == 0);
+    cogo_sleep_us(80 * 1000); /* rlocker blocks on the writer */
+    T_CHECK_EQ(cogo_rwmutex_wunlock(&wbos_rwm), COGO_OK);
+    void *ret = NULL;
+    pthread_join(t, &ret);
+    T_CHECK(ret == NULL); /* rlock acquired after wunlock, then released */
+    T_CHECK_EQ(cogo_rwmutex_is_idle(&wbos_rwm), 1);
+    T_CHECK_EQ(cogo_rwmutex_destroy(&wbos_rwm), COGO_OK);
+}
+
+T_TEST(wb_os_thread_spsc_read_and_net_poll)
+{
+    cogo_spsc *q = cogo_spsc_create(8, 8);
+    T_REQUIRE(q != NULL);
+    int v = 0;
+    /* OS thread, empty queue: direct try_read -> EAGAIN (no park) */
+    T_CHECK_EQ(cogo_spsc_read(q, &v), COGO_EAGAIN);
+    T_REQUIRE(cogo_spsc_try_write(q, &v) == 1);
+    T_CHECK_EQ(cogo_spsc_read(q, &v), COGO_OK);
+    T_CHECK_EQ(cogo_spsc_destroy(q), COGO_OK);
+
+    /* OS thread, no coroutine: net_poll is a plain poll passthrough */
+    T_CHECK_EQ(cogo_net_poll(NULL, 0, 0), 0);
+}
+
 T_MAIN_BEGIN
 T_CASE(mutex_lock_unlock_try)
 T_CASE(mutex_exclusion_across_coroutines)
@@ -1016,6 +1163,12 @@ T_CASE(sync_mutex_os_thread_contention)
 T_CASE(sync_cond_notify_one_fifo_tail)
     T_CASE(wb_mutex_lock_for)
     T_CASE(wb_mutex_unlock_eperm)
+    T_CASE(wb_os_thread_cond_wait)
+    T_CASE(wb_os_thread_waitgroup_wait)
+    T_CASE(wb_os_thread_once_competes)
+    T_CASE(wb_os_thread_once_reentry)
+    T_CASE(wb_os_thread_rwmutex)
+    T_CASE(wb_os_thread_spsc_read_and_net_poll)
     T_CASE(wb_mutex_lock_canceled)
     T_CASE(wb_cond_wait_canceled)
     T_CASE(wb_wg_go_with)

@@ -608,6 +608,23 @@ T_TEST(wb_scheduler_stop_drains_queued_task)
      * (same lifetime as the graveyard) */
 }
 
+/* start with min_threads == 0: defaults to cores_online (L793) */
+T_TEST(wb_scheduler_start_zero_defaults)
+{
+    cogo_scheduler *s = cogo_scheduler_create();
+    T_REQUIRE(s != NULL);
+    T_CHECK_EQ(cogo_scheduler_start(s, 0, 0), COGO_OK);
+    T_CHECK(cogo_scheduler_task_count(s) == 0);
+    T_CHECK_EQ(cogo_scheduler_stop(s), COGO_OK);
+}
+
+/* go(NULL, ctx) refuses with id 0 (go_impl !fn) */
+T_TEST(wb_go_null_fn)
+{
+    T_REQUIRE(t_ensure_started());
+    T_CHECK_EQ(cogo_go(NULL, NULL), (cogo_id)0);
+}
+
 T_MAIN_BEGIN
 T_CASE(options_roundtrip)
 T_CASE(version_positive)
@@ -634,6 +651,8 @@ T_CASE(go_with_routes_to_given_scheduler)
     T_CASE(wb_settle_storm)
     T_CASE(wb_stack_size_extremes)
     T_CASE(wb_scheduler_stop_drains_queued_task)
+    T_CASE(wb_scheduler_start_zero_defaults)
+    T_CASE(wb_go_null_fn)
     T_CASE(wb_strerror_all_enums)
 T_CASE(shutdown_is_terminal)
 T_MAIN_END
