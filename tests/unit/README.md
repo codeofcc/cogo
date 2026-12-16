@@ -20,12 +20,13 @@ bash scripts/test_unit.sh --filter rendezvous
 # 见 scripts/msvc_x64.bat unit_<t>；盒路径 C:\Users\yanfa\cogo
 ```
 
-判定标准：`cases=60 failed=0`，五套件 checks 合计 705（本地 clang；盒上 MSVC 为
-59/700，netio 的 HUP case 是 POSIX-only `#if !defined(_WIN32)`，平台分叉处差异见各 case 注释）。
+判定标准（2026-12-16 实测，clang 本地）：`cases=71 failed=0`，五套件 checks 合计 820；
+trace 模式六套件 75/868。netio 的 HUP case 是 POSIX-only `#if !defined(_WIN32)`，
+平台分叉处差异见各 case 注释；盒上 MSVC 全套计数以盒上实测为准（m14 时点 59/700）。
 
 ## 套件 × case 台账
 
-### unit_sched（19 case）—— scheduler / context / wakeup / cancel
+### unit_sched（20 case）—— scheduler / context / wakeup / cancel
 | case | 锁定的契约 |
 |---|---|
 | options_roundtrip | cogo_options 字段默认值与 setter 往返 |
@@ -47,8 +48,9 @@ bash scripts/test_unit.sh --filter rendezvous
 | scheduler_custom_lifecycle | 自定义 scheduler 创建/启动/关闭全周期 |
 | go_with_routes_to_given_scheduler | go 指定 scheduler 的路由 |
 | shutdown_is_terminal | shutdown 后 go 拒绝新任务（终态不可逆） |
+| task_stats_done_counts_coroutines | stats().done 必须计协程路径完成（issue 5e24ff2 #1；pthread 路径一直计，tramp 漏计已修） |
 
-### unit_chan（12 case）—— chan / spsc
+### unit_chan（18 case）—— chan / spsc
 | case | 锁定的契约 |
 |---|---|
 | chan_properties | 容量/elem_size/name 只读属性回读 |
@@ -63,8 +65,14 @@ bash scripts/test_unit.sh --filter rendezvous
 | chan_os_popper_handoff_and_close | OS 线程消费：跨线程交付 + close 收尾 |
 | spsc_ring_roundtrip | spsc 环形缓冲写读往返 |
 | spsc_notify_wakes_blocked_reader | **notify 允许 spurious wake：读者醒后须复查条件** |
+| chan_deadline_push_timeout | push_for 满通道按钟超时 → ETIMEDOUT（m14d deadline 实装；恢复分类 granted>canceled>close>deadline） |
+| chan_deadline_pop_timeout | pop_for 空通道按钟超时 |
+| chan_deadline_push_granted | 数据交付压过 deadline：窗口内交付则 push OK |
+| chan_deadline_pop_granted | pop 侧同款：交付压过 deadline |
+| chan_deadline_push_cancel | cancel 压过 deadline：task_cancel 唤醒 park 中的 push_for |
+| chan_deadline_push_close | close 压过 deadline：park 的 push_for 醒成 ECLOSED 且保留元素 |
 
-### unit_sync（10 case）—— mutex / cond / waitgroup / once / rwmutex
+### unit_sync（14 case）—— mutex / cond / waitgroup / once / rwmutex
 | case | 锁定的契约 |
 |---|---|
 | mutex_lock_unlock_try | lock/unlock/try 语义与 EBUSY |
@@ -77,6 +85,10 @@ bash scripts/test_unit.sh --filter rendezvous
 | sync_null_args_reject | NULL 入参返 EINVAL；**sync 对象必须零初始化**（栈对象 memset） |
 | sync_mutex_os_thread_contention | OS 线程与协程争用同一 mutex，双方都能拿到 |
 | sync_cond_notify_one_fifo_tail | notify_one ×3 按 FIFO 唤醒，tail 指针重算正确 |
+| wg_wait_ms_times_out | waitgroup wait_ms 按钟超时返 ETIMEDOUT（OS 线程定时等待走 cogo_os_deadline_after_ms） |
+| wg_wait_ms_wakes_on_done | wait_ms 挂起中被 done 提前唤醒 |
+| wg_late_done_outlives_blob | blob wg 所在栈帧死亡后任务 release 不碰死帧（late-done 语义） |
+| blob_garbage_init_rebuilds | blob 初值垃圾（未 memset）→ SLOT_MAGIC 惰性重建不 SEGV（issues/blob-init-zero-contract） |
 
 ### unit_timer（8 case）—— timer heap / deadline / pacer
 | case | 锁定的契约 |
@@ -284,3 +296,36 @@ T_REQUIRE_EQ 同款）。**两条纪律落锁**：①测试宏参数必须单次
 T_CHECK_EQ/NE 里放函数调用先问副作用；②「asan 绿」必须确认二进制是当前
 源码编的（陈旧二进制会把真 UAF 洗白），工作树批量变更后全链路重编再下
 回归结论。
+
+## m15（2026-12-16）：per-worker mcache 定版后的全用例×平台矩阵
+
+| 套件 | x86 clang | Firefly arm64 | Win x64 MSVC | 0.12 win-arm64 (zig) | android 门 |
+|---|---|---|---|---|---|
+| unit ×5 | **71/820 绿** | **71/820 绿** | sync 14/144 绿，×4 待盒补跑（盒锁定） | 5 exe 已推，待跑（盒锁定） | n/a（仅冒烟编译门） |
+| unit_trace（--trace 六套件） | **75/868 绿** | — | — | — | — |
+| smoke context/sched/sync/chan/spsc/timer | 6/6 绿 | 6/6 绿 | 6/6 绿 | 6/6 绿 | 编译门 7/7+7/7 |
+| smoke_netio | **断言已对齐契约待复跑** | 同左 | 同左 | 同左 | 门过 |
+| stress_sync（5 场景×10 reps） | 绿+TSan 绿 | 绿 | **绿**（看门狗移植后） | 未入 zig 档（build.sh 只编冒烟） | n/a |
+| stress_cancel（200 iters） | 绿×3（去竞态后） | 绿 | 待盒补跑 | n/a | n/a |
+| abi_check / check_headers / asm-check | PASS / PASS / 24 对 ALL OK | — | — | — | — |
+| integ_core ×4 / stress_writable / bench | 本轮未复测（m14d 全绿基线） | — | — | — | — |
+
+### 本轮用例侧修复与发现
+
+1. **stress_cancel 时间竞态（修）**：RUN_LOOPS=500 万空转在快机 <10ms 跑完，10ms 后
+   cancel 必得 ENOENT+exit=2（快机上用例恒空转假绿/假红随负载漂移）。改无界循环
+   +1e9 安全阀后 x86 三连绿、板绿。
+2. **unit_sync/unit_chan CreateThread 原型（修）**：`void*(void*)` 直喂 CreateThread，
+   MSVC 纵容、zig/clang16+ 拒绝。改 `DWORD WINAPI`/`OS_THREAD_FN` 宏分叉。
+3. **stress_cancel 缺 `_POSIX_C_SOURCE`（修）**：nanosleep 靠 -pthread 的 _REENTRANT
+   间接暴露，裸 -std=c11 编不过——用例必须自带 feature 宏。
+4. **smoke_netio :188 陈旧断言（已改待复跑）**：断言要求「清后 get==NO_DEADLINE」，
+   与 netio.h:193「getter 逐字往返，0 stays 0」契约相反（m14d 已按头文件锁契约）。
+   :706「fd reuse 不继承 timeout」为 POSIX 侧 hook-close 覆盖问题，**另案**。
+5. **`cogo_scheduler_create` 无配对 destroy（API 缺口，另案）**：stop 只释放
+   threads/worker_args，scheduler 本体（struct+qs[256] ≈ 61.5KB）不可回收——
+   unit_sched 的 asan 泄漏即此。加 API 走 docs/API_DECISIONS.md 先行。
+6. **unit_sync asan 112B = 设计内**：blob 测试故意让 wg 活过栈帧，无人可 destroy。
+   asan 判读：unit_chan/netio/timer 零泄漏；sync 112B 设计内；sched 61.5KB=第 5 条。
+7. **运维**：两台 Windows 盒（x64 隧道 / 0.12）连续快速连接会触发疑似账户锁定
+   （同凭据数分钟内从可连变 Permission denied）——批量跑套件须串行+间隔。
