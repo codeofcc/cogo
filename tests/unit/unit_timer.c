@@ -246,7 +246,6 @@ T_TEST(timer_null_args_rejected)
 
 /* ================= 白盒补充用例（WHITEBOX.md W-22/23） ================= */
 
-extern int cogo_wakeup_now(cogo_suspend_token token); /* scheduler.c 定义，cogo.h 漏声明 */
 static atomic_int wb_parked;
 /* local flag waiter (netio's t_wait_flag shape, kept suite-local) */
 static int wb_wait_flag(atomic_int *flag)

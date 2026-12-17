@@ -395,8 +395,8 @@ T_TEST(shutdown_is_terminal)
 /* ================= 白盒补充用例（WHITEBOX.md W-05/06/08/09/29） ================= */
 
 #include "cogo/sync.h"
-/* cogo_wakeup_now is defined (scheduler.c) but never declared in cogo.h -
- * header omission, filed separately; extern here keeps the case compilable. */
+/* cogo_wakeup_now / cogo_self_token are declared in cogo.h (the header
+ * omission this comment used to track was fixed in a40c787). */
 
 static atomic_int  wb_done;
 static atomic_int  wb_parked;

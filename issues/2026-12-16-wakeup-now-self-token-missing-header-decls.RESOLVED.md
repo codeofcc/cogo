@@ -29,3 +29,8 @@ COGO_EXPORT cogo_suspend_token cogo_self_token(void);
 ## 回归口径
 
 全 5 个 unit 套件无 extern 仍编译通过；check_headers / abi_check 不回归。
+
+## 处置（维护会话，已解决）
+
+- 修复提交 **a40c787**：`include/cogo/cogo.h` 补 `COGO_EXPORT cogo_suspend_token cogo_self_token(void);` 与 `COGO_EXPORT int cogo_wakeup_now(cogo_suspend_token token);`（cogo.h:248/254），定义处带 COGO_EXPORT。
+- 测试内 `extern` 声明已删（unit_timer.c；unit_sched.c 注释更新）；全平台全矩阵编译通过（2d2098f）。

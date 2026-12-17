@@ -51,3 +51,8 @@ cogo_result r = cogo_suspend_for(&tok, 500 * 1000);   /* 意图：发布 tok 后
 
 unit_timer 全绿（x86 + ARM64）；unit_sched wb_wakeup_now/wb_cancel_self 不回归；
 TSan 无新报告。
+
+## 处置（维护会话，已解决）
+
+- 修复提交 **a40c787**：`cogo_suspend_until` 在 `cogo_suspend()` 之前 `if (out) *out = cogo_self_token();`（`COGO_NO_DEADLINE` 分支与 deadline 分支同律），`cogo_suspend_for` 经 `suspend_until` 获得同语义；`cogo.h` 文档模式同步改为「先 `cogo_self_token()` 发布，再 suspend」。
+- 回归：unit_timer `wb_suspend_for_woken` 转绿（20/377，x86 + ARM64 + Win 全矩阵）；unit_sched `wb_wakeup_now`/`wb_cancel_self` 不回归。

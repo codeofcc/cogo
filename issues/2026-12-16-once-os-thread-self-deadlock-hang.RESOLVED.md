@@ -37,3 +37,8 @@ sentinel silently disabled the check.
 Probe now returns `COGO_EINTERNAL` (13) immediately on the OS-thread path;
 coroutine path unchanged. Unit case `b_once_contracts` (tests/unit/unit_boundary.c)
 keeps both paths covered.
+
+## 处置（维护会话，已解决）
+
+- 已在 **3f0cd42**（「fix(sync): OS-thread once self-deadlock detected; hot paths go [RAW]」）落地：`once_runner` 记录 `runner_os`，`once_is_self_run()` 双路径（协程比 task id、OS 线程比 `cogo_os_tid_equal`），`cogo_once_run` 两路径统一检测，自死锁立即返回 `COGO_EINTERNAL`。
+- 回归：unit_boundary `b_once_contracts` 锁两路径；全平台矩阵（Linux x64/arm64、Win x64/arm64）全绿（2d2098f）。

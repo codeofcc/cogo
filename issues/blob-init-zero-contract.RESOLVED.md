@@ -36,3 +36,8 @@
 结构体内嵌 blob 的场景由 init 先 memset 兜底，无风险面。
 
 （此前 3 项报告 task-stats/wait_ms-stub/poll-nfd 已确认解决，文件已更名 .RESOLVED.md；本文件为新增独立观察。）
+
+## 处置（维护会话，已解决）
+
+- 修复提交 **898a571**（2026-12-11，「fix(sync): magic sentinel in blob slot words - garbage never dereferenced」）：blob 槽字带 magic 哨兵，stale garbage 视为未初始化重建而非解引用为 impl 指针（sync.h 已同步注释：「Storage SHOULD be zeroed ... the blob carries a magic sentinel, so stale garbage is rebuilt instead of being dereferenced as an impl pointer」）。
+- 测试纪律保留：栈上 fresh blob 仍先 memset 清零（WHITEBOX §16.1）；调用方侧结论不变（`= {0}` 或 `COGO_*_INIT` 最稳）。

@@ -48,3 +48,9 @@ COGO_OK / COGO_ETIMEDOUT。OS 线程路径保持 EUNSUPPORTED 并锁进 sync.h �
 ## 回归口径
 
 unit_sync 全绿（x86 + ARM64）；wb_mutex_lock_for 的两个断言转绿且无回归。
+
+## 处置（维护会话，已解决）
+
+- 修复提交 **a40c787**（「fix(sync): implement mutex lock_for/until via timer wake; publish suspend tokens before park」）。
+- 实现：`cogo_mutex_lock_for` → `cogo_mutex_lock_until`，协程内按 chan deadline 同构路径（`cogo_timer_arm_wake` + suspend + 区分 OK/ETIMEDOUT）；`duration_us == COGO_NO_DEADLINE` 走 `cogo_mutex_lock`。OS 线程路径保持 EUNSUPPORTED（sync.h 契约注释已写明「Coroutine-only: from a plain OS thread these return COGO_EUNSUPPORTED」）。
+- 回归：unit_sync `wb_mutex_lock_for` 转绿（x86 gcc/clang + ARM64 板 + Windows MSVC/mingw/zig，31/277）。
