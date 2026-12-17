@@ -623,3 +623,30 @@ race 修复后三连 0 warnings（§16.9）；板端 aarch64 155/2082 全绿
 412/834=49.4%。过程揪出并修复库 bug 1 个（§15 stop-drain）、
 测试竞态 1 个（§16.9）、澄清契约 2 个（blob 惰性初始化、
 c_* double-free 消息）。
+
+## 17. 集成测试（12-17，tests/integ/integ_core.c 4→7 case）
+
+用户令「现在做集成测试」：在白盒 100% 行覆盖之上，用真实组合场景验证跨模块
+行为。新增 3 case（+35 checks；合计 **7 cases / 197 checks**，旧 4 case
+162 checks 未动）：
+
+| case | 组合场景 | 锁定的跨模块契约 |
+|---|---|---|
+| integ_spsc_os_bridge | main（OS 线程）try_write 生产 500 项 → 协程 cogo_spsc_read park 消费 | OS↔协程握手：满时 notify+真 sleep 重试、显式 notify 唤醒、无丢项、和=Σ1..500 |
+| integ_cond_mutex_bounded | 2 生产者 / 2 消费者、容量 8、400 项，wait/notify 全在锁内 | cond+mutex 在多 worker 协程上不丢唤醒（left 归零时 notify_one(ne) 唤醒同类观察者）；sum=1..400 |
+| integ_hook_echo（POSIX only） | `cogo_netio_install(COGO_HOOK_AUTO)` 后**纯阻塞风格**代码（read/write/accept/connect/poll/close，零 fd_wait）4 client × 30 轮回显 | hook 三条件 dispatch（installed ∧ fd_registered ∧ in_coroutine）：socket() post-install 自动注册+nb；accept/connect/poll 自动 park；close 无条件 on_close 唤醒收尾；uninstall 摘钩 |
+
+实测矩阵：
+- x86 -O2：7/7 197 checks，全量 10 连绿；新 case 单跑 15/15
+  （hook 12 / spsc 8 / cond 15 checks）
+- ASan+UBSan：7/7 199 checks 绿；TSan（-O1 -DCOGO_TSAN）：7/7 201 checks、
+  0 warnings、exit 0
+- 板端 aarch64 -static：7/7 197 checks 绿（hook 在板上同样走 epoll 路径生效）
+- Windows 语法面：zig cc -target x86_64-windows-gnu -fsyntax-only 过
+  （hook case 由 `#if !defined(_WIN32)` 排除；Windows 后端是显式 API/IOCP）
+- stress_writable 回归：1 case / 23 checks 绿
+
+hook case 收尾语义（读码 + 实测确认）：`close()` 的 hook **无** in_coroutine
+条件 → main 线程 close(lfd) 也会跑 cogo_fd_on_close(lfd)，把 park 的 server
+poll 以 ECANCELED→EINTR 唤醒；server 在 poll 返回后先查 stop flag 再继续，
+避免 fd 号回收竞态；conn 协程 read()==0（对端 close）自然退出并 close(cfd)。

@@ -43,6 +43,8 @@ static void i_wsa_init(void)
 }
 #else
 #include <arpa/inet.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #define x_close close
@@ -576,9 +578,344 @@ T_TEST(integ_mixed_soak)
     T_CHECK_EQ(cogo_chan_destroy(g_soak_ch), COGO_OK);
 }
 
+/* ======================================================================
+ * 5. spsc across the OS-thread boundary: the main (OS) thread produces,
+ *    a coroutine on the multi-worker scheduler consumes with
+ *    cogo_spsc_read (parks on empty; explicit cogo_spsc_notify wakes).
+ * ==================================================================== */
+
+#define SPSC_N 500
+
+static cogo_spsc *g_sp_spsc;
+static atomic_long g_sp_sum;
+static atomic_int g_sp_consumed;
+static atomic_int g_sp_ready;
+
+static cogo_result t_spsc_consumer(void *ctx)
+{
+    (void)ctx;
+    long sum = 0;
+    int n = 0;
+    atomic_store(&g_sp_ready, 1);
+    for (;;) {
+        long v;
+        if (cogo_spsc_read(g_sp_spsc, &v) != COGO_OK) break; /* cannot fail here */
+        sum += v;
+        if (++n == SPSC_N) break;
+    }
+    atomic_store(&g_sp_sum, sum);
+    atomic_store(&g_sp_consumed, n);
+    return COGO_OK;
+}
+
+T_TEST(integ_spsc_os_bridge)
+{
+    T_REQUIRE(i_start());
+    g_sp_spsc = cogo_spsc_create(64, sizeof(long));
+    T_REQUIRE(g_sp_spsc != NULL);
+    atomic_store(&g_sp_ready, 0);
+    atomic_store(&g_sp_consumed, 0);
+    atomic_store(&g_sp_sum, 0);
+    {
+        cogo_id id = cogo_go(t_spsc_consumer, NULL);
+        T_REQUIRE(id != (cogo_id)0);
+    }
+    {
+        int waited = 0;
+        while (!atomic_load(&g_sp_ready) && waited++ < I_TIMEOUT_MS)
+            cogo_sleep_us(1000);
+    }
+    T_REQUIRE(atomic_load(&g_sp_ready) == 1);
+
+    /* main is an OS thread: try_write never blocks; full -> real sleep */
+    long expect = 0;
+    for (long v = 1; v <= SPSC_N; v++) {
+        while (!cogo_spsc_try_write(g_sp_spsc, &v)) {
+            cogo_spsc_notify(g_sp_spsc);
+            cogo_sleep_us(1000);
+        }
+        cogo_spsc_notify(g_sp_spsc); /* explicit wake per contract */
+        expect += v;
+    }
+    {
+        int waited = 0;
+        while (atomic_load(&g_sp_consumed) != SPSC_N && waited++ < I_TIMEOUT_MS)
+            cogo_sleep_us(1000);
+    }
+    T_CHECK_EQ(atomic_load(&g_sp_consumed), SPSC_N);  /* no item lost */
+    T_CHECK_EQ(atomic_load(&g_sp_sum), expect);       /* sum intact */
+    T_REQUIRE(i_wait_idle());
+    T_CHECK_EQ(cogo_spsc_destroy(g_sp_spsc), COGO_OK);
+}
+
+/* ======================================================================
+ * 6. cond+mutex bounded queue: the pthread-style shape on coroutines -
+ *    2 producers / 2 consumers on the multi-worker scheduler, capacity 8.
+ *    Sum 1..CB_N must survive out of order (each consumer adds locally,
+ *    aggregated atomically) and the wait/notify protocol must not lose
+ *    a wakeup (blocked waiters on both sides, notify under the lock).
+ * ==================================================================== */
+
+#define CB_CAP 8
+#define CB_N   400
+
+static cogo_mutex g_cb_mu;
+static cogo_cond  g_cb_ne;
+static cogo_cond  g_cb_nf;
+static long g_cb_buf[CB_CAP];
+static int  g_cb_head;
+static int  g_cb_tail;
+static int  g_cb_count;
+static int  g_cb_left; /* items still to be taken (under mu) */
+static atomic_long g_cb_sum;
+
+static cogo_result t_cb_producer(void *ctx)
+{
+    intptr_t id = (intptr_t)ctx;
+    int per = CB_N / 2;
+    for (int i = 0; i < per; i++) {
+        long v = (long)(i * 2 + id + 1); /* id 0 -> odds, id 1 -> evens */
+        cogo_mutex_lock(&g_cb_mu);
+        while (g_cb_count == CB_CAP) cogo_cond_wait(&g_cb_nf, &g_cb_mu);
+        g_cb_buf[g_cb_tail] = v;
+        g_cb_tail = (g_cb_tail + 1) % CB_CAP;
+        g_cb_count++;
+        cogo_cond_notify_one(&g_cb_ne);
+        cogo_mutex_unlock(&g_cb_mu);
+    }
+    return COGO_OK;
+}
+
+static cogo_result t_cb_consumer(void *ctx)
+{
+    (void)ctx;
+    long sum = 0;
+    for (;;) {
+        cogo_mutex_lock(&g_cb_mu);
+        while (g_cb_count == 0 && g_cb_left > 0)
+            cogo_cond_wait(&g_cb_ne, &g_cb_mu);
+        if (g_cb_count == 0) { /* left == 0: nothing will ever arrive */
+            cogo_mutex_unlock(&g_cb_mu);
+            break;
+        }
+        long v = g_cb_buf[g_cb_head];
+        g_cb_head = (g_cb_head + 1) % CB_CAP;
+        g_cb_count--;
+        g_cb_left--;
+        cogo_cond_notify_one(&g_cb_nf);
+        /* wake a sibling that may be parked on empty when left hits 0 */
+        cogo_cond_notify_one(&g_cb_ne);
+        cogo_mutex_unlock(&g_cb_mu);
+        sum += v;
+    }
+    atomic_fetch_add(&g_cb_sum, sum);
+    return COGO_OK;
+}
+
+T_TEST(integ_cond_mutex_bounded)
+{
+    T_REQUIRE(i_start());
+    memset(&g_cb_mu, 0, sizeof(g_cb_mu)); /* fresh-blob contract */
+    memset(&g_cb_ne, 0, sizeof(g_cb_ne));
+    memset(&g_cb_nf, 0, sizeof(g_cb_nf));
+    T_REQUIRE_EQ(cogo_mutex_init(&g_cb_mu), COGO_OK);
+    T_REQUIRE_EQ(cogo_cond_init(&g_cb_ne), COGO_OK);
+    T_REQUIRE_EQ(cogo_cond_init(&g_cb_nf), COGO_OK);
+    g_cb_head = g_cb_tail = g_cb_count = 0;
+    g_cb_left = CB_N;
+    atomic_store(&g_cb_sum, 0);
+    {
+        cogo_id id;
+        id = cogo_go(t_cb_producer, (void *)0); T_REQUIRE(id != (cogo_id)0);
+        id = cogo_go(t_cb_producer, (void *)1); T_REQUIRE(id != (cogo_id)0);
+        id = cogo_go(t_cb_consumer, NULL);      T_REQUIRE(id != (cogo_id)0);
+        id = cogo_go(t_cb_consumer, NULL);      T_REQUIRE(id != (cogo_id)0);
+    }
+    T_REQUIRE(i_wait_idle()); /* all four tasks finished */
+    T_CHECK_EQ(g_cb_left, 0);
+    T_CHECK_EQ(g_cb_count, 0);
+    T_CHECK_EQ(atomic_load(&g_cb_sum), (long)CB_N * (CB_N + 1) / 2);
+    T_CHECK_EQ(cogo_cond_destroy(&g_cb_ne), COGO_OK);
+    T_CHECK_EQ(cogo_cond_destroy(&g_cb_nf), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_destroy(&g_cb_mu), COGO_OK);
+}
+
+/* ======================================================================
+ * 7. hook echo (POSIX only): the same loopback echo written in plain
+ *    blocking style after cogo_netio_install(COGO_HOOK_AUTO) - read()/
+ *    write()/accept()/connect()/poll()/close() are intercepted for
+ *    registered fds inside coroutines and park on the reactor (Go
+ *    netpoller shape, zero explicit fd_wait calls in this case).
+ *    The Windows backend is explicit-API/IOCP and has no libc hooks.
+ * ==================================================================== */
+#if !defined(_WIN32)
+
+#define HK_MSGSZ 512
+#define HK_ROUNDS 30
+#define HK_CLIENTS 4
+
+static atomic_int g_hook_listen;
+static atomic_int g_hook_port;
+static atomic_int g_hook_stop;
+static atomic_int g_hook_clients_done;
+static atomic_int g_hook_fail;
+static atomic_int g_hook_conn_alive;
+
+/* blocking-style exact IO: the hooks park, no fd_wait here */
+static int hk_read_exact(int fd, char *buf, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        ssize_t k = read(fd, buf + got, n - got);
+        if (k <= 0) return -1;
+        got += (size_t)k;
+    }
+    return 0;
+}
+
+static int hk_write_exact(int fd, const char *buf, size_t n)
+{
+    size_t put = 0;
+    while (put < n) {
+        ssize_t k = write(fd, buf + put, n - put);
+        if (k <= 0) return -1;
+        put += (size_t)k;
+    }
+    return 0;
+}
+
+static cogo_result t_hook_conn(void *ctx)
+{
+    int fd = (int)(intptr_t)ctx;
+    char buf[HK_MSGSZ];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf)); /* hook -> park on EAGAIN */
+        if (n <= 0) break;                      /* peer closed */
+        if (hk_write_exact(fd, buf, (size_t)n) != 0) break;
+    }
+    close(fd); /* hooked: drops fd ctx before the number recycles */
+    atomic_fetch_sub(&g_hook_conn_alive, 1);
+    return COGO_OK;
+}
+
+static cogo_result t_hook_server(void *ctx)
+{
+    (void)ctx;
+    int lfd = atomic_load(&g_hook_listen);
+    for (;;) {
+        struct pollfd p;
+        p.fd = lfd;
+        p.events = POLLIN;
+        p.revents = 0;
+        int pr = poll(&p, 1, 300); /* hook -> parks up to 300ms */
+        if (atomic_load(&g_hook_stop)) break;
+        if (pr <= 0) continue;
+        int cfd = accept(lfd, NULL, NULL); /* hook -> cogo_net_accept */
+        if (cfd < 0) break;
+        atomic_fetch_add(&g_hook_conn_alive, 1);
+        if (cogo_go(t_hook_conn, (void *)(intptr_t)cfd) == (cogo_id)0) {
+            close(cfd);
+            atomic_fetch_sub(&g_hook_conn_alive, 1);
+        }
+    }
+    return COGO_OK;
+}
+
+static cogo_result t_hook_client(void *ctx)
+{
+    intptr_t id = (intptr_t)ctx;
+    int port = atomic_load(&g_hook_port);
+    int fd = (int)socket(AF_INET, SOCK_STREAM, 0); /* hook: register + nb */
+    if (fd < 0) {
+        atomic_store(&g_hook_fail, 1);
+        return COGO_OK;
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((uint16_t)port);
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { /* hook */
+        close(fd);
+        atomic_store(&g_hook_fail, 1);
+        return COGO_OK;
+    }
+    char snd[HK_MSGSZ], rcv[HK_MSGSZ];
+    for (int rd = 0; rd < HK_ROUNDS; rd++) {
+        memset(snd, (int)(id * 16 + rd), sizeof(snd));
+        if (hk_write_exact(fd, snd, sizeof(snd)) != 0) {
+            atomic_store(&g_hook_fail, 1);
+            break;
+        }
+        if (hk_read_exact(fd, rcv, sizeof(rcv)) != 0 ||
+            memcmp(snd, rcv, sizeof(snd)) != 0) {
+            atomic_store(&g_hook_fail, 1);
+            break;
+        }
+    }
+    close(fd);
+    atomic_fetch_add(&g_hook_clients_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(integ_hook_echo)
+{
+    T_REQUIRE(i_start());
+    signal(SIGPIPE, SIG_IGN);
+    T_REQUIRE_EQ(cogo_netio_install(COGO_HOOK_AUTO), COGO_OK);
+    int lfd = -1, port = 0;
+    T_REQUIRE(i_tcp_listen(&lfd, &port) == 0); /* socket() post-install:
+                                                * auto-registered + nb */
+    atomic_store(&g_hook_listen, lfd);
+    atomic_store(&g_hook_port, port);
+    atomic_store(&g_hook_stop, 0);
+    atomic_store(&g_hook_clients_done, 0);
+    atomic_store(&g_hook_fail, 0);
+    atomic_store(&g_hook_conn_alive, 0);
+
+    {
+        cogo_id id = cogo_go(t_hook_server, NULL);
+        T_REQUIRE(id != (cogo_id)0);
+    }
+    for (intptr_t i = 0; i < HK_CLIENTS; i++) {
+        cogo_id id = cogo_go(t_hook_client, (void *)i);
+        T_REQUIRE(id != (cogo_id)0);
+    }
+    {
+        int waited = 0;
+        while (atomic_load(&g_hook_clients_done) != HK_CLIENTS) {
+            cogo_sleep_us(1000);
+            if (++waited > I_TIMEOUT_MS) break;
+        }
+    }
+    T_CHECK_EQ(atomic_load(&g_hook_clients_done), HK_CLIENTS);
+    T_CHECK_EQ(atomic_load(&g_hook_fail), 0);
+    atomic_store(&g_hook_stop, 1);
+    /* close() is hooked unconditionally (no in-coroutine condition): main's
+     * close runs cogo_fd_on_close(lfd) - wakes the parked server poll with
+     * ECANCELED -> EINTR - then the real close. The server sees stop=1 and
+     * exits without the number being recycled underneath it. */
+    x_close(lfd);
+    {
+        int waited = 0;
+        while (atomic_load(&g_hook_conn_alive) != 0) {
+            cogo_sleep_us(1000);
+            T_REQUIRE(++waited <= I_TIMEOUT_MS);
+        }
+    }
+    T_REQUIRE(i_wait_idle());
+    T_CHECK_EQ(cogo_netio_uninstall(), COGO_OK);
+}
+#endif /* !_WIN32 */
+
 T_MAIN_BEGIN
 T_CASE(integ_pipeline_stages)
 T_CASE(integ_fan_in_fan_out)
 T_CASE(integ_echo_loopback)
 T_CASE(integ_mixed_soak)
+T_CASE(integ_spsc_os_bridge)
+T_CASE(integ_cond_mutex_bounded)
+#if !defined(_WIN32)
+T_CASE(integ_hook_echo)
+#endif
 T_MAIN_END

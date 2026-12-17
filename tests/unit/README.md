@@ -119,7 +119,7 @@ trace 模式六套件 75/868。netio 的 HUP case 是 POSIX-only `#if !defined(_
 | netio_read_write_full | read_full/write_full 语义 |
 | netio_install_none_and_describe | **install(NONE) 平台分叉**：POSIX 不置 installed=0；Windows IOCP 置 1（netio_win.c:1063） |
 
-### integ（tests/integ/integ_core.c，4 case）—— 端到端：pipeline / fan_in / echo / soak
+### integ（tests/integ/integ_core.c，7 case）—— 端到端：pipeline / fan_in / echo / soak / spsc / cond / hook
 
 ```bash
 # 构建运行（ASan+UBSan；ASAN_OPTIONS=detect_leaks=0）
@@ -137,6 +137,9 @@ ASAN_OPTIONS=detect_leaks=0 timeout 120 /tmp/u_integ --filter echo   # 单 case
 | integ_fan_in_fan_out | 多生产者→chan→多消费者 fan 拓扑 |
 | integ_echo_loopback | netio TCP loopback：server accept + 4 client × 50 轮逐字节回显（fd_wait 读写路径） |
 | integ_mixed_soak | 混合负载 soak：chan + timer + cancel 三方记账（done+canceled+never_ran=SOAK_N） |
+| integ_spsc_os_bridge | main OS 线程 try_write 生产 500 项 → 协程 cogo_spsc_read park 消费（满则 notify+sleep 重试，和校验） |
+| integ_cond_mutex_bounded | 2 生产者/2 消费者、容量 8、400 项 cond+mutex 有界队列（wait/notify 全在锁内，sum=1..400） |
+| integ_hook_echo（POSIX-only） | HOOK_AUTO 后纯阻塞风格 read/write/accept/connect/poll/close 回显 4 client × 30 轮（hook 三条件 dispatch 自动 park） |
 
 另 `stress_writable.c`（独立二进制）：stale-fire 修复的正名压测——修复前 100%
 复现 connwrote<conngot 字节丢失，修复后 8/8 绿。
