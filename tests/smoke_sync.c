@@ -898,16 +898,18 @@ static void test_rwm_cancel_chain(void)
      * (scheduler.c "queued, never started" hunt), so the wg_done() in
      * rwc_writer would never land and cogo_waitgroup_wait below would
      * hang forever (2/10 runs hung on gcc before this wait was added). */
-    for (int i = 0; i < 100000 && !atomic_load(&s_rwc_w1_started); i++) {
-        cogo_yield();
-    }
-    CHECK(atomic_load(&s_rwc_w1_started) == 1, "writer 1 started before cancel");
-    for (int i = 0; i < 10000; i++) {      /* until wq is non-empty        */
+    /* Main is an OS thread: cogo_yield() is a NO-OP there (the old loop
+     * burned 100000 iterations and fell through before w1 even started
+     * under load, then cancel() retired the never-started READY task and
+     * the waitgroup hung with 0 running tasks). Poll with a real sleep. */
+    CHECK(poll_atomic_eq(&s_rwc_w1_started, 1, 2000),
+          "writer 1 started before cancel");
+    for (int i = 0; i < 2000; i++) {      /* until wq is non-empty        */
         if (cogo_rwmutex_try_rlock(&s_rwc) == COGO_EBUSY) {
             break;
         }
         cogo_rwmutex_runlock(&s_rwc);      /* undo the probe's reader slot */
-        cogo_yield();
+        msleep(1);
     }
     /* w2 may or may not be queued yet; cancel w1, then release. */
     CHECK(cogo_task_cancel(w1) == COGO_OK, "cancel parked writer 1");
@@ -950,9 +952,9 @@ static void test_rwm_cancel_reader(void)
     CHECK(cogo_rwmutex_wlock(&s_rwc) == COGO_OK, "hold write side");
     cogo_id r1 = cogo_go(rwc_dead_reader, NULL);
     CHECK(r1 != 0, "reader submitted");
-    while (!atomic_load(&s_rwc_parked)) {
-        cogo_yield();                      /* let it start and park     */
-    }
+    /* OS-thread main: poll with msleep (cogo_yield is a no-op here). */
+    CHECK(poll_atomic_eq(&s_rwc_parked, 1, 2000), "reader started");
+    msleep(2);                             /* let it reach the queue/park  */
     CHECK(cogo_task_cancel(r1) == COGO_OK, "cancel parked reader");
     CHECK(cogo_rwmutex_wunlock(&s_rwc) == COGO_OK, "release write side");
     cogo_waitgroup_wait(&s_rwc_wg);
@@ -1034,7 +1036,305 @@ static void test_cls_os_thread(void)
 }
 
 /* ---------------------------------------------------------------- */
+/* 22. waiter-chain churn soak: cancel/notify deleting from the       */
+/*     middle and tail of the FIFO waiter lists; deadline re-lock     */
+/* ---------------------------------------------------------------- */
 
+#define CWC_ROUNDS 40
+#define CWC_WAITERS 5
+static cogo_mutex s_cwc_mu = COGO_MUTEX_INIT;
+static cogo_cond s_cwc_cv = COGO_COND_INIT;
+static atomic_int s_cwc_ready, s_cwc_done, s_cwc_ok, s_cwc_cxl, s_cwc_err, s_cwc_gen;
+static int s_cwc_code[CWC_WAITERS];   /* raw outcome per waiter, diagnosis */
+
+static cogo_result cwc_waiter(void *arg)
+{
+    int idx = (int)(intptr_t)arg;
+    cogo_result r0 = cogo_mutex_lock(&s_cwc_mu);
+    if (r0 != COGO_OK) {
+        s_cwc_code[idx] = 1000 + (int)r0;
+        atomic_fetch_add(&s_cwc_err, 1);
+        atomic_fetch_add(&s_cwc_done, 1);
+        return COGO_OK;
+    }
+    int seen = atomic_load(&s_cwc_gen);
+    atomic_fetch_add(&s_cwc_ready, 1);
+    cogo_result cr = COGO_OK;
+    int locked = 1;
+    while (atomic_load(&s_cwc_gen) == seen) {
+        cr = cogo_cond_wait(&s_cwc_cv, &s_cwc_mu);
+        if (cr == COGO_ECANCELED) {
+            /* cond_wait returns with the mutex held on ECANCELED too. */
+            (void)cogo_mutex_unlock(&s_cwc_mu);
+            locked = 0;
+            break;
+        }
+        if (cr != COGO_OK) {
+            (void)cogo_mutex_unlock(&s_cwc_mu);
+            locked = 0;
+            break;
+        }
+    }
+    if (locked) {
+        cogo_mutex_unlock(&s_cwc_mu);
+    }
+    s_cwc_code[idx] = (int)cr;
+    if (cr == COGO_OK) {
+        atomic_fetch_add(&s_cwc_ok, 1);
+    } else if (cr == COGO_ECANCELED) {
+        atomic_fetch_add(&s_cwc_cxl, 1);
+    } else {
+        atomic_fetch_add(&s_cwc_err, 1);
+    }
+    atomic_fetch_add(&s_cwc_done, 1);
+    return COGO_OK;
+}
+
+static void test_waiter_chain_churn(void)
+{
+    int hung = 0;
+    int bad = 0;
+    for (int round = 0; round < CWC_ROUNDS; round++) {
+        atomic_store(&s_cwc_ready, 0);
+        atomic_store(&s_cwc_done, 0);
+        atomic_store(&s_cwc_ok, 0);
+        atomic_store(&s_cwc_cxl, 0);
+        atomic_store(&s_cwc_err, 0);
+        cogo_id ids[CWC_WAITERS];
+        for (int i = 0; i < CWC_WAITERS; i++) {
+            s_cwc_code[i] = 9999;
+            ids[i] = cogo_go(cwc_waiter, (void *)(intptr_t)i);
+        }
+        if (!poll_atomic_eq(&s_cwc_ready, CWC_WAITERS, 3000)) {
+            hung++;
+            continue;
+        }
+        msleep(2);                 /* every waiter reaches swait_push + park */
+        int mode = round % 4;
+        if (mode == 0) {
+            (void)cogo_task_cancel(ids[0]);        /* head */
+        } else if (mode == 1) {
+            (void)cogo_task_cancel(ids[2]);        /* middle */
+        } else if (mode == 2) {
+            (void)cogo_task_cancel(ids[4]);        /* tail */
+        } else {
+            (void)cogo_task_cancel(ids[2]);
+            (void)cogo_task_cancel(ids[3]);
+        }
+        cogo_mutex_lock(&s_cwc_mu);
+        atomic_fetch_add(&s_cwc_gen, 1);
+        if (round & 1) {
+            (void)cogo_cond_notify_one(&s_cwc_cv);
+        }
+        (void)cogo_cond_notify_all(&s_cwc_cv);
+        cogo_mutex_unlock(&s_cwc_mu);
+        if (!poll_atomic_eq(&s_cwc_done, CWC_WAITERS, 3000)) {
+            hung++;
+            continue;
+        }
+        if (atomic_load(&s_cwc_ok) + atomic_load(&s_cwc_cxl) != CWC_WAITERS) {
+            bad++;
+        }
+        if (atomic_load(&s_cwc_err) != 0) {
+            printf("cwc diagnosis round %d mode %d codes %d %d %d %d %d\n",
+                   round, mode, s_cwc_code[0], s_cwc_code[1], s_cwc_code[2],
+                   s_cwc_code[3], s_cwc_code[4]);
+            bad++;
+        }
+    }
+    CHECK(hung == 0, "cond waiter chain churn finished every round");
+    CHECK(bad == 0, "cond waiter chain churn results OK/ECANCELED only");
+    CHECK(cogo_mutex_is_locked(&s_cwc_mu) == 0, "cond churn mutex left unlocked");
+}
+
+/* Mutex wait-queue churn: blocking waiters + short-deadline lock_for
+ * waiters + a mid-queue cancel, while one holder pins the lock. */
+#define MWC_ROUNDS 30
+#define MWC_WAITERS 6
+static cogo_mutex s_mwc_mu = COGO_MUTEX_INIT;
+static atomic_int s_mwc_holding, s_mwc_release, s_mwc_ready, s_mwc_done;
+static atomic_int s_mwc_ok, s_mwc_to, s_mwc_cxl, s_mwc_err;
+
+static cogo_result mwc_holder(void *arg)
+{
+    (void)arg;
+    if (cogo_mutex_lock(&s_mwc_mu) != COGO_OK) {
+        atomic_fetch_add(&s_mwc_err, 1);
+        atomic_store(&s_mwc_holding, 2);
+        atomic_fetch_add(&s_mwc_done, 1);
+        return COGO_OK;
+    }
+    atomic_store(&s_mwc_holding, 1);
+    while (!atomic_load(&s_mwc_release)) {
+        cogo_sleep_ms(1);
+    }
+    cogo_mutex_unlock(&s_mwc_mu);
+    atomic_fetch_add(&s_mwc_done, 1);
+    return COGO_OK;
+}
+
+static cogo_result mwc_waiter(void *arg)
+{
+    int idx = (int)(intptr_t)arg;
+    atomic_fetch_add(&s_mwc_ready, 1);
+    cogo_result r;
+    if (idx % 3 == 0) {
+        r = cogo_mutex_lock_for(&s_mwc_mu, 500 + 300 * (idx % 4));
+    } else {
+        r = cogo_mutex_lock(&s_mwc_mu);
+    }
+    if (r == COGO_OK) {
+        atomic_fetch_add(&s_mwc_ok, 1);
+        cogo_mutex_unlock(&s_mwc_mu);
+    } else if (r == COGO_ETIMEDOUT) {
+        atomic_fetch_add(&s_mwc_to, 1);
+    } else if (r == COGO_ECANCELED) {
+        atomic_fetch_add(&s_mwc_cxl, 1);
+    } else {
+        atomic_fetch_add(&s_mwc_err, 1);
+    }
+    atomic_fetch_add(&s_mwc_done, 1);
+    return COGO_OK;
+}
+
+static void test_mutex_wait_churn(void)
+{
+    static const int victims[4] = {1, 2, 4, 5}; /* blocking waiters only */
+    int hung = 0;
+    int bad = 0;
+    for (int round = 0; round < MWC_ROUNDS; round++) {
+        atomic_store(&s_mwc_holding, 0);
+        atomic_store(&s_mwc_release, 0);
+        atomic_store(&s_mwc_ready, 0);
+        atomic_store(&s_mwc_done, 0);
+        atomic_store(&s_mwc_ok, 0);
+        atomic_store(&s_mwc_to, 0);
+        atomic_store(&s_mwc_cxl, 0);
+        atomic_store(&s_mwc_err, 0);
+        (void)cogo_go(mwc_holder, NULL);
+        if (!poll_atomic_eq(&s_mwc_holding, 1, 3000)) {
+            hung++;
+            break;
+        }
+        cogo_id ids[MWC_WAITERS];
+        for (int i = 0; i < MWC_WAITERS; i++) {
+            ids[i] = cogo_go(mwc_waiter, (void *)(intptr_t)i);
+        }
+        if (!poll_atomic_eq(&s_mwc_ready, MWC_WAITERS, 3000)) {
+            hung++;
+            atomic_store(&s_mwc_release, 1);
+            break;
+        }
+        msleep(2);
+        (void)cogo_task_cancel(ids[victims[round % 4]]);
+        msleep(1);
+        atomic_store(&s_mwc_release, 1);
+        if (!poll_atomic_eq(&s_mwc_done, MWC_WAITERS + 1, 4000)) {
+            hung++;
+            break;
+        }
+        if (atomic_load(&s_mwc_err) != 0) {
+            bad++;
+        }
+        if (atomic_load(&s_mwc_ok) + atomic_load(&s_mwc_to) +
+                atomic_load(&s_mwc_cxl) != MWC_WAITERS) {
+            bad++;
+        }
+        if (cogo_mutex_is_locked(&s_mwc_mu)) {
+            bad++;
+        }
+    }
+    CHECK(hung == 0, "mutex wait churn finished every round");
+    CHECK(bad == 0, "mutex wait churn results OK/ETIMEDOUT/ECANCELED only");
+}
+
+/* once waiter churn: cancel parked once waiters while init is still
+ * running, so cancel-woken waiters race the completion warp/notify path */
+#define OWC_ROUNDS 20
+#define OWC_W 5
+static cogo_once s_owc_once;
+static atomic_int s_owc_started, s_owc_inits, s_owc_ready, s_owc_done;
+static atomic_int s_owc_ok, s_owc_cxl, s_owc_err;
+
+static cogo_result owc_init(void *ctx)
+{
+    (void)ctx;
+    atomic_fetch_add(&s_owc_inits, 1);
+    atomic_store(&s_owc_started, 1);
+    cogo_sleep_ms(15);
+    return COGO_OK;
+}
+
+static cogo_result owc_runner(void *ctx)
+{
+    (void)ctx;
+    cogo_result r = cogo_once_run(&s_owc_once, owc_init, NULL);
+    if (r != COGO_OK) {
+        atomic_fetch_add(&s_owc_err, 1);
+    }
+    atomic_fetch_add(&s_owc_done, 1);
+    return COGO_OK;
+}
+
+static cogo_result owc_waiter(void *ctx)
+{
+    (void)ctx;
+    atomic_fetch_add(&s_owc_ready, 1);
+    cogo_result r = cogo_once_run(&s_owc_once, owc_init, NULL);
+    if (r == COGO_OK) {
+        atomic_fetch_add(&s_owc_ok, 1);
+    } else if (r == COGO_ECANCELED) {
+        atomic_fetch_add(&s_owc_cxl, 1);
+    } else {
+        atomic_fetch_add(&s_owc_err, 1);
+    }
+    atomic_fetch_add(&s_owc_done, 1);
+    return COGO_OK;
+}
+
+static void test_once_wait_churn(void)
+{
+    int hung = 0;
+    int bad = 0;
+    for (int round = 0; round < OWC_ROUNDS; round++) {
+        memset(&s_owc_once, 0, sizeof s_owc_once);
+        atomic_store(&s_owc_started, 0);
+        atomic_store(&s_owc_inits, 0);
+        atomic_store(&s_owc_ready, 0);
+        atomic_store(&s_owc_done, 0);
+        atomic_store(&s_owc_ok, 0);
+        atomic_store(&s_owc_cxl, 0);
+        atomic_store(&s_owc_err, 0);
+        (void)cogo_go(owc_runner, NULL);
+        if (!poll_atomic_eq(&s_owc_started, 1, 3000)) {
+            hung++;
+            break;
+        }
+        cogo_id ids[OWC_W];
+        for (int i = 0; i < OWC_W; i++) {
+            ids[i] = cogo_go(owc_waiter, NULL);
+        }
+        if (!poll_atomic_eq(&s_owc_ready, OWC_W, 3000)) {
+            hung++;
+            break;
+        }
+        msleep(2);
+        (void)cogo_task_cancel(ids[round % OWC_W]);
+        if (!poll_atomic_eq(&s_owc_done, OWC_W + 1, 4000)) {
+            hung++;
+            break;
+        }
+        if (atomic_load(&s_owc_err) != 0 ||
+            atomic_load(&s_owc_inits) != 1 ||
+            atomic_load(&s_owc_ok) + atomic_load(&s_owc_cxl) != OWC_W) {
+            bad++;
+        }
+    }
+    CHECK(hung == 0, "once waiter churn finished every round");
+    CHECK(bad == 0, "once waiter churn results/counts");
+}
+
+/* ---------------------------------------------------------------- */
 
 int main(void)
 {
@@ -1062,6 +1362,9 @@ int main(void)
     RUN_TEST(test_rwm_cancel_reader, "rwmutex canceled reader returns slot");
     RUN_TEST(test_cls_migration, "cls rides the task across yields/migration");
     RUN_TEST(test_cls_os_thread, "cls OS-thread fallback + main thread");
+    RUN_TEST(test_waiter_chain_churn, "waiter-chain churn soak (cond + mutex deadline/cancel)");
+    RUN_TEST(test_mutex_wait_churn, "mutex wait-queue churn soak (deadline/cancel)");
+    RUN_TEST(test_once_wait_churn, "once waiter churn soak (cancel vs completion)");
     RUN_TEST(test_shutdown, "stats+shutdown");
 
     double dt = now_ms() - t0;

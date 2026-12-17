@@ -754,3 +754,44 @@ fcontext（此前按 libgo 用 Fiber 的唯一理由——MSVC 兼容无 asm—�
 - 验证：unit 14/144、stress ALL PASSED、TSan 绿、probe2 分段 200。净机复测与
   1w 档 A/B 未做（当前数字为污染机同窗交替，绝对值 ~2.2x 膨胀）；Windows/板上
   档未重编（scheduler.c 共享源，TLS 块用 COGO_THREAD_LOCAL）。
+
+## 2026-12-17 — waiter-chain churn 压测收尾 + 4 个 sync 竞态 bug 修复 ✅
+
+### 新增压力面
+- `tests/smoke_sync.c`：`test_waiter_chain_churn`（40 轮 ×5 waiter，cancel 头/
+  中/尾、notify_one/all）、`test_mutex_wait_churn`（30 轮 ×6：blocker +
+  `lock_for` 短超时 + 中途 cancel）、`test_once_wait_churn`（20 轮 ×5）。
+- `tests/smoke_chan.c`：`test_waiter_chain_churn`（24 轮 ×5：`pop_for`/
+  `pop`/`push`、`try_push`、close 删链中/尾节点）。
+- 首轮并发即抓到挂起/EPERM/ASan UAR；用 94a6000 worktree 基线复现 8/640
+  挂起，确认 `cogo_yield()` 在主线程是 no-op（scheduler.c:1401），修正
+  `test_rwm_cancel_chain`/`test_rwm_cancel_reader` 主线程轮询为
+  `poll_atomic_eq`+`msleep`；另修 `test_buffered_fifo` 生产者/消费 size 检查
+  竞态（加 `s_fifo_pushed` 门）、unit_sync `wb_os_thread_spsc_read_and_net_poll`
+  元素尺寸 `int`→`uint64_t`（ASan 栈溢出）。
+
+### 库内修复（详见 issues/2026-12-17-*.RESOLVED.md ×4）
+1. **slot_lazy_init split-brain**：word0(hdr) 作为唯一状态字/CAS 门；
+   `slot=impl` relaxed → `hdr=MAGIC` release 发布。旧 slot-CAS 窗口可让
+   同一静态 blob 建出两个 impl（cond_wait EPERM、owner=0 被信任释放
+   88/640）。
+2. **唤醒链栈节点 UAR**：notify_all/waitgroup zero/rwmutex wake chain 改为持
+   impl μ 遍历并唤醒；cond_wait 恢复后无条件在 ci->mu 下对账；once 增
+   `cogo_wakeup_now_locked()`（持 g_lock 唤醒链）。
+3. **lock_until 超时/取消接力**：新增 `mux_pass_baton()`，timeout/cancel 返回
+   前在 μ 内把空闲锁的 baton 传给下个头/OS waiter；timer-arm 失败路径补
+   `mux_handoff_locked()` / `release_wake` 接力，避免队列被钉死。
+4. **cond_wait 取消返回持锁契约**：`cogo_mutex_lock_retake()` 忽略 cancel 重取
+   锁；OK/ECANCELED 均持锁返回（sync.h 注释同步）。
+
+### 验证（全部当前源码）
+- 本机 ASan+UBSan 6 套件 **155 / 2092** 绿；`--trace` **159 / 2140** 绿；
+  gcc 15.2 / clang 21.1.8 全 15 目标绿（stress_cancel bad=0）。
+- 并发：gcc `smoke_sync` 640 并发 0 bad、`smoke_chan` 800 并发 0 bad；
+  ASan `smoke_sync` 60、`smoke_chan` 80 全 0 bad。
+- 全平台矩阵（当前源码）：Linux x64 gcc/clang、Firefly arm64 gcc/clang
+  （板端 16 目标全绿）、Windows x64 MSVC 14.44 / MinGW gcc 8.1 / zig cc
+  （三行各 15 目标全绿）、Windows arm64 0.12 zig cc（15 目标全绿）；
+  check_headers ALL PASSED、asm-check ALL OK。
+- 注：Windows 白盒计数 151/2062（POSIX-only 少 4 syscall 用例），
+  Linux 155/2092。

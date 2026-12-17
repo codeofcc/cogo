@@ -1178,7 +1178,7 @@ T_TEST(wb_os_thread_spsc_read_and_net_poll)
 {
     cogo_spsc *q = cogo_spsc_create(8, 8);
     T_REQUIRE(q != NULL);
-    int v = 0;
+    uint64_t v = 0;   /* element size is 8 bytes (was int: stack overflow) */
     /* OS thread, empty queue: direct try_read -> EAGAIN (no park) */
     T_CHECK_EQ(cogo_spsc_read(q, &v), COGO_EAGAIN);
     T_REQUIRE(cogo_spsc_try_write(q, &v) == 1);

@@ -1517,13 +1517,15 @@ int cogo_token_is_valid(cogo_suspend_token token)
  * this, a mutex handoff that lands between a waiter's enqueue and its
  * suspend would drop the grant: the waiter would then queue a second
  * node behind a lock recorded as its own and sleep forever. */
-int cogo_wakeup_now(cogo_suspend_token token)
+/* Common body, caller holds cogo_g_lock. Lets g_lock-rooted code (once
+ * completion) wake waiters while holding g_lock so waiter stack nodes
+ * cannot be torn down under the wake walk. */
+int cogo_wakeup_now_locked(cogo_suspend_token token)
 {
     if (token.task_id == 0) {
         return 0;
     }
     int resumed = 0;
-    cogo_os_mu_lock(&cogo_g_lock);
     cogo_task *T = reg_find_locked(token.task_id);
     if (T && T->epoch == token.epoch) {
         switch (T->state) {
@@ -1554,6 +1556,16 @@ int cogo_wakeup_now(cogo_suspend_token token)
             break;
         }
     }
+    return resumed;
+}
+
+int cogo_wakeup_now(cogo_suspend_token token)
+{
+    if (token.task_id == 0) {
+        return 0;
+    }
+    cogo_os_mu_lock(&cogo_g_lock);
+    int resumed = cogo_wakeup_now_locked(token);
     cogo_os_mu_unlock(&cogo_g_lock);
     return resumed;
 }

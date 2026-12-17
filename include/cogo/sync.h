@@ -129,7 +129,9 @@ COGO_EXPORT int cogo_mutex_is_locked(const cogo_mutex *m);
  *     cogo_mutex_unlock(&m);
  *
  * Returns COGO_OK on notification, COGO_ECANCELED if the coroutine was
- * canceled while parked (predicate loop must handle this and bail out). */
+ * canceled while parked (predicate loop must handle this and bail out).
+ * On BOTH COGO_OK and COGO_ECANCELED the mutex is held on return (the
+ * caller unlocks in either case). */
 COGO_EXPORT cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m);
 
 /* [ANY] Predicate form, so the loop above is one call and cannot be written

@@ -25,22 +25,39 @@
  *     granted=1 + canceled and RETURNS the lock inline before reporting
  *     COGO_ECANCELED - the lock can never be lost to a dead task.
  *
- *  4. Lock order: cogo_g_lock is the ROOT - impl->mu -> g_lock is
- *     FORBIDDEN. Tokens and self identity are snapshotted BEFORE taking
- *     impl->mu; cogo_wakeup() runs AFTER releasing impl->mu.
+ *  4. Lock order: cogo_g_lock is the ROOT for scheduler state. Tokens and
+ *     self identity are snapshotted BEFORE taking impl->mu (cogo_self_token
+ *     locks g_lock). The one-way order impl->mu -> g_lock is used only by
+ *     cogo_wakeup_now() when a notifier must hold impl->mu across the wake
+ *     (see 4b); the scheduler never takes any sync impl->mu under g_lock.
  *
- *  5. Blob slots: _cogo_storage[0] is a magic sentinel (SLOT_MAGIC);
- *     _cogo_storage[1] is an atomic pointer: 0 = not built, SLOT_BUSY =
- *     a builder is mid-malloc (malloc never suspends; racers spin or
- *     rebuild), any other value = impl pointer. A blob whose first word
- *     is not SLOT_MAGIC is treated as uninitialized no matter what it
- *     holds - stale stack garbage can never be dereferenced as an impl.
- *     Zero-initialized storage works, per the COGO_*_INIT contract.
- *     cogo_once keeps its own single-word state (low 2 bits) instead.
+ *  4b. Waiter-node lifetime: nodes sit on the waiter's own stack, and a
+ *     waiter resumed by cancel() can return and tear that stack down without
+ *     waiting for the notifier's wakeup. A notifier that walks a chain of
+ *     nodes (cond notify_all, waitgroup zero, rwmutex reader flock, once
+ *     waiters) therefore must keep the chain's lock held while it reads
+ *     each node's `next`/`tok` and calls cogo_wakeup_now(), and every waiter
+ *     must re-acquire that same lock after suspend before it may return.
+ *     Copying only `next` before waking (the old rule) is NOT enough: a
+ *     cancel-woken waiter already running can free its node before the
+ *     walk even reaches it.
  *
- * Deadline variants (lock_until/lock_for, cond_wait_for/until, waitgroup
- * wait_ms) return COGO_EUNSUPPORTED until the timer module lands; see
- * NOTES.md "v0.1 scope".
+ *  5. Blob slots: _cogo_storage[0] is the init state word and
+ *     _cogo_storage[1] holds the impl pointer once built. State word MAGIC =
+ *     built (word 1 is then the impl pointer); SLOT_BUSY = a builder owns
+ *     init (others yield); anything else = unbuilt (fresh zero blob or
+ *     garbage takeover via CAS on word 0). The builder publishes slot=impl
+ *     BEFORE word 0=MAGIC (release). CAS-on-hdr is what prevents split-brain:
+ *     the old slot-word gate let a racer read hdr!=MAGIC + a just-stored
+ *     slot=impl, mistake it for garbage and build a SECOND impl for the same
+ *     blob (two threads held different mutex impls; cond_wait owner check
+ *     returned EPERM). Zero-initialized storage works, per the COGO_*_INIT
+ *     contract. cogo_once keeps its own single-word state (low 2 bits).
+ *
+ * Deadline variants: cogo_mutex_lock_until/lock_for and
+ * cogo_waitgroup_wait_ms are implemented (timer WAKE entries); the cond
+ * predicate/deadline trio (cond_wait_for/until/for_ms) is still a v0.1
+ * EUNSUPPORTED stub - see NOTES.md "v0.1 scope".
  */
 #include "cogo/sync.h"
 #include "internal.h"
@@ -73,47 +90,44 @@ static void *slot_ptr(const uint64_t *blob)
     return (v == 0 || v == SLOT_BUSY) ? NULL : (void *)(uintptr_t)v;
 }
 
-/* Build-on-demand. `build` initializes pthread members; must not suspend. */
+/* Build-on-demand. `build` initializes pthread members; must not suspend.
+ * hdr is the single init state word: MAGIC = built, SLOT_BUSY = a builder
+ * owns init, anything else = unbuilt (zero fresh blob or garbage takeover).
+ * The old protocol used the slot word as the CAS gate and published with
+ * slot=impl THEN hdr=MAGIC - a second thread could read hdr!=MAGIC and the
+ * freshly stored slot=impl in that window, mistake it for a garbage blob,
+ * overwrite slot with SLOT_BUSY and build a SECOND impl. Two threads then
+ * held "the same" static mutex through different impls (split-brain: lock
+ * succeeds, cond_wait's owner check fails EPERM, shutdown hangs). Publishing
+ * slot first and hdr MAGIC release LAST, with the CAS on hdr, closes it. */
 static void *slot_lazy_init(uint64_t *blob, size_t impl_size, void (*build)(void *))
 {
     _Atomic uint64_t *hdr  = (_Atomic uint64_t *)(uintptr_t)blob;
     _Atomic uint64_t *slot = (_Atomic uint64_t *)(uintptr_t)(blob + 1);
     for (;;) {
-        if (atomic_load_explicit(hdr, memory_order_acquire) == SLOT_MAGIC) {
+        uint64_t h = atomic_load_explicit(hdr, memory_order_acquire);
+        if (h == SLOT_MAGIC) {
             uint64_t v = atomic_load_explicit(slot, memory_order_relaxed);
-            if (v == SLOT_BUSY) {
-                cogo_os_yield();
-                continue;
-            }
-            return (void *)(uintptr_t)v;   /* built impl                  */
+            return (v == 0 || v == SLOT_BUSY) ? NULL
+                                              : (void *)(uintptr_t)v;
         }
-        /* word 0 is not our magic: fresh blob or garbage. A fresh blob
-         * has slot==0 and races through CAS; a garbage blob has garbage
-         * in the slot too and is taken over outright. Concurrent init on
-         * a garbage blob is a caller bug (same as it always was) - only
-         * the failure mode changed, from SEGV to a lost rebuild. */
-        uint64_t v = atomic_load_explicit(slot, memory_order_relaxed);
-        if (v == SLOT_BUSY) {
+        if (h == SLOT_BUSY) {
             cogo_os_yield();               /* someone else is building    */
             continue;
         }
-        if (v == 0) {
-            uint64_t expect = 0;
-            if (!atomic_compare_exchange_strong(slot, &expect, SLOT_BUSY)) {
-                cogo_os_yield();           /* someone else is building    */
-                continue;
-            }
-        }
-        else {
-            atomic_store_explicit(slot, SLOT_BUSY, memory_order_relaxed);
+        uint64_t expect = h;
+        if (!atomic_compare_exchange_strong(hdr, &expect, SLOT_BUSY)) {
+            cogo_os_yield();
+            continue;
         }
         void *impl = calloc(1, impl_size);
         if (!impl) {
-            atomic_store_explicit(slot, 0, memory_order_relaxed);
+            atomic_store_explicit(hdr, 0, memory_order_relaxed);
             return NULL;
         }
         build(impl);
-        atomic_store_explicit(slot, (uint64_t)(uintptr_t)impl, memory_order_relaxed);
+        atomic_store_explicit(slot, (uint64_t)(uintptr_t)impl,
+                              memory_order_relaxed);
         atomic_store_explicit(hdr, SLOT_MAGIC, memory_order_release);
         return impl;
     }
@@ -431,7 +445,44 @@ static int mux_release_wake_locked(mux_impl *m, cogo_suspend_token *out,
     return h != NULL;
 }
 
-cogo_result cogo_mutex_lock(cogo_mutex *m)
+/* A waiter popped ungranted by mux_release_wake_locked is the baton
+ * holder even though it owns nothing: the unlocker cleared LOCKED and
+ * expects the woken head to re-race. If the head instead leaves for good
+ * (canceled, deadline fired) or fails to park, it MUST pass the baton on -
+ * otherwise the lock stays free with other waiters still queued behind it
+ * and nobody will ever wake them (observed: soak hung at shutdown with
+ * every worker idle after a lock_for() deadline / cancel raced an unlock).
+ * Under mu: if the lock is still free, wake the next head (or the OS
+ * waiters) exactly like an unlock would. If someone already claimed the
+ * lock, that owner drains the queue on its own unlock. */
+static void mux_pass_baton(mux_impl *mi)
+{
+    cogo_suspend_token next;
+    int woke = 0, os_post = 0;
+    cogo_os_mu_lock(&mi->mu);
+    if (!(atomic_load(&mi->state) & MUX_LOCKED) &&
+        (mi->q.head != NULL || mi->n_os > 0)) {
+        woke = mux_release_wake_locked(mi, &next, &os_post);
+    }
+    cogo_os_mu_unlock(&mi->mu);
+    if (os_post) {
+        cogo_os_mu_lock(&mi->mu_os);
+        mi->os_wake_pending = 1;
+        cogo_os_cv_signal(&mi->cv_os);
+        cogo_os_mu_unlock(&mi->mu_os);
+    }
+    if (woke) {
+        cogo_wakeup_now(next);
+    }
+}
+
+/* honor_cancel=1 (public cogo_mutex_lock): a canceled waiter wakes and
+ * returns ECANCELED without taking the lock (handing it on if granted).
+ * honor_cancel=0 (cond_wait retake): cancellation is ignored so the waiter
+ * keeps waiting until it actually owns the mutex; cond_wait then reports
+ * ECANCELED WITH the mutex held, which is the contract every caller relies
+ * on when it unlocks after cond_wait returns non-OK. */
+static cogo_result mux_lock_impl(cogo_mutex *m, int honor_cancel)
 {
     if (!m) {
         return COGO_EINVAL;
@@ -651,7 +702,7 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
         cogo_os_mu_unlock(&mi->mu);
 
         if (granted) {
-            if (cogo_task_canceled()) {
+            if (cogo_task_canceled() && honor_cancel) {
                 /* Handed to us but we are dead: return it right here so
                  * the lock can never leak to a canceled task. */
                 cogo_suspend_token next;
@@ -672,11 +723,25 @@ cogo_result cogo_mutex_lock(cogo_mutex *m)
             }
             return COGO_OK;            /* owner_task is already us       */
         }
-        if (cogo_task_canceled()) {
+        if (cogo_task_canceled() && honor_cancel) {
+            mux_pass_baton(mi);
             return COGO_ECANCELED;
         }
         /* spurious wake (cancel-requeue race): re-run the whole race */
     }
+}
+
+cogo_result cogo_mutex_lock(cogo_mutex *m)
+{
+    return mux_lock_impl(m, 1);
+}
+
+/* Internal: lock the mutex ignoring the caller's canceled flag, used by
+ * cogo_cond_wait's re-acquisition so it can hand the mutex back to callers
+ * even when the task was canceled while parked. */
+static cogo_result cogo_mutex_lock_retake(cogo_mutex *m)
+{
+    return mux_lock_impl(m, 0);
 }
 
 cogo_result cogo_mutex_try_lock(cogo_mutex *m)
@@ -803,12 +868,32 @@ cogo_result cogo_mutex_lock_until(cogo_mutex *m, cogo_us deadline_us)
          * suspend lands as a wake_flag on the SUSPENDING task. */
         cogo_timer_id tid = cogo_timer_arm_wake(deadline_us);
         if (tid.id == 0) {
-            /* Could not arm: leave the queue cleanly, never park. */
+            /* Could not arm: leave the queue cleanly, never park. We may
+             * already have been popped/granted by an unlock in the window:
+             * return the lock (granted) or pass the baton (ungranted head)
+             * so other queued waiters are never stranded behind a free lock. */
+            cogo_suspend_token next;
+            int handed = 0, os_post = 0;
             cogo_os_mu_lock(&mi->mu);
             if (swait_unlink(&mi->q, &w)) {
                 atomic_fetch_sub(&mi->state, MUX_WAITER);
             }
+            if (w.granted) {
+                handed = mux_handoff_locked(mi, &next, &os_post);
+            } else if (!(atomic_load(&mi->state) & MUX_LOCKED) &&
+                       (mi->q.head != NULL || mi->n_os > 0)) {
+                handed = mux_release_wake_locked(mi, &next, &os_post);
+            }
             cogo_os_mu_unlock(&mi->mu);
+            if (os_post) {
+                cogo_os_mu_lock(&mi->mu_os);
+                mi->os_wake_pending = 1;
+                cogo_os_cv_signal(&mi->cv_os);
+                cogo_os_mu_unlock(&mi->mu_os);
+            }
+            if (handed) {
+                cogo_wakeup_now(next);
+            }
             return COGO_ERROR;
         }
 
@@ -851,11 +936,14 @@ cogo_result cogo_mutex_lock_until(cogo_mutex *m, cogo_us deadline_us)
         }
         if (!fired_away) {
             if (cogo_task_canceled()) {
+                mux_pass_baton(mi);
                 return COGO_ECANCELED;
             }
+            mux_pass_baton(mi);
             return COGO_ETIMEDOUT;
         }
         if (cogo_task_canceled()) {
+            mux_pass_baton(mi);
             return COGO_ECANCELED;
         }
         /* Spurious wake before the deadline (cancel-requeue race):
@@ -1088,19 +1176,15 @@ static cond_impl *cond_of(cogo_cond *c)
     return slot_lazy_init(c->_cogo_storage, sizeof(cond_impl), cond_build);
 }
 
-/* Detach the whole waiter list. Caller holds ci->mu. */
+/* Detach the whole waiter list. Caller holds ci->mu. The nodes stay
+ * alive until notify_all unlocks because every waiter must re-take
+ * ci->mu after suspend before returning (see cogo_cond_wait). */
 static swait *cond_take_all_locked(cond_impl *ci, int *n_coros)
 {
     swait *list = ci->q.head;
     ci->q.head = ci->q.tail = NULL;
     *n_coros = ci->nwait;
     ci->nwait = 0;
-    /* Same grant marking as notify_one's dequeue: every waiter on this
-     * chain was dequeued by the notify, so none of them pays for the
-     * unlink pass after resuming. */
-    for (swait *w = list; w; w = w->next) {
-        w->granted = 1;
-    }
     return list;
 }
 
@@ -1190,22 +1274,23 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
     cogo_mutex_unlock(m);                    /* release while parked     */
     cogo_suspend();
 
-    /* Resumed. A notify that dequeued us already marked granted=1 under
-     * ci->mu while our stack was parked (the wakeup -> resume chain
-     * orders the read); only a resume that did NOT come from a notify
-     * dequeue - cancel, a public cogo_wakeup on our token - can still
-     * find us queued, and only that path pays for the unlink pass. */
-    if (!w.granted) {
-        cogo_os_mu_lock(&ci->mu);
-        if (swait_unlink(&ci->q, &w)) {
-            ci->nwait--;               /* only if notify did not already   */
-        }
-        cogo_os_mu_unlock(&ci->mu);
+    /* Resumed. Reconcile under ci->mu ALWAYS, even when a notify dequeued
+     * us: the notifier holds ci->mu while it walks the detached chain and
+     * wakes each waiter, so taking ci->mu here is what keeps our stack
+     * node alive until the notifier no longer touches it (a canceled
+     * waiter can resume and run long before the notifier reaches its
+     * node). If we are still queued this unlink removes us and undoes
+     * the nwait++ done at push time. */
+    cogo_os_mu_lock(&ci->mu);
+    if (swait_unlink(&ci->q, &w)) {
+        ci->nwait--;
     }
+    cogo_os_mu_unlock(&ci->mu);
 
-    cogo_result r = cogo_mutex_lock(m);/* retake; may re-park            */
+    cogo_result r = cogo_mutex_lock_retake(m); /* always returns holding m,
+                                                  even if canceled         */
     if (r != COGO_OK) {
-        return r;                      /* canceled while re-locking      */
+        return r;                      /* real error (ENOMEM/EINVAL)     */
     }
     return cogo_task_canceled() ? COGO_ECANCELED : COGO_OK;
 }
@@ -1244,13 +1329,19 @@ int cogo_cond_notify_one(cogo_cond *c)
     }
     cogo_os_mu_lock(&ci->mu);
     swait *w = ci->q.head;
+    int woke = 0;
+    cogo_suspend_token tok;
+    tok.task_id = 0;
+    tok.epoch = 0;
     if (w) {
         ci->q.head = w->next;
         if (!ci->q.head) {
             ci->q.tail = NULL;
         }
         ci->nwait--;
-        w->granted = 1;                /* dequeued: waiter's cleanup pass  */
+        tok = w->tok;                  /* copy under ci->mu: no node deref
+                                          after unlock (waiter may run)  */
+        woke = 1;
     } else if (ci->n_os > 0) {
         /* Mint the wake ticket BEFORE the signal: the waiter consumes
          * it under ci->mu, so a signal landing in the n_os++..cv_wait
@@ -1262,8 +1353,8 @@ int cogo_cond_notify_one(cogo_cond *c)
         cogo_os_cv_signal(&ci->cv_os);
     }
     cogo_os_mu_unlock(&ci->mu);
-    if (w) {
-        cogo_wakeup_now(w->tok);
+    if (woke) {
+        cogo_wakeup_now(tok);
         return 1;
     }
     return 0;
@@ -1290,12 +1381,15 @@ int cogo_cond_notify_all(cogo_cond *c)
         ci->os_wake_pending += ci->n_os;
         cogo_os_cv_bcast(&ci->cv_os);
     }
-    cogo_os_mu_unlock(&ci->mu);
+    /* Wake the detached chain while still holding ci->mu: the waiters
+     * block on ci->mu in their post-suspend reconcile before returning,
+     * so their stack nodes cannot die under this walk. */
     while (list) {
         swait *next = list->next;
         cogo_wakeup_now(list->tok);
         list = next;
     }
+    cogo_os_mu_unlock(&ci->mu);
     return n_coros;
 }
 
@@ -1378,18 +1472,21 @@ static wg_impl *wg_of(cogo_waitgroup *wg)
     return slot_lazy_init(wg->_cogo_storage, sizeof(wg_impl), wg_build);
 }
 
-/* Wake everything parked on w; caller holds w->mu, this releases it. */
+/* Wake everything parked on w; caller holds w->mu, this releases it.
+ * The wake walk runs under w->mu: waiters re-take w->mu after suspend
+ * before returning (cogo_waitgroup_wait), so their stack nodes stay alive
+ * until this loop is done. */
 static void wg_wake_zero(wg_impl *w)
 {
     swait *list = w->q.head;
     w->q.head = w->q.tail = NULL;
     cogo_os_cv_bcast(&w->cv_os);       /* inside mu: no cv-after-free    */
-    cogo_os_mu_unlock(&w->mu);
     while (list) {
         swait *next = list->next;
         cogo_wakeup_now(list->tok);
         list = next;
     }
+    cogo_os_mu_unlock(&w->mu);
 }
 
 cogo_result cogo_waitgroup_add(cogo_waitgroup *wg, int delta)
@@ -1873,16 +1970,22 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
                 *rp = r.next;
             }
             once_wait *wake = once_take_waiters(o);
-            cogo_os_mu_unlock(&cogo_g_lock);
-
+            /* Publish completion and wake every waiter while STILL holding
+             * g_lock: resumed waiters must re-take g_lock to unlink before
+             * they return, so their stack nodes stay alive under the wake
+             * walk (a cancel-woken waiter could otherwise free its node
+             * first). The OS-waiter broadcast also belongs under g_lock -
+             * signalling after unlocking could slip between an OS waiter's
+             * state check and its cv_wait and lose the wakeup. */
             atomic_store(s, (rres == COGO_OK) ? ONCE_DONE : 0u);
             /* failed init resets to 0 so another caller may retry */
             cogo_os_cv_bcast(&g_once_os_cv);
             while (wake) {
                 once_wait *next = wake->next;
-                cogo_wakeup_now(wake->tok);
+                cogo_wakeup_now_locked(wake->tok);
                 wake = next;
             }
+            cogo_os_mu_unlock(&cogo_g_lock);
             return rres;
         }
         /* lost the race: loop and re-check */
@@ -1903,11 +2006,13 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
  *     reader to leave hands the lock to the head writer. New readers queue
  *     behind waiting writers, which is what makes the lock writer-priority.
  *
- * Batch grants return a chain of granted nodes (the nodes live on the
- * parked coroutines' stacks and stay valid until each is woken). Wakeups
- * run with mu released, copying `next` BEFORE waking - the same pattern
- * as the once-path below - so a woken-and-finished coroutine tearing down
- * its stack can never leave us walking freed memory.
+ * Batch grants return a chain of granted nodes (nodes live on the parked
+ * coroutines' stacks). The waker walks and wakes the chain while STILL
+ * holding mu: every woken reader/writer re-acquires mu after suspend before
+ * it may return, so no stack node can be freed under the walk - even when
+ * a waiter was also resumed early by cancel(). (Copying `next` before
+ * waking outside mu was not enough: the early-running waiter could free
+ * its node before the walk reached it; ASan caught it in rwm_wake_chain.)
  */
 
 typedef struct rwm_impl {
@@ -1986,13 +2091,13 @@ static swait *rwm_release_locked(rwm_impl *r)
     return NULL;
 }
 
-/* Wake a granted chain (mu NOT held): copy ->next before each wakeup so
- * a woken-and-finished coroutine tearing down its stack cannot strand the
- * walk on freed memory. */
+/* Wake a granted chain. Caller HOLDS mu across the whole walk: waiters
+ * cannot leave rlock/wlock without re-taking mu after suspend, so their
+ * stack nodes remain valid until we return and release mu. */
 static void rwm_wake_chain(swait *chain)
 {
     while (chain) {
-        swait *next = chain->next;         /* copy before waking           */
+        swait *next = chain->next;
         cogo_wakeup_now(chain->tok);
         chain = next;
     }
@@ -2052,8 +2157,8 @@ cogo_result cogo_rwmutex_rlock(cogo_rwmutex *m)
              * writer wake chain does not wait on a ghost. */
             r->n_readers--;
             swait *chain = (r->n_readers == 0) ? rwm_release_locked(r) : NULL;
-            cogo_os_mu_unlock(&r->mu);
             rwm_wake_chain(chain);
+            cogo_os_mu_unlock(&r->mu);
             return COGO_ECANCELED;
         }
         cogo_os_mu_unlock(&r->mu);
@@ -2143,8 +2248,8 @@ cogo_result cogo_rwmutex_wlock(cogo_rwmutex *m)
             r->writer = 0;
             r->wtask = 0;
             swait *chain = rwm_release_locked(r);
-            cogo_os_mu_unlock(&r->mu);
             rwm_wake_chain(chain);
+            cogo_os_mu_unlock(&r->mu);
             return COGO_ECANCELED;
         }
         cogo_os_mu_unlock(&r->mu);
@@ -2207,8 +2312,8 @@ cogo_result cogo_rwmutex_runlock(cogo_rwmutex *m)
     if (r->n_os > 0) {                     /* conservative: both wait kinds */
         cogo_os_cv_bcast(&r->cv_os);       /* share one cv                 */
     }
+    rwm_wake_chain(chain);                 /* under mu: nodes stay alive   */
     cogo_os_mu_unlock(&r->mu);
-    rwm_wake_chain(chain);
     return COGO_OK;
 }
 
@@ -2233,8 +2338,8 @@ cogo_result cogo_rwmutex_wunlock(cogo_rwmutex *m)
     if (r->n_os > 0) {
         cogo_os_cv_bcast(&r->cv_os);
     }
+    rwm_wake_chain(chain);                 /* under mu: nodes stay alive   */
     cogo_os_mu_unlock(&r->mu);
-    rwm_wake_chain(chain);
     return COGO_OK;
 }
 

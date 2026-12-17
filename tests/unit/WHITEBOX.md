@@ -778,3 +778,29 @@ clang `--target=aarch64-none-linux-gnu --sysroot=$TC/aarch64-none-linux-gnu/libc
 平台差异计数差 1 的几处（arm64 clang integ 229 或 timer 378 vs 本机 228/377）
 与 mingw unit_sched 536→537 均为取消/唤醒竞态窗口里多记或少记一条 T_CHECK，
 非失败。
+
+## 19. waiter-chain churn 压测（12-17，原待办①收尾）
+
+`smoke_sync` 新增 `test_waiter_chain_churn`（40 轮 ×5，cancel 头/中/尾、
+notify_one/all）、`test_mutex_wait_churn`（30 轮 ×6，blocker + lock_for 短超时 +
+cancel）、`test_once_wait_churn`（20 轮 ×5）；`smoke_chan` 新增
+`test_waiter_chain_churn`（24 轮 ×5，pop_for/pop/push/try_push/close 删链中尾）。
+
+并发压测抓出 4 个库内竞态并修复（issue 账本 issues/2026-12-17-*.RESOLVED.md）：
+1. `slot_lazy_init` slot-CAS 窗口建出双 impl（cond_wait EPERM）→ hdr CAS +
+   slot=impl → hdr=MAGIC release。
+2. cond/wg/rwm/once 唤醒链栈节点 use-after-return → 持 impl μ 遍历唤醒；once
+   新增 `cogo_wakeup_now_locked()`。
+3. mutex lock_until timeout/cancel 与 timer-arm 失败丢 baton → `mux_pass_baton`
+   / `mux_handoff_locked` 接力。
+4. cond_wait 取消返回须持锁 → `cogo_mutex_lock_retake()`（honor_cancel=0）。
+
+另修：`test_rwm_cancel_chain`/`test_rwm_cancel_reader` 主线程 `cogo_yield()`
+no-op（改 poll_atomic_eq+msleep）；`test_buffered_fifo` size 检查竞态（加
+`s_fifo_pushed` 门）；`unit_sync.c` `wb_os_thread_spsc_read_and_net_poll`
+元素尺寸 int→uint64_t（ASan 栈溢出）。
+
+验证（当前源码）：ASan 6 套 155/2092、trace 159/2140；gcc `smoke_sync` 640
+并发 0 bad、`smoke_chan` 800 并发 0 bad，ASan 60/80 0 bad；8 行平台矩阵全绿
+（Linux x64 gcc/clang、arm64 板 gcc/clang、Win x64 msvc/mingw/zig、Win arm64
+0.12 zig）。

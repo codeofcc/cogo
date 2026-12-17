@@ -209,6 +209,12 @@ void cogo_sync_zomb_reap(void);
  * requeues it - a handoff must never be dropped. */
 int cogo_wakeup_now(cogo_suspend_token token);
 
+/* Same as cogo_wakeup_now with cogo_g_lock ALREADY held by the caller
+ * (the locked body only; does not touch g_lock). Used by g_lock-rooted
+ * waits (once) whose waiter nodes live on coroutine stacks and must be
+ * woken before g_lock is released. */
+int cogo_wakeup_now_locked(cogo_suspend_token token);
+
 void cogo_fault_report(cogo_id id, cogo_result code, const char *name);
 void cogo_set_last_error(const char *msg);
 

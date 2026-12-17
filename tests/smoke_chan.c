@@ -114,11 +114,17 @@ static void test_create_validation(void)
 
 static cogo_chan *s_fifo_ch;
 static atomic_int s_fifo_ok = 0;
+static atomic_int s_fifo_pushed = 0;
 
 static cogo_result fifo_task(void *ctx)
 {
     (void)ctx;
     int v;
+    /* Wait for the producer loop before consuming: otherwise the pops
+     * race the main-thread size checks (flaky under load). */
+    while (atomic_load(&s_fifo_pushed) < 4) {
+        cogo_yield();
+    }
     for (int expect = 0; expect < 4; expect++) {
         if (cogo_chan_pop(s_fifo_ch, &v) != COGO_OK) {
             return COGO_OK;
@@ -136,11 +142,13 @@ static void test_buffered_fifo(void)
     s_fifo_ch = cogo_chan_create("fifo", sizeof(int), 8, COGO_OWN_NONE,
                                  NULL, NULL);
     atomic_store(&s_fifo_ok, 0);
+    atomic_store(&s_fifo_pushed, 0);
     cogo_go(fifo_task, NULL);
     for (int i = 0; i < 4; i++) {
         CHECK(cogo_chan_push(s_fifo_ch, &i) == COGO_OK, "push ok");
         CHECK(cogo_chan_size(s_fifo_ch) == (size_t)(i + 1), "size grows");
     }
+    atomic_store(&s_fifo_pushed, 4);
     POLL_UNTIL(atomic_load(&s_fifo_ok) == 4, 3000);
     CHECK(poll_ok, "FIFO order 0..3");
     cogo_chan_close(s_fifo_ch);
@@ -860,6 +868,201 @@ static void test_stress_mixed(void)
 }
 
 /* ---------------------------------------------------------------- */
+/* 12. waiter-chain churn soak: cancel / deadline / close delete     */
+/*     waiters from the middle and tail of popq/pushq                */
+/* ---------------------------------------------------------------- */
+
+#define CHC_ROUNDS 24
+#define CHC_W 5
+
+typedef struct chc_arg { int idx; } chc_arg;
+static chc_arg s_chc_args[CHC_W];
+static cogo_chan *s_chc_ch;
+static atomic_int s_chc_ready, s_chc_done, s_chc_okctr;
+static int s_chc_res[CHC_W];
+static int s_chc_val[CHC_W];
+
+static cogo_result chc_popper(void *p)
+{
+    chc_arg *a = (chc_arg *)p;
+    int v = -1;
+    cogo_result r;
+    atomic_fetch_add(&s_chc_ready, 1);
+    if (a->idx == CHC_W - 1) {
+        r = cogo_chan_pop_for(s_chc_ch, &v, 15000);
+    } else {
+        r = cogo_chan_pop(s_chc_ch, &v);
+    }
+    s_chc_val[a->idx] = v;
+    s_chc_res[a->idx] = (int)r;
+    if (r == COGO_OK) {
+        atomic_fetch_add(&s_chc_okctr, 1);
+    }
+    atomic_fetch_add(&s_chc_done, 1);
+    return COGO_OK;
+}
+
+static cogo_result chc_pusher(void *p)
+{
+    chc_arg *a = (chc_arg *)p;
+    int v = 100 + a->idx;
+    cogo_result r;
+    atomic_fetch_add(&s_chc_ready, 1);
+    if (a->idx == CHC_W - 1) {
+        r = cogo_chan_push_for(s_chc_ch, &v, 15000);
+    } else {
+        r = cogo_chan_push(s_chc_ch, &v);
+    }
+    s_chc_val[a->idx] = v;
+    s_chc_res[a->idx] = (int)r;
+    if (r == COGO_OK) {
+        atomic_fetch_add(&s_chc_okctr, 1);
+    }
+    atomic_fetch_add(&s_chc_done, 1);
+    return COGO_OK;
+}
+
+static void test_waiter_chain_churn(void)
+{
+    int hung = 0;
+    int bad = 0;
+    for (int round = 0; round < CHC_ROUNDS; round++) {
+        /* Phase A: popq churn. Five poppers park on an empty channel;
+         * cancel one blocking popper; two pushes feed two of the rest;
+         * close wakes the remainder. */
+        s_chc_ch = cogo_chan_create("chc-a", sizeof(int), 2, COGO_OWN_NONE,
+                                    NULL, NULL);
+        if (!s_chc_ch) {
+            bad++;
+            continue;
+        }
+        atomic_store(&s_chc_ready, 0);
+        atomic_store(&s_chc_done, 0);
+        atomic_store(&s_chc_okctr, 0);
+        cogo_id ids[CHC_W];
+        for (int i = 0; i < CHC_W; i++) {
+            s_chc_args[i].idx = i;
+            s_chc_res[i] = -999;
+            s_chc_val[i] = -1;
+            ids[i] = cogo_go(chc_popper, &s_chc_args[i]);
+        }
+        POLL_UNTIL(atomic_load(&s_chc_ready) == CHC_W, 3000);
+        int good = poll_ok;
+        if (good) {
+            msleep(5);             /* let every popper reach cw_push+park */
+            (void)cogo_task_cancel(ids[round % 4]); /* blocking victim */
+            msleep(1);
+            int v1 = 11, v2 = 22;
+            (void)cogo_chan_try_push(s_chc_ch, &v1);
+            (void)cogo_chan_try_push(s_chc_ch, &v2);
+            POLL_UNTIL(atomic_load(&s_chc_okctr) == 2, 2000);
+            if (!poll_ok) {
+                good = 0;
+            }
+        }
+        cogo_chan_close(s_chc_ch);
+        POLL_UNTIL(atomic_load(&s_chc_done) == CHC_W, 3000);
+        if (!poll_ok) {
+            hung++;
+            continue;              /* leave channel alive: avoid UAF     */
+        }
+        if (!good) {
+            hung++;
+        } else {
+            int ok = 0, sum = 0, err = 0;
+            for (int i = 0; i < CHC_W; i++) {
+                int r = s_chc_res[i];
+                if (r == COGO_OK) {
+                    ok++;
+                    sum += s_chc_val[i];
+                } else if (r == COGO_ECLOSED || r == COGO_ECANCELED ||
+                           r == COGO_ETIMEDOUT) {
+                    /* expected */
+                } else {
+                    err++;
+                }
+            }
+            if (err != 0 || ok != 2 || sum != 33) {
+                bad++;
+            }
+        }
+        if (cogo_chan_destroy(s_chc_ch) != COGO_OK) {
+            bad++;
+        }
+
+        /* Phase B: pushq churn. Ring holds 42; five pushers park; cancel
+         * one blocking pusher; main drains (each pop hands a parked
+         * pusher's element into the ring and grants that pusher); close
+         * wakes whatever is left. */
+        s_chc_ch = cogo_chan_create("chc-b", sizeof(int), 1, COGO_OWN_NONE,
+                                    NULL, NULL);
+        if (!s_chc_ch) {
+            bad++;
+            continue;
+        }
+        int init = 42;
+        (void)cogo_chan_try_push(s_chc_ch, &init);
+        atomic_store(&s_chc_ready, 0);
+        atomic_store(&s_chc_done, 0);
+        atomic_store(&s_chc_okctr, 0);
+        for (int i = 0; i < CHC_W; i++) {
+            s_chc_args[i].idx = i;
+            s_chc_res[i] = -999;
+            s_chc_val[i] = -1;
+            ids[i] = cogo_go(chc_pusher, &s_chc_args[i]);
+        }
+        POLL_UNTIL(atomic_load(&s_chc_ready) == CHC_W, 3000);
+        good = poll_ok;
+        int popped_cnt = 0, popped_sum = 0;
+        if (good) {
+            msleep(5);             /* let every pusher reach cw_push+park */
+            (void)cogo_task_cancel(ids[round % 4]); /* blocking victim */
+            msleep(1);
+            int pv = 0;
+            for (;;) {
+                if (cogo_chan_try_pop(s_chc_ch, &pv) != COGO_OK) {
+                    break;
+                }
+                popped_cnt++;
+                popped_sum += pv;
+            }
+        }
+        cogo_chan_close(s_chc_ch);
+        POLL_UNTIL(atomic_load(&s_chc_done) == CHC_W, 3000);
+        if (!poll_ok) {
+            hung++;
+            continue;
+        }
+        if (!good) {
+            hung++;
+        } else {
+            int ok = 0, ok_sum = 0, err = 0;
+            for (int i = 0; i < CHC_W; i++) {
+                int r = s_chc_res[i];
+                if (r == COGO_OK) {
+                    ok++;
+                    ok_sum += s_chc_val[i];
+                } else if (r == COGO_ECLOSED || r == COGO_ECANCELED ||
+                           r == COGO_ETIMEDOUT) {
+                    /* expected */
+                } else {
+                    err++;
+                }
+            }
+            if (err != 0 || popped_cnt != 1 + ok ||
+                popped_sum != 42 + ok_sum) {
+                bad++;
+            }
+        }
+        if (cogo_chan_destroy(s_chc_ch) != COGO_OK) {
+            bad++;
+        }
+    }
+    CHECK(hung == 0, "chan waiter chain churn finished every round");
+    CHECK(bad == 0, "chan waiter chain churn result accounting");
+}
+
+/* ---------------------------------------------------------------- */
 /* main                                                              */
 /* ---------------------------------------------------------------- */
 
@@ -878,6 +1081,7 @@ int main(void)
     RUN_TEST(test_cancel_parked, "cancel parked popper");
     RUN_TEST(test_pipeline_shutdown, "rendezvous pipeline shutdown");
     RUN_TEST(test_stress_mixed, "stress: 4+4 coro + 2 OS, 2-slot ring");
+    RUN_TEST(test_waiter_chain_churn, "waiter-chain churn soak (popq/pushq)");
     cogo_scheduler_stop(cogo_default_scheduler());
 
     if (g_fail == 0) {
