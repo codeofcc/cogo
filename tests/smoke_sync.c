@@ -749,8 +749,17 @@ static void test_rwm_writer_priority(void)
     while (atomic_load(&s_rwp_attempted) == 0) {
         cogo_yield();
     }
+    /* The `attempted` store fires just before the wlock call; a writer
+     * OS thread preempted in that window can spend a full scheduler tick
+     * before reaching swait_push, so bound the probe loop by wall clock,
+     * not by a fixed iteration count (10000 yields can all expire inside
+     * that tick: arm64 Win 1/12 flake, 2026-12-17). Three consecutive
+     * EBUSYs prove the writer is parked in wq; a lone EBUSY also happens
+     * before the writer ever ran - the race that let a late reader slip
+     * ahead under load. A successful try must be undone immediately. */
+    cogo_us probe_until = cogo_now_us() + 5 * 1000 * 1000;
     int busy_run = 0;
-    for (int i = 0; i < 10000 && busy_run < 3; i++) {
+    while (busy_run < 3 && cogo_now_us() < probe_until) {
         if (cogo_rwmutex_try_rlock(&s_rwp) == COGO_EBUSY) {
             busy_run++;
         } else {

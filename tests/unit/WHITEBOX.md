@@ -322,8 +322,10 @@ W-16（僵尸 reap 断言）、W-17（门控构建档）、W-26/27、W-28（IOCP
 `b_coro_only_on_os_thread` · `c_raw_chan_null_faults` ·
 `c_raw_spsc_null_faults` · `c_raw_destroy_double_faults`
 
-X86/板均 20/20 绿。C 系子进程判据 = 异常退出（信号或 sanitizer 非零码），
-Windows 档跳过 fork 部分（MSVC 档待补：可用 SEH/__try 等价物）。
+X86/板均 20/20 绿。C 系子进程判据 = 异常退出（信号或 sanitizer 非零码）；
+Windows（MSVC/mingw/zig）同跑 c_*：无 fork → 经 test.h `T_MAIN_END_EX` 以
+`--fault-probe <name>` 重新拉起自身（CreateProcess + WaitForSingleObject，
+未处理 SEH 异常以异常码退出=非零），boundary 在 Windows 亦全绿（§18）。
 
 ### 台账
 
@@ -676,16 +678,19 @@ stress_cancel（Windows 无信号模型）。测试侧加 `#if defined(_WIN32)` 
 | Linux x64 | gcc 15.2.0 | 本机 | 155 cases / 2092 | 8/229 · 1/23 | 7/7 + cancel |
 | Linux x64 | clang 21.1.8 | 本机 | 155 / 2092 | 8/228 · 1/23 | 7/7 + cancel |
 | Linux arm64 | gcc 9.2.1 交叉 | Firefly 板实跑 | 155 / 2092 | 8/229 · 1/23 | 7/7 + cancel |
-| Linux arm64 | clang 21.1.8 交叉 | Firefly 板实跑 | 155 / 2093¹ | 8/229 · 1/23 | 7/7 + cancel |
-| Windows x64 | MSVC 14.44 (cl) | 2299 实机 | 148 / 2034 | 7/216 · 1/23 | 7/7 |
-| Windows x64 | MinGW-w64 gcc 8.1.0 | 2299 实机 | 148 / 2034 | 7/216 · 1/23 | 7/7 |
-| Windows x64 | zig cc（clang/LLVM 交叉） | 2299 实机 | 148 / 2034 | 7/216 · 1/23 | 7/7 |
-| Windows arm64 | zig cc 交叉 | 0.12 MateBook 实机 | 148 / 2034 | 7/216 · 1/23 | 7/7 |
+| Linux arm64 | clang 21.1.8 交叉 | Firefly 板实跑 | 155 / 2092¹ | 8/229 · 1/23 | 7/7 + cancel |
+| Windows x64 | MSVC 14.44 (cl) | 2299 实机 | 151 / 2062 | 7/216 · 1/23 | 7/7 |
+| Windows x64 | MinGW-w64 gcc 8.1.0 | 2299 实机 | 151 / 2062 | 7/216 · 1/23 | 7/7 |
+| Windows x64 | zig cc（clang/LLVM 交叉） | 2299 实机 | 151 / 2062 | 7/216 · 1/23 | 7/7 |
+| Windows arm64 | zig cc 交叉 | 0.12 MateBook 实机 | 151 / 2062 | 7/216 · 1/23 | 7/7 |
 
 各套件（Linux / Windows）：sched 29/537、chan 30/490、sync 31/277、
 timer 20/377（Windows 同）；netio 24/238 → Win 20/187、boundary 21/173 →
-Win 18/166。Windows 少掉的 7 个 case = netio 4（POSIX-only HUP/recvmsg/epoll/
-hook_static）+ boundary 3（fork/SEH），integ 8→7（hook_echo POSIX only）。
+Win 21/194（+21 = 每个 c_* 探针 3 条前置 T_REQUIRE/CHECK：探针名、exe 路径、
+CreateProcess 成功）。Windows 少掉的 4 个 case = netio 4（POSIX-only
+HUP/recvmsg/epoll/hook_static）；integ 8→7（hook_echo POSIX only）。c_* 三案
+Windows 亦跑（CreateProcess 自重入 `--fault-probe`，未处理 SEH 异常码=非零
+退出；double-free 探针同样稳定非零退出，四 Windows 行均 21/194）。
 ¹ clang 交叉偶多记 1 条竞态 T_CHECK（arm64 clang integ 229 vs local clang
 228 同源，非失败）；mingw 单次曾见 unit_sched 536（少 1 条竞态 check），
 重跑 537，归同类。
@@ -713,7 +718,12 @@ clang `--target=aarch64-none-linux-gnu --sysroot=$TC/aarch64-none-linux-gnu/libc
   装填抖动 >1ms 会把 deadline 序颠倒（抖 flake）。
 - `smoke_netio.c`：fd 复用断言改 0（0 round-trip 契约：`get==0` 非
   NO_DEADLINE）。
-- `smoke_sync.c`：见 18.3-⑤。
+- `smoke_sync.c`：见 18.3-⑤/⑦。
+- `unit_boundary.c` + `tests/testlib/test.h`：c_* 崩溃探针的 Windows 等价物——
+  test.h 新增 `T_MAIN_END_EX(dispatcher)`（main 入口先拦 `<exe> --fault-probe
+  <name>`，跑单个探针后 exit 0；POSIX 档传 NULL 用原 `T_MAIN_END`）；Windows
+  的 `cgo_b_fault_child` 用 CreateProcessA 以 `--fault-probe` 拉起自身，等 30s
+  判退出码非零；c_* 三案去掉 `#ifndef _WIN32` 排除。
 - 新 `scripts/mingw_x64.bat`（LF-only 单行 if；netio 源清单含 unit_sync/
   unit_boundary；`-D_WIN32_WINNT=0x0601`）；新 `scripts/run_matrix_win.ps1`
   （-Compiler msvc|mingw|zig → matrix_<c>.txt，120s/目标超时，PS 5.1 需先
@@ -757,5 +767,14 @@ clang `--target=aarch64-none-linux-gnu --sysroot=$TC/aarch64-none-linux-gnu/libc
 6. **unit_netio_msvc 0xC0000409 零输出**：netio 测试改协程内 fd_wait 之后消失
    （原 OS 线程直调/WSAPoll 语义错触发的早崩）。
 
-平台差异计数差 1 的两处（arm64 clang integ 229 / unit_timer 378）与 mingw
-unit_sched 536→537 均为取消/唤醒竞态窗口里多记或少记一条 T_CHECK，非失败。
+7. **smoke_sync writer-priority 偶发（arm64 Win 1/12 复现）**：`rwp_writer` 先
+   置 attempted 再进 `cogo_rwmutex_wlock`，写者 OS 线程若在这两行间被抢占一整个
+   调度 tick，主协程 10000 次 try_rlock 探测可在写者入 wq 前耗尽 → "writer
+   confirmed queued" 失败并连带 late reader 抢先（"writer ran" 仍绿=写者活着，
+   只是没赶上队列）。修=探测循环改墙钟 5s 上限（`busy_run<3 && now<until`），
+   确定性断言不变。复验：0.12 25/25、本机 gcc/clang 各 30/30、board 10/10、
+   `SMOKE_WORKERS=1/8` 绿。
+
+平台差异计数差 1 的几处（arm64 clang integ 229 或 timer 378 vs 本机 228/377）
+与 mingw unit_sched 536→537 均为取消/唤醒竞态窗口里多记或少记一条 T_CHECK，
+非失败。

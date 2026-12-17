@@ -34,9 +34,91 @@
 #define b_close(fd) close(fd)
 #endif
 
-/* ---- raw-fault harness (POSIX) ----------------------------------------- */
+/* ---- raw-fault harness ------------------------------------------------ *
+ * A c_* probe faults by design; each runs in a child process and the parent
+ * requires an abnormal exit (POSIX: signal or nonzero status, sanitizer-
+ * aware; Windows: nonzero exit code - an unhandled SEH fault terminates the
+ * process with its exception code, e.g. 0xC0000005). POSIX forks directly;
+ * Windows re-launches this same executable as `--fault-probe <name>` and
+ * waits on it (CreateProcess; there is no fork). */
 
-#ifndef _WIN32
+static void f_chan_push_null(void)      { cogo_chan_push(NULL, NULL); }
+static void f_chan_try_pop_null(void)   { long v; cogo_chan_try_pop(NULL, &v); }
+static void f_chan_size_null(void)      { cogo_chan_size(NULL); }
+static void f_spsc_try_write_null(void) { cogo_spsc_try_write(NULL, NULL); }
+static void f_spsc_try_read_null(void)  { long v; cogo_spsc_try_read(NULL, &v); }
+static void f_spsc_size_null(void)      { cogo_spsc_size(NULL); }
+static void f_chan_destroy_double(void)
+{
+    cogo_chan *c = cogo_chan_create("f", sizeof(long), 1, COGO_OWN_NONE,
+                                    NULL, NULL);
+    cogo_chan_close(c);
+    cogo_chan_destroy(c);
+    cogo_chan_destroy(c);            /* use-after-free: faults by design */
+}
+
+#if defined(_WIN32)
+typedef struct {
+    const char *name;
+    void (*fn)(void);
+} b_fault_probe;
+
+static const b_fault_probe b_probes[] = {
+    { "chan_push_null",      f_chan_push_null },
+    { "chan_try_pop_null",   f_chan_try_pop_null },
+    { "chan_size_null",      f_chan_size_null },
+    { "spsc_try_write_null", f_spsc_try_write_null },
+    { "spsc_try_read_null",  f_spsc_try_read_null },
+    { "spsc_size_null",      f_spsc_size_null },
+    { "chan_destroy_double", f_chan_destroy_double },
+};
+
+/* Runs in the child process (`--fault-probe <name>`): if the probe returns,
+ * the child exits 0 and the parent flags the missing crash. */
+static void cgo_b_fault_dispatch(const char *name)
+{
+    size_t i;
+    for (i = 0; i < sizeof b_probes / sizeof b_probes[0]; i++) {
+        if (strcmp(b_probes[i].name, name) == 0) {
+            b_probes[i].fn();
+            return;
+        }
+    }
+    exit(2);                         /* unknown probe: never pass by accident */
+}
+
+static void cgo_b_fault_child(void (*fn)(void))
+{
+    size_t i;
+    const char *name = NULL;
+    for (i = 0; i < sizeof b_probes / sizeof b_probes[0]; i++) {
+        if (b_probes[i].fn == fn) name = b_probes[i].name;
+    }
+    T_REQUIRE(name != NULL);
+
+    char exe[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, exe, (DWORD)sizeof exe);
+    T_REQUIRE(n > 0 && n < (DWORD)sizeof exe);
+    char cmd[2 * MAX_PATH + 64];
+    snprintf(cmd, sizeof cmd, "\"%s\" --fault-probe %s", exe, name);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si);
+    ZeroMemory(&pi, sizeof pi);
+    si.cb = (DWORD)sizeof si;
+    fflush(NULL);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL,
+                             &si, &pi);
+    T_REQUIRE(ok);
+    DWORD wr = WaitForSingleObject(pi.hProcess, 30000);
+    DWORD ec = 0;
+    if (wr == WAIT_OBJECT_0) (void)GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    T_CHECK(wr == WAIT_OBJECT_0 && ec != 0);
+}
+#else
 static void cgo_b_fault_child(void (*fn)(void))
 {
     fflush(NULL);
@@ -52,7 +134,7 @@ static void cgo_b_fault_child(void (*fn)(void))
                    (WIFEXITED(st) && WEXITSTATUS(st) != 0);
     T_CHECK(abnormal);
 }
-#endif /* !_WIN32 */
+#endif /* _WIN32 */
 
 /* ---- b_*: in-contract boundary values ----------------------------------- */
 
@@ -309,23 +391,7 @@ T_TEST(b_coro_only_on_os_thread)
     T_CHECK_EQ(cogo_suspend_for(1000, &t), COGO_EPERM);
 }
 
-/* ---- c_*: raw hot-path faults (fork, POSIX only) ------------------------ */
-
-#ifndef _WIN32
-static void f_chan_push_null(void)      { cogo_chan_push(NULL, NULL); }
-static void f_chan_try_pop_null(void)   { long v; cogo_chan_try_pop(NULL, &v); }
-static void f_chan_size_null(void)      { cogo_chan_size(NULL); }
-static void f_spsc_try_write_null(void) { cogo_spsc_try_write(NULL, NULL); }
-static void f_spsc_try_read_null(void)  { long v; cogo_spsc_try_read(NULL, &v); }
-static void f_spsc_size_null(void)      { cogo_spsc_size(NULL); }
-static void f_chan_destroy_double(void)
-{
-    cogo_chan *c = cogo_chan_create("f", sizeof(long), 1, COGO_OWN_NONE,
-                                    NULL, NULL);
-    cogo_chan_close(c);
-    cogo_chan_destroy(c);
-    cogo_chan_destroy(c);            /* use-after-free: faults by design */
-}
+/* ---- c_*: raw hot-path faults (child process, all platforms) ------------ */
 
 T_TEST(c_raw_chan_null_faults)
 {
@@ -343,7 +409,6 @@ T_TEST(c_raw_destroy_double_faults)
 {
     cgo_b_fault_child(f_chan_destroy_double);
 }
-#endif /* !_WIN32 */
 
 /* ---- 全面白盒：NULL/参数 guard sweep（分支闭环 W-30） ----------------
  * 管理面函数的拒绝分支（if (!x) -> EINVAL/OK/0/1/NULL）在既有用例里
@@ -496,9 +561,11 @@ T_MAIN_BEGIN
     T_CASE(b_fd_domain)
     T_CASE(b_coro_only_on_os_thread)
     T_CASE(b_null_guards)
-#ifndef _WIN32
     T_CASE(c_raw_chan_null_faults)
     T_CASE(c_raw_spsc_null_faults)
     T_CASE(c_raw_destroy_double_faults)
-#endif
+#if defined(_WIN32)
+T_MAIN_END_EX(cgo_b_fault_dispatch)
+#else
 T_MAIN_END
+#endif

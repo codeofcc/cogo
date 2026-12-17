@@ -93,18 +93,29 @@ void cogo_t_require_fail(const char *expr, const char *file, int line);
 /* ---- registration: table + main ---- */
 void cogo_t_trace_dump(void);
 
+typedef void (*cogo_t_fault_dispatch_fn)(const char *name);
+
 #define T_MAIN_BEGIN                                                          \
     static const cogo_t_case cogo_t_table[] = {
 
 #define T_CASE(name)                                                          \
         { #name, cogo_t_##name },
 
-#define T_MAIN_END                                                            \
+/* Fault-probe mode: `<exe> --fault-probe <name>` runs one raw-fault probe in
+ * this (fresh) process and returns only if the probe did NOT crash. Windows
+ * suites use this to emulate fork() (CreateProcess on self); POSIX suites
+ * fork directly and pass a NULL dispatcher. */
+#define T_MAIN_END_EX(fault_dispatch)                                         \
     };                                                                        \
     int main(int argc, char **argv)                                           \
     {                                                                         \
         size_t i;                                                             \
         const char *filter = NULL;                                            \
+        if (argc > 2 && strcmp(argv[1], "--fault-probe") == 0) {              \
+            cogo_t_fault_dispatch_fn cogo_t_fault_ = (fault_dispatch);        \
+            if (cogo_t_fault_) cogo_t_fault_(argv[2]);                        \
+            return 0;                                                         \
+        }                                                                     \
         if (argc > 2 && strcmp(argv[1], "--filter") == 0) filter = argv[2];   \
         printf("== cogo unit: %d cases ==\n", (int)(sizeof cogo_t_table / sizeof cogo_t_table[0])); \
         for (i = 0; i < sizeof cogo_t_table / sizeof cogo_t_table[0]; i++) {  \
@@ -118,5 +129,7 @@ void cogo_t_trace_dump(void);
         cogo_t_trace_dump();                                                  \
         return cogo_t.failed_cases ? 1 : 0;                                   \
     }
+
+#define T_MAIN_END T_MAIN_END_EX((cogo_t_fault_dispatch_fn)0)
 
 #endif /* COGO_TESTLIB_H */
