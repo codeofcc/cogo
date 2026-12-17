@@ -908,6 +908,223 @@ T_TEST(integ_hook_echo)
 }
 #endif /* !_WIN32 */
 
+/* ======================================================================
+ * 8. proxy pipeline: sched + chan + netio + timer in one service shape.
+ *    Explicit netio API (NOT hook mode). 4 TCP clients do strict
+ *    request/response; per-connection coroutines read a request, push it
+ *    into a capacity-8 ring chan (park on full = backpressure), block on
+ *    their own response chan until a worker answers, then write back.
+ *    2 workers pop, "process" (cogo_sleep_us = timer-backed suspend) and
+ *    push the XOR-0x5A answer into req.resp.
+ *
+ *    Why the fd stays with the connection coroutine: netio v0.1 has ONE
+ *    waiter slot per fd - a second concurrent cogo_fd_wait on the same fd
+ *    returns COGO_EBUSY ("another coroutine waits on this fd"). So the
+ *    reader must never park on read-wait while a worker parks writable on
+ *    the same fd; workers hand answers back over chans instead.
+ * ==================================================================== */
+
+#define PX_CLIENTS 4
+#define PX_ROUNDS  25
+#define PX_MSGSZ   48
+#define PX_WORKERS 2
+
+typedef struct {
+    cogo_chan *resp;
+    char       data[PX_MSGSZ];
+} px_req;
+
+typedef struct {
+    int        fd;
+    cogo_chan *resp;
+} px_conn;
+
+static cogo_chan   *g_px_req;
+static cogo_chan   *g_px_resp[PX_CLIENTS];
+static px_conn      g_px_conn[PX_CLIENTS];
+static atomic_int   g_px_listen;
+static atomic_int   g_px_port;
+static atomic_int   g_px_conn_alive;
+static atomic_int   g_px_clients_done;
+static atomic_int   g_px_fail;
+static atomic_long  g_px_handled;
+static atomic_int   g_px_accept_seq;
+
+static cogo_result t_px_conn(void *ctx)
+{
+    px_conn *cn = (px_conn *)ctx;
+    char in[PX_MSGSZ], out[PX_MSGSZ];
+    for (;;) {
+        if (i_read_exact(cn->fd, in, sizeof(in)) != 0) break; /* EOF: done */
+        px_req req;
+        req.resp = cn->resp;
+        memcpy(req.data, in, sizeof(in));
+        if (cogo_chan_push(g_px_req, &req) != COGO_OK) break; /* parks when full */
+        if (cogo_chan_pop(cn->resp, out) != COGO_OK) break;   /* worker answer */
+        if (i_write_exact(cn->fd, out, sizeof(out)) != 0) {
+            atomic_store(&g_px_fail, 1);
+            break;
+        }
+    }
+    cogo_fd_on_close(cn->fd);
+    x_close(cn->fd);
+    atomic_fetch_sub(&g_px_conn_alive, 1);
+    return COGO_OK;
+}
+
+static cogo_result t_px_server(void *ctx)
+{
+    (void)ctx;
+    int lfd = atomic_load(&g_px_listen);
+    for (;;) {
+        cogo_result r = cogo_fd_wait_readable(lfd, cogo_now_us() + 300 * 1000);
+        if (r != COGO_OK) break; /* listen fd closed by main */
+        int cfd = cogo_net_accept(lfd, NULL, NULL); /* registers + nb */
+        if (cfd < 0) continue;
+        int slot = atomic_fetch_add(&g_px_accept_seq, 1);
+        if ((unsigned)slot >= PX_CLIENTS) { /* cannot happen: 4 clients */
+            x_close(cfd);
+            continue;
+        }
+        g_px_conn[slot].fd = cfd;
+        g_px_conn[slot].resp = g_px_resp[slot];
+        atomic_fetch_add(&g_px_conn_alive, 1);
+        if (cogo_go(t_px_conn, &g_px_conn[slot]) == (cogo_id)0) {
+            x_close(cfd);
+            atomic_fetch_sub(&g_px_conn_alive, 1);
+        }
+    }
+    return COGO_OK;
+}
+
+static cogo_result t_px_worker(void *ctx)
+{
+    (void)ctx;
+    for (;;) {
+        px_req req;
+        if (cogo_chan_pop(g_px_req, &req) != COGO_OK) break; /* closed: done */
+        cogo_sleep_us(50); /* simulated async work (timer suspend) */
+        char out[PX_MSGSZ];
+        for (int i = 0; i < PX_MSGSZ; i++) out[i] = (char)(req.data[i] ^ 0x5A);
+        if (cogo_chan_push(req.resp, out) != COGO_OK)
+            atomic_store(&g_px_fail, 1);
+        atomic_fetch_add(&g_px_handled, 1);
+    }
+    return COGO_OK;
+}
+
+static cogo_result t_px_client(void *ctx)
+{
+    intptr_t id = (intptr_t)ctx;
+    i_wsa_init();
+    int port = atomic_load(&g_px_port);
+    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { atomic_store(&g_px_fail, 1); return COGO_OK; }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((uint16_t)port);
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        x_close(fd);
+        atomic_store(&g_px_fail, 1);
+        return COGO_OK;
+    }
+    if (cogo_fd_register(fd) != COGO_OK || i_set_nb(fd) != 0) {
+        x_close(fd);
+        atomic_store(&g_px_fail, 1);
+        return COGO_OK;
+    }
+    char snd[PX_MSGSZ], rcv[PX_MSGSZ];
+    for (int rd = 0; rd < PX_ROUNDS; rd++) {
+        for (int i = 0; i < PX_MSGSZ; i++)
+            snd[i] = (char)(id * 37 + rd * 11 + i);
+        if (i_write_exact(fd, snd, sizeof(snd)) != 0) {
+            atomic_store(&g_px_fail, 1);
+            break;
+        }
+        if (i_read_exact(fd, rcv, sizeof(rcv)) != 0) {
+            atomic_store(&g_px_fail, 1);
+            break;
+        }
+        for (int i = 0; i < PX_MSGSZ; i++) {
+            if (rcv[i] != (char)(snd[i] ^ 0x5A)) {
+                atomic_store(&g_px_fail, 1);
+                break;
+            }
+        }
+    }
+    x_close(fd);
+    atomic_fetch_add(&g_px_clients_done, 1);
+    return COGO_OK;
+}
+
+T_TEST(integ_proxy_pipeline)
+{
+    T_REQUIRE(i_start());
+    g_px_req = cogo_chan_create("px_req", sizeof(px_req), 8,
+                                COGO_OWN_NONE, NULL, NULL);
+    T_REQUIRE(g_px_req != NULL);
+    for (int i = 0; i < PX_CLIENTS; i++) {
+        char nm[24];
+        snprintf(nm, sizeof(nm), "px_resp%d", i);
+        g_px_resp[i] = cogo_chan_create(nm, PX_MSGSZ, 2,
+                                        COGO_OWN_NONE, NULL, NULL);
+        T_REQUIRE(g_px_resp[i] != NULL);
+    }
+    int lfd = -1, port = 0;
+    T_REQUIRE(i_tcp_listen(&lfd, &port) == 0);
+    T_REQUIRE_EQ(cogo_fd_register(lfd), COGO_OK);
+    T_REQUIRE_EQ(i_set_nb(lfd), 0);
+    atomic_store(&g_px_listen, lfd);
+    atomic_store(&g_px_port, port);
+    atomic_store(&g_px_conn_alive, 0);
+    atomic_store(&g_px_clients_done, 0);
+    atomic_store(&g_px_fail, 0);
+    atomic_store(&g_px_handled, 0);
+    atomic_store(&g_px_accept_seq, 0);
+
+    {
+        cogo_id id = cogo_go(t_px_server, NULL);
+        T_REQUIRE(id != (cogo_id)0);
+    }
+    for (intptr_t w = 0; w < PX_WORKERS; w++) {
+        cogo_id id = cogo_go(t_px_worker, NULL);
+        T_REQUIRE(id != (cogo_id)0);
+    }
+    for (intptr_t i = 0; i < PX_CLIENTS; i++) {
+        cogo_id id = cogo_go(t_px_client, (void *)i);
+        T_REQUIRE(id != (cogo_id)0);
+    }
+    {
+        int waited = 0;
+        while (atomic_load(&g_px_clients_done) != PX_CLIENTS) {
+            cogo_sleep_us(1000);
+            if (++waited > I_TIMEOUT_MS) break;
+        }
+    }
+    T_CHECK_EQ(atomic_load(&g_px_clients_done), PX_CLIENTS);
+    T_CHECK_EQ(atomic_load(&g_px_fail), 0);
+    { /* conns exit on EOF after their client closed */
+        int waited = 0;
+        while (atomic_load(&g_px_conn_alive) != 0) {
+            cogo_sleep_us(1000);
+            T_REQUIRE(++waited <= I_TIMEOUT_MS);
+        }
+    }
+    while (cogo_chan_size(g_px_req) != 0) cogo_sleep_us(200);
+    T_REQUIRE_EQ(cogo_chan_close(g_px_req), COGO_OK); /* winds down workers */
+    T_CHECK_EQ(cogo_fd_on_close(lfd), COGO_OK);
+    x_close(lfd); /* ends the accept loop */
+    T_REQUIRE(i_wait_idle());
+    T_CHECK_EQ(atomic_load(&g_px_handled), (long)PX_CLIENTS * PX_ROUNDS);
+    T_CHECK_EQ(cogo_chan_destroy(g_px_req), COGO_OK);
+    for (int i = 0; i < PX_CLIENTS; i++) {
+        T_CHECK_EQ(cogo_chan_close(g_px_resp[i]), COGO_OK);
+        T_CHECK_EQ(cogo_chan_destroy(g_px_resp[i]), COGO_OK);
+    }
+}
+
 T_MAIN_BEGIN
 T_CASE(integ_pipeline_stages)
 T_CASE(integ_fan_in_fan_out)
@@ -918,4 +1135,5 @@ T_CASE(integ_cond_mutex_bounded)
 #if !defined(_WIN32)
 T_CASE(integ_hook_echo)
 #endif
+T_CASE(integ_proxy_pipeline)
 T_MAIN_END

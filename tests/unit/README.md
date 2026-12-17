@@ -119,7 +119,7 @@ trace 模式六套件 75/868。netio 的 HUP case 是 POSIX-only `#if !defined(_
 | netio_read_write_full | read_full/write_full 语义 |
 | netio_install_none_and_describe | **install(NONE) 平台分叉**：POSIX 不置 installed=0；Windows IOCP 置 1（netio_win.c:1063） |
 
-### integ（tests/integ/integ_core.c，7 case）—— 端到端：pipeline / fan_in / echo / soak / spsc / cond / hook
+### integ（tests/integ/integ_core.c，8 case）—— 端到端：pipeline / fan_in / echo / soak / spsc / cond / hook / proxy
 
 ```bash
 # 构建运行（ASan+UBSan；ASAN_OPTIONS=detect_leaks=0）
@@ -140,6 +140,7 @@ ASAN_OPTIONS=detect_leaks=0 timeout 120 /tmp/u_integ --filter echo   # 单 case
 | integ_spsc_os_bridge | main OS 线程 try_write 生产 500 项 → 协程 cogo_spsc_read park 消费（满则 notify+sleep 重试，和校验） |
 | integ_cond_mutex_bounded | 2 生产者/2 消费者、容量 8、400 项 cond+mutex 有界队列（wait/notify 全在锁内，sum=1..400） |
 | integ_hook_echo（POSIX-only） | HOOK_AUTO 后纯阻塞风格 read/write/accept/connect/poll/close 回显 4 client × 30 轮（hook 三条件 dispatch 自动 park） |
+| integ_proxy_pipeline | sched+chan+netio+timer 协同：4 client ping-pong × 25 轮 → req chan(容量 8 背压) → 2 worker(XOR-0x5A, sleep 50us) → per-conn resp chan → 写回；fd 只归 conn 协程等待（单 waiter/fd 契约） |
 
 另 `stress_writable.c`（独立二进制）：stale-fire 修复的正名压测——修复前 100%
 复现 connwrote<conngot 字节丢失，修复后 8/8 绿。

@@ -624,10 +624,10 @@ race 修复后三连 0 warnings（§16.9）；板端 aarch64 155/2082 全绿
 测试竞态 1 个（§16.9）、澄清契约 2 个（blob 惰性初始化、
 c_* double-free 消息）。
 
-## 17. 集成测试（12-17，tests/integ/integ_core.c 4→7 case）
+## 17. 集成测试（12-17，tests/integ/integ_core.c 4→8 case）
 
 用户令「现在做集成测试」：在白盒 100% 行覆盖之上，用真实组合场景验证跨模块
-行为。新增 3 case（+35 checks；合计 **7 cases / 197 checks**，旧 4 case
+行为。新增 4 case（+66 checks；合计 **8 cases / 228 checks**，旧 4 case
 162 checks 未动）：
 
 | case | 组合场景 | 锁定的跨模块契约 |
@@ -635,16 +635,26 @@ c_* double-free 消息）。
 | integ_spsc_os_bridge | main（OS 线程）try_write 生产 500 项 → 协程 cogo_spsc_read park 消费 | OS↔协程握手：满时 notify+真 sleep 重试、显式 notify 唤醒、无丢项、和=Σ1..500 |
 | integ_cond_mutex_bounded | 2 生产者 / 2 消费者、容量 8、400 项，wait/notify 全在锁内 | cond+mutex 在多 worker 协程上不丢唤醒（left 归零时 notify_one(ne) 唤醒同类观察者）；sum=1..400 |
 | integ_hook_echo（POSIX only） | `cogo_netio_install(COGO_HOOK_AUTO)` 后**纯阻塞风格**代码（read/write/accept/connect/poll/close，零 fd_wait）4 client × 30 轮回显 | hook 三条件 dispatch（installed ∧ fd_registered ∧ in_coroutine）：socket() post-install 自动注册+nb；accept/connect/poll 自动 park；close 无条件 on_close 唤醒收尾；uninstall 摘钩 |
+| integ_proxy_pipeline | 4 TCP client 严格 ping-pong × 25 轮；per-conn 协程读请求→push 容量 8 req chan（满则 park=背压）→pop 自己的 resp chan→写回；2 worker pop、`cogo_sleep_us(50)` 处理、XOR-0x5A 推回 req.resp | sched+chan+netio+timer 四模块协同：显式 netio API、chan MPMC 背压、timer 挂起/期限等待、单 fd 单 waiter 约束（见下） |
 
 实测矩阵：
-- x86 -O2：7/7 197 checks，全量 10 连绿；新 case 单跑 15/15
-  （hook 12 / spsc 8 / cond 15 checks）
-- ASan+UBSan：7/7 199 checks 绿；TSan（-O1 -DCOGO_TSAN）：7/7 201 checks、
+- x86 -O2：8/8 228 checks，全量 10 连绿；单 case 连跑 15~20 连绿
+  （hook 12 / spsc 8 / cond 15 / proxy 31 checks）
+- ASan+UBSan：8/8 230 checks 绿；TSan（-O1 -DCOGO_TSAN）：8/8 231 checks、
   0 warnings、exit 0
-- 板端 aarch64 -static：7/7 197 checks 绿（hook 在板上同样走 epoll 路径生效）
-- Windows 语法面：zig cc -target x86_64-windows-gnu -fsyntax-only 过
-  （hook case 由 `#if !defined(_WIN32)` 排除；Windows 后端是显式 API/IOCP）
+- 板端 aarch64 -static：8/8 228~229 checks 绿 ×3（hook 在板上同样走 epoll
+  路径生效；229 = mixed_soak 取消竞态窗口多记一条 T_CHECK(1)）
+- Windows 编译面：zig cc -target x86_64-windows-gnu -c 过（hook case 由
+  `#if !defined(_WIN32)` 排除；Windows 后端是显式 API/IOCP）
 - stress_writable 回归：1 case / 23 checks 绿
+
+**集成中发现并确认的契约（netio，v0.1）**：`cogo_fd_wait` 是**单 waiter/ fd**
+——同一 fd 上第二个并发 waiter 立即返回 `COGO_EBUSY`（last_error
+"fd_wait: another coroutine waits on this fd"，netio.c L650-654）。proxy case
+首版让 reader 协程 park 在 read-wait 上、worker 同时 wait_writable 同一 fd →
+4 个 client 全部首轮失败（handled=4、fail=1 确定性复现）。修正=**fd 只归一个
+协程等待**：conn 协程独揽读写等待，worker 经 per-conn 响应 chan 回传答案、不碰
+fd。hook 层（hook_echo）天然满足（同协程 read→write 顺序等待，无并发 waiter）。
 
 hook case 收尾语义（读码 + 实测确认）：`close()` 的 hook **无** in_coroutine
 条件 → main 线程 close(lfd) 也会跑 cogo_fd_on_close(lfd)，把 park 的 server
