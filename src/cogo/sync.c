@@ -869,9 +869,7 @@ cogo_result cogo_mutex_lock_for(cogo_mutex *m, cogo_us duration_us)
         return cogo_mutex_lock(m);
     }
     cogo_us now = cogo_now_us();
-    cogo_us at = ((uint64_t)duration_us > UINT64_MAX - (uint64_t)now)
-                     ? (cogo_us)UINT64_MAX
-                     : now + duration_us;
+    cogo_us at = cogo_deadline_add_us(now, duration_us);
     return cogo_mutex_lock_until(m, at);
 }
 
@@ -1554,9 +1552,7 @@ cogo_result cogo_waitgroup_wait_ms(cogo_waitgroup *wg, cogo_ms timeout_ms)
      * (suspend_until reports ETIMEDOUT whenever the deadline did
      * arrive). */
     cogo_us now = cogo_now_us();
-    cogo_us dl = ((uint64_t)timeout_ms > (UINT64_MAX - (uint64_t)now) / 1000)
-                     ? (cogo_us)UINT64_MAX
-                     : now + (cogo_us)timeout_ms * 1000;
+    cogo_us dl = cogo_deadline_add_ms(now, timeout_ms);
     swait node;
     for (;;) {
         cogo_suspend_token tok = cogo_self_token();

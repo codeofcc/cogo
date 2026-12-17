@@ -1013,6 +1013,45 @@ static cogo_result wbos_once_init_fn(void *ctx)
 static cogo_cond  wbos_cond;
 static cogo_mutex wbos_mu;
 
+/* Portable OS-thread spawn/join for the W-31 OS-thread cases (pthread on
+ * POSIX, CreateThread on Windows: same shape as t_wb_spawn/wb2_os_spawn) */
+#if defined(_WIN32)
+typedef HANDLE wb_os_th_t;
+typedef struct { void *(*fn)(void *); void *ret; } wb_os_th_box;
+static DWORD WINAPI wb_os_th_entry(LPVOID p)
+{
+    wb_os_th_box *b = (wb_os_th_box *)p;
+    b->ret = b->fn(NULL);
+    return 0;
+}
+static int wb_os_th_start(wb_os_th_t *t, wb_os_th_box *b, void *(*fn)(void *))
+{
+    b->fn = fn;
+    b->ret = NULL;
+    *t = CreateThread(NULL, 0, wb_os_th_entry, b, 0, NULL);
+    return *t != NULL;
+}
+static void wb_os_th_join(wb_os_th_t *t, wb_os_th_box *b, void **ret)
+{
+    WaitForSingleObject(*t, INFINITE);
+    CloseHandle(*t);
+    if (ret) *ret = b->ret;
+}
+#else
+typedef pthread_t wb_os_th_t;
+typedef int wb_os_th_box;
+static int wb_os_th_start(wb_os_th_t *t, wb_os_th_box *b, void *(*fn)(void *))
+{
+    (void)b;
+    return pthread_create(t, NULL, fn, NULL) == 0;
+}
+static void wb_os_th_join(wb_os_th_t *t, wb_os_th_box *b, void **ret)
+{
+    (void)b;
+    pthread_join(*t, ret);
+}
+#endif
+
 static void *wbos_cond_notifier(void *arg)
 {
     (void)arg;
@@ -1026,12 +1065,13 @@ T_TEST(wb_os_thread_cond_wait)
     T_REQUIRE_EQ(cogo_mutex_init(&wbos_mu), COGO_OK);
     T_REQUIRE_EQ(cogo_cond_init(&wbos_cond), COGO_OK);
     T_REQUIRE_EQ(cogo_mutex_lock(&wbos_mu), COGO_OK); /* OS-thread lock path */
-    pthread_t t;
-    T_REQUIRE(pthread_create(&t, NULL, wbos_cond_notifier, NULL) == 0);
+    wb_os_th_t t;
+    wb_os_th_box tb;
+    T_REQUIRE(wb_os_th_start(&t, &tb, wbos_cond_notifier));
     /* OS-thread cond_wait: release m, block on the cv, retake m */
     T_CHECK_EQ(cogo_cond_wait(&wbos_cond, &wbos_mu), COGO_OK);
     T_CHECK_EQ(cogo_mutex_unlock(&wbos_mu), COGO_OK);
-    pthread_join(t, NULL);
+    wb_os_th_join(&t, &tb, NULL);
     T_CHECK_EQ(cogo_cond_destroy(&wbos_cond), COGO_OK);
     T_CHECK_EQ(cogo_mutex_destroy(&wbos_mu), COGO_OK);
 }
@@ -1050,11 +1090,12 @@ T_TEST(wb_os_thread_waitgroup_wait)
 {
     T_REQUIRE_EQ(cogo_waitgroup_init(&wbos_wg), COGO_OK);
     T_REQUIRE_EQ(cogo_waitgroup_add(&wbos_wg, 1), COGO_OK);
-    pthread_t t;
-    T_REQUIRE(pthread_create(&t, NULL, wbos_wg_doner, NULL) == 0);
+    wb_os_th_t t;
+    wb_os_th_box tb;
+    T_REQUIRE(wb_os_th_start(&t, &tb, wbos_wg_doner));
     /* OS-thread wait: count != 0 -> block on cv_os until done */
     T_CHECK_EQ(cogo_waitgroup_wait(&wbos_wg), COGO_OK);
-    pthread_join(t, NULL);
+    wb_os_th_join(&t, &tb, NULL);
     T_CHECK_EQ(cogo_waitgroup_destroy(&wbos_wg), COGO_OK);
 }
 
@@ -1076,11 +1117,12 @@ static void *wbos_once_runner(void *arg)
 T_TEST(wb_os_thread_once_competes)
 {
     T_REQUIRE_EQ(cogo_once_init(&wbos_once), COGO_OK);
-    pthread_t t;
-    T_REQUIRE(pthread_create(&t, NULL, wbos_once_runner, NULL) == 0);
+    wb_os_th_t t;
+    wb_os_th_box tb;
+    T_REQUIRE(wb_os_th_start(&t, &tb, wbos_once_runner));
     cogo_sleep_us(15 * 1000); /* let the runner take BUSY and start sleeping */
     T_CHECK_EQ(cogo_once_run(&wbos_once, wbos_once_init_fn, NULL), COGO_OK);
-    pthread_join(t, NULL);
+    wb_os_th_join(&t, &tb, NULL);
     T_CHECK_EQ(wbos_once_loser_done, 1);
 }
 
@@ -1120,12 +1162,13 @@ T_TEST(wb_os_thread_rwmutex)
     T_CHECK_EQ(cogo_rwmutex_is_idle(&wbos_rwm), 1);
     T_REQUIRE_EQ(cogo_rwmutex_wlock(&wbos_rwm), COGO_OK); /* OS-thread path */
     T_CHECK_EQ(cogo_rwmutex_is_idle(&wbos_rwm), 0);
-    pthread_t t;
-    T_REQUIRE(pthread_create(&t, NULL, wbos_rwm_rlocker, NULL) == 0);
+    wb_os_th_t t;
+    wb_os_th_box tb;
+    T_REQUIRE(wb_os_th_start(&t, &tb, wbos_rwm_rlocker));
     cogo_sleep_us(80 * 1000); /* rlocker blocks on the writer */
     T_CHECK_EQ(cogo_rwmutex_wunlock(&wbos_rwm), COGO_OK);
     void *ret = NULL;
-    pthread_join(t, &ret);
+    wb_os_th_join(&t, &tb, &ret);
     T_CHECK(ret == NULL); /* rlock acquired after wunlock, then released */
     T_CHECK_EQ(cogo_rwmutex_is_idle(&wbos_rwm), 1);
     T_CHECK_EQ(cogo_rwmutex_destroy(&wbos_rwm), COGO_OK);

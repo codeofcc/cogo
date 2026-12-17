@@ -660,3 +660,102 @@ hook case 收尾语义（读码 + 实测确认）：`close()` 的 hook **无** i
 条件 → main 线程 close(lfd) 也会跑 cogo_fd_on_close(lfd)，把 park 的 server
 poll 以 ECANCELED→EINTR 唤醒；server 在 poll 返回后先查 stop flag 再继续，
 避免 fd 号回收竞态；conn 协程 read()==0（对端 close）自然退出并 close(cfd)。
+
+## 18. 平台×编译器矩阵（12-17，用户令：4 平台 × gcc/clang/mingw/cl 全测）
+
+用户令「明确下测试平台：linux x64 arm64 windows x64 arm64。编译工具：gcc
+clang mingw cl。这些都要测试。」口径：每个「平台×编译器」编同一套 15 目标
+（白盒 6 + integ_core + stress_writable + 7 smoke）；Linux 侧另跑
+stress_cancel（Windows 无信号模型）。测试侧加 `#if defined(_WIN32)` 分支，
+不改库契约。
+
+### 18.1 实测矩阵（最终源码，全绿；checks 为该行实测原样）
+
+| 平台 | 编译器 | 环境 | 白盒 6 套件 | integ / stress | smoke |
+|---|---|---|---|---|---|
+| Linux x64 | gcc 15.2.0 | 本机 | 155 cases / 2092 | 8/229 · 1/23 | 7/7 + cancel |
+| Linux x64 | clang 21.1.8 | 本机 | 155 / 2092 | 8/228 · 1/23 | 7/7 + cancel |
+| Linux arm64 | gcc 9.2.1 交叉 | Firefly 板实跑 | 155 / 2092 | 8/229 · 1/23 | 7/7 + cancel |
+| Linux arm64 | clang 21.1.8 交叉 | Firefly 板实跑 | 155 / 2093¹ | 8/229 · 1/23 | 7/7 + cancel |
+| Windows x64 | MSVC 14.44 (cl) | 2299 实机 | 148 / 2034 | 7/216 · 1/23 | 7/7 |
+| Windows x64 | MinGW-w64 gcc 8.1.0 | 2299 实机 | 148 / 2034 | 7/216 · 1/23 | 7/7 |
+| Windows x64 | zig cc（clang/LLVM 交叉） | 2299 实机 | 148 / 2034 | 7/216 · 1/23 | 7/7 |
+| Windows arm64 | zig cc 交叉 | 0.12 MateBook 实机 | 148 / 2034 | 7/216 · 1/23 | 7/7 |
+
+各套件（Linux / Windows）：sched 29/537、chan 30/490、sync 31/277、
+timer 20/377（Windows 同）；netio 24/238 → Win 20/187、boundary 21/173 →
+Win 18/166。Windows 少掉的 7 个 case = netio 4（POSIX-only HUP/recvmsg/epoll/
+hook_static）+ boundary 3（fork/SEH），integ 8→7（hook_echo POSIX only）。
+¹ clang 交叉偶多记 1 条竞态 T_CHECK（arm64 clang integ 229 vs local clang
+228 同源，非失败）；mingw 单次曾见 unit_sched 536（少 1 条竞态 check），
+重跑 537，归同类。
+Linux 交叉配方：`TC=$HOME/opt/gcc-arm-9.2-2019.12-x86_64-aarch64-none-linux-gnu`；
+clang `--target=aarch64-none-linux-gnu --sysroot=$TC/aarch64-none-linux-gnu/libc
+--gcc-install-dir=$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1 -static`；gcc
+`$TC/bin/aarch64-none-linux-gnu-gcc -static`；板 `firefly@192.168.0.35`。
+**0.12 盒零安装**（无 cl/clang/gcc；装机政策不许装 VS/clang）→ Windows arm64
+用本机 zig cc（LLVM/clang）交叉编 15 个 exe 推到 `C:\Users\nie\cogo_matrix\`
+本机运行（真实 ARM64 Win11 22631 实机）。
+
+### 18.2 跨平台化改动（测试侧）
+
+- `unit_sync.c`：`wb_os_th_t/box/start/join` portable 线程层（CreateThread /
+  WaitForSingleObject vs pthread），4 个 wb_os_thread_* case 平台化。
+- `unit_boundary.c`：`b_pipe/b_close`（`_pipe(...,256,_O_BINARY)/_close` vs
+  pipe/close）。
+- `unit_netio.c`：Windows 契约分叉——`cogo_install_signal_shutdown` Windows
+  返回 EUNSUPPORTED×2；`wb_default_scheduler_nonnull_runs` 先
+  `t_ensure_started()`；`wb_netio_introspection` /
+  `wb_netio_reactor_timeout_cleans_slot` 的 fd_wait 挪进协程（reactor 只在
+  协程路径启动，OS 线程直调走 fd_wait_os）。
+- `unit_timer.c`：`timer_heap_random_order_fires_sorted` 改绝对 deadline
+  （`cogo_timer_at(base + delay*1000)`，base 固定）——相对装填在 Windows 上
+  装填抖动 >1ms 会把 deadline 序颠倒（抖 flake）。
+- `smoke_netio.c`：fd 复用断言改 0（0 round-trip 契约：`get==0` 非
+  NO_DEADLINE）。
+- `smoke_sync.c`：见 18.3-⑤。
+- 新 `scripts/mingw_x64.bat`（LF-only 单行 if；netio 源清单含 unit_sync/
+  unit_boundary；`-D_WIN32_WINNT=0x0601`）；新 `scripts/run_matrix_win.ps1`
+  （-Compiler msvc|mingw|zig → matrix_<c>.txt，120s/目标超时，PS 5.1 需先
+  cache `$p.Handle` 再 WaitForExit）；`msvc_x64.bat` 给 unit_sync/
+  unit_boundary 补 netio_win.c + ws2_32.lib。
+
+### 18.3 矩阵揪出的真问题（均已修）
+
+1. **netio_win.c WSAPoll 位语义**：COGO_EV_* 位数值 = Linux poll（POLLRDNORM
+   0x0040 等），WSAPoll 值不同（0x0001=POLLERR）→ `win_poll_cogo` 就地转换
+   events/revents；另 `nfds==0` 走 `Sleep(ms)`（`poll(NULL,0,0)` 是合法 POSIX，
+   WSAPoll 返回 WSAEINVAL）。
+2. **scheduler.c stop-drain 挂死**（工作树已有修复，本轮确证）：worker 在
+   stop 广播后仍在忙、回来见 live>0 又 park 会永睡（runq_pop 中
+   live>0→park 的 check-then-wait 窗口）。修=见 live==0 的 worker 在退出前
+   bcast 所有 peer cv。A/B：HEAD 旧 scheduler.c smoke_sched 40 次挂 22 次
+   （5s 截断在 `[test] stop drains`），工作树 30/30；Windows MSVC 复验
+   143ms 绿。
+3. **timer 饱和值 bug（真正新发现，mingw 矩阵揪出）**：`cogo_us` 是
+   `int64_t`，而 `timer.c/chan.c/sync.c` 的饱和写法
+   `((uint64_t)d > UINT64_MAX - now) ? (cogo_us)UINT64_MAX : now + d`：
+   ① 钳位值 `(cogo_us)UINT64_MAX` == **-1** == `COGO_NO_DEADLINE`——
+   `cogo_timer_after(ts, 巨大值, …)` 入堆 at_us=-1 成了"永远到期"，下一次
+   dispatch 立即触发（mingw 实测 fired=1、cancel 返回 0；
+   `cogo_suspend_for(巨大值)` 则变永睡）；② 阈值用 UINT64_MAX，传合法大
+   delta（≤INT64_MAX）时 `now + d` 有符号溢出 UB。修=`internal.h` 新增
+   `cogo_deadline_add_us/ms`（钳到 `COGO_US_MAX`=INT64_MAX，有符号域判溢出，
+   ≤0 保留过去时刻语义），9 处替换（timer.c 5、chan.c 2、sync.c 2）。
+   Linux 旧写法"碰巧过"是因为 -1 的 timespec 让 pthread_cond_timedwait 返回
+   EINVAL 死循环（线程空转、test 观察不到）；测试改
+   `cogo_timer_after(COGO_US_MAX)`+负 delay 独立断言（+2 checks）。
+4. **mingw 兼容**：netio_win.c 需 `_WIN32_WINNT=0x0601`（gcc 8.1 默认 XP 头
+   缺 WSAPoll/POLLRDNORM/POLLWRNORM/WSAPOLLFD）；os.h `_WIN32` 分支加
+   `#include <stdint.h>`（mingw windows.h 不拉 stdint，smoke_sync.c 包含序
+   踩 uint64_t 未声明）。
+5. **smoke_sync cancel-chain 挂死**（gcc 2/10 复现）：`test_rwm_cancel_chain`
+   在 w1 可能还是 never-started READY 时就 `cogo_task_cancel(w1)`——scheduler
+   对 never-started 的取消直接退休释放、body 永不跑 → wg 的 done() 永不到 →
+   `cogo_waitgroup_wait` 挂死。修=加 `s_rwc_w1_started` 标志，先等 w1 进入
+   body 再 cancel。修后 gcc/clang × SMOKE_WORKERS=1/4/8 各 15 连 = 90/90 绿。
+6. **unit_netio_msvc 0xC0000409 零输出**：netio 测试改协程内 fd_wait 之后消失
+   （原 OS 线程直调/WSAPoll 语义错触发的早崩）。
+
+平台差异计数差 1 的两处（arm64 clang integ 229 / unit_timer 378）与 mingw
+unit_sched 536→537 均为取消/唤醒竞态窗口里多记或少记一条 T_CHECK，非失败。

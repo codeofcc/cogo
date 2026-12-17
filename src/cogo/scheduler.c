@@ -395,6 +395,7 @@ static cogo_task *runq_pop(cogo_scheduler *s, int me, int nt)
 {
     cogo_runq *q = &s->qs[me];
     cogo_task *t = runq_try_pop(s, me, nt);
+    int wake_peers = 0;
     if (t) {
         return t;
     }
@@ -432,6 +433,7 @@ static cogo_task *runq_pop(cogo_scheduler *s, int me, int nt)
              * parked with no deadline keeps its worker forever, exactly
              * as the documented libgo caveat says. */
             if (atomic_load_explicit(&s->live, memory_order_acquire) == 0) {
+                wake_peers = 1;
                 break;
             }
         }
@@ -439,6 +441,21 @@ static cogo_task *runq_pop(cogo_scheduler *s, int me, int nt)
     }
     atomic_fetch_sub_explicit(&q->sleepers, 1, memory_order_relaxed);
     cogo_os_mu_unlock(&q->mu);
+
+    if (wake_peers) {
+        /* Stop-drain final wake: this worker observed live==0 after stop,
+         * so no further task can ever appear on this scheduler. A peer
+         * whose stop-broadcast landed while it was still busy (and which
+         * then parked seeing live>0) would sleep forever. Locking each
+         * qs[k].mu closes the check-then-wait window: a peer either saw
+         * live==0 and is leaving, or is inside cv_wait and wakes now. */
+        for (int k = 0; k < nt; k++) {
+            cogo_runq *o = &s->qs[k];
+            cogo_os_mu_lock(&o->mu);
+            cogo_os_cv_bcast(&o->cv);
+            cogo_os_mu_unlock(&o->mu);
+        }
+    }
 
     if (!t && atomic_load_explicit(&s->state, memory_order_acquire)
               == COGO_SCHED_STOPPED) {

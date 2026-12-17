@@ -930,11 +930,18 @@ T_TEST(wb_fd_set_deadline_attach_detach)
     T_CHECK_EQ(cogo_deadline_free(dl), COGO_OK);
 }
 
-/* install_signal_shutdown (cogo.h): off unless called; safe to re-call. */
+/* install_signal_shutdown (cogo.h): off unless called; safe to re-call.
+ * POSIX: SIGINT/SIGTERM watcher, second call is a no-op OK. Windows v0.1:
+ * no POSIX signals, the contract is EUNSUPPORTED (scheduler.c). */
 T_TEST(wb_install_signal_shutdown_idempotent)
 {
+#if defined(_WIN32)
+    T_CHECK_EQ(cogo_install_signal_shutdown(), COGO_EUNSUPPORTED);
+    T_CHECK_EQ(cogo_install_signal_shutdown(), COGO_EUNSUPPORTED);
+#else
     T_CHECK_EQ(cogo_install_signal_shutdown(), COGO_OK);
     T_CHECK_EQ(cogo_install_signal_shutdown(), COGO_OK);
+#endif
 }
 
 /* default_scheduler (cogo.h): always non-NULL, stable, and submissions
@@ -950,6 +957,7 @@ static cogo_result wb_ds_task(void *ctx)
 
 T_TEST(wb_default_scheduler_nonnull_runs)
 {
+    T_REQUIRE(t_ensure_started());
     cogo_scheduler *s = cogo_default_scheduler();
     T_CHECK(s != NULL);
     T_CHECK(s == cogo_default_scheduler()); /* stable pointer */
@@ -962,14 +970,31 @@ T_TEST(wb_default_scheduler_nonnull_runs)
 /* introspection (netio.h): get_hooks fills the struct (EINVAL on NULL);
  * hook_active is 0 for NULL/unknown/uninstalled; reactor_count reflects
  * the running reactor (forced up by an fd_wait first). */
+/* wait for one managed fd from a coroutine (reactor path on both
+ * POSIX epoll and Windows IOCP) */
+static atomic_long wb_intro_r;
+
+static cogo_result wb_intro_wait_task(void *ctx)
+{
+    int fd = (int)(intptr_t)ctx;
+    cogo_result r = cogo_fd_wait_writable(fd, cogo_now_us() + 500 * 1000);
+    atomic_store(&wb_intro_r, (long)r);
+    return COGO_OK;
+}
+
 T_TEST(wb_netio_introspection)
 {
     T_REQUIRE(t_ensure_started());
-    /* force the reactor up so the count reflects the running state */
+    /* force the reactor up so the count reflects the running state: a
+     * coroutine fd_wait is what arms it on both backends */
     int sv[2];
     T_REQUIRE(t_managed_pair(sv));
-    T_CHECK_EQ(cogo_fd_wait_writable(sv[0], cogo_now_us() + 500 * 1000),
-               COGO_OK);
+    atomic_store(&wb_intro_r, -1);
+    T_REQUIRE(cogo_go(wb_intro_wait_task, (void *)(intptr_t)sv[0]) != (cogo_id)0);
+    int iw = 0;
+    while (atomic_load(&wb_intro_r) == -1 && iw++ < 5000) cogo_sleep_us(1000);
+    T_CHECK_EQ((cogo_result)atomic_load(&wb_intro_r), COGO_OK);
+    T_REQUIRE(t_wait_idle());
     T_CHECK_EQ(cogo_netio_reactor_count(), 1);
 
     T_CHECK_EQ(cogo_netio_install(COGO_HOOK_NONE), COGO_OK);
@@ -991,24 +1016,42 @@ T_TEST(wb_netio_introspection)
 }
 
 /* ---- 全面白盒：netio reactor 清理 / EOF / hook 生命周期（W-34） ------ */
-static int wbn_pair[2];
 
 /* fd_wait timing out on a reactor-parked fd must clean the slot and
- * disarm (the !fired && !canceled branch), and the fd stays usable */
+ * disarm (the !fired && !canceled branch), and the fd stays usable.
+ * The wait runs inside a coroutine so the reactor path is really taken
+ * (POSIX epoll / Windows IOCP); the second wait proves the slot is free. */
+static atomic_long wb_rt_r;
+
+static cogo_result wb_rt_timeout_task(void *ctx)
+{
+    int fd = (int)(intptr_t)ctx;
+    cogo_result r = cogo_fd_wait(fd, COGO_EV_READ,
+                                 cogo_now_us() + 50 * 1000, NULL);
+    atomic_store(&wb_rt_r, (long)r);
+    return COGO_OK;
+}
+
 T_TEST(wb_netio_reactor_timeout_cleans_slot)
 {
     T_REQUIRE(t_ensure_started());
     int sv[2];
     T_REQUIRE(t_managed_pair(sv));
-    T_CHECK_EQ(cogo_fd_wait(sv[0], COGO_EV_READ,
-                            cogo_now_us() + 50 * 1000, NULL),
-               COGO_ETIMEDOUT);            /* parked, deadline fired */
+    atomic_store(&wb_rt_r, -1);
+    T_REQUIRE(cogo_go(wb_rt_timeout_task, (void *)(intptr_t)sv[0]) != (cogo_id)0);
+    int w = 0;
+    while (atomic_load(&wb_rt_r) == -1 && w++ < 5000) cogo_sleep_us(1000);
+    T_CHECK_EQ((cogo_result)atomic_load(&wb_rt_r), COGO_ETIMEDOUT);
+    T_REQUIRE(t_wait_idle());
     /* slot must be clean: the same fd can wait again and succeed */
-    T_REQUIRE(write(sv[1], "x", 1) == 1);
+    T_REQUIRE(cogo_net_write(sv[1], "x", 1) == 1);
     T_CHECK_EQ(cogo_fd_wait(sv[0], COGO_EV_READ,
                             cogo_now_us() + 500 * 1000, NULL),
                COGO_OK);
-    close(sv[0]); close(sv[1]);
+    T_CHECK_EQ(cogo_fd_on_close(sv[0]), COGO_OK);
+    T_CHECK_EQ(cogo_fd_on_close(sv[1]), COGO_OK);
+    x_close(sv[0]);
+    x_close(sv[1]);
 }
 
 /* read_full on a peer-closed socket: 0 bytes read, errno=ECONNRESET */
@@ -1016,21 +1059,24 @@ T_TEST(wb_netio_read_full_eof)
 {
     T_REQUIRE(t_ensure_started());
     int sv[2];
-    T_REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    T_REQUIRE(t_pair(sv) == 0);            /* loopback TCP on Windows */
     T_REQUIRE_EQ(cogo_fd_register(sv[0]), COGO_OK);
-    close(sv[1]);                          /* peer gone */
+    x_close(sv[1]);                        /* peer gone */
     cogo_sleep_us(20 * 1000);
     char buf[8];
     errno = 0;
     T_CHECK_EQ(cogo_net_read_full(sv[0], buf, sizeof(buf)), 0);
     T_CHECK_EQ(errno, ECONNRESET);
     cogo_fd_on_close(sv[0]);
-    close(sv[0]);
+    x_close(sv[0]);
 }
 
-/* STATIC hook lifecycle: install (idempotent), hook_active truth table,
- * socketpair auto-registers, describe truncation, coroutine read takes
- * the managed path while unregistered fds pass straight through */
+#if !defined(_WIN32)
+/* STATIC hook lifecycle (POSIX-only: Windows has no preload; install
+ * returns EUNSUPPORTED there): install (idempotent), hook_active truth
+ * table, socketpair auto-registers, describe truncation, coroutine read
+ * takes the managed path while unregistered fds pass straight through */
+static int wbn_pair[2];
 static char wbn_report[512];
 
 static atomic_int wbn_read_r;
@@ -1090,6 +1136,7 @@ T_TEST(wb_netio_hook_static_lifecycle)
     T_CHECK_EQ(cogo_netio_uninstall(), COGO_OK); /* idempotent */
     T_CHECK_EQ(cogo_netio_hook_active("read"), 0);
 }
+#endif /* !_WIN32 */
 
 T_MAIN_BEGIN
 T_CASE(netio_fd_state_helpers)
@@ -1119,5 +1166,7 @@ T_CASE(netio_install_none_and_describe)
     T_CASE(wb_netio_introspection)
     T_CASE(wb_netio_reactor_timeout_cleans_slot)
     T_CASE(wb_netio_read_full_eof)
+#if !defined(_WIN32)
     T_CASE(wb_netio_hook_static_lifecycle)
+#endif
 T_MAIN_END

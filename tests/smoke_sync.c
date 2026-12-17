@@ -837,11 +837,15 @@ static cogo_rwmutex s_rwc = COGO_RWMUTEX_INIT;
 static atomic_int s_rwc_w2_got;
 static atomic_int s_rwc_parked;
 static atomic_int s_rwc_w1_won;        /* grant won the cancel race     */
+static atomic_int s_rwc_w1_started;    /* w1 entered its body           */
 static cogo_waitgroup s_rwc_wg;
 
 static cogo_result rwc_writer(void *ctx)
 {
     int idx = (int)(intptr_t)ctx;
+    if (idx == 1) {
+        atomic_store(&s_rwc_w1_started, 1);
+    }
     cogo_result r = cogo_rwmutex_wlock(&s_rwc);
     if (idx == 1) {
         /* first queued writer gets canceled while parked. If the grant
@@ -871,6 +875,7 @@ static void test_rwm_cancel_chain(void)
 {
     atomic_store(&s_rwc_w2_got, 0);
     atomic_store(&s_rwc_w1_won, 0);
+    atomic_store(&s_rwc_w1_started, 0);
     cogo_waitgroup_init(&s_rwc_wg);
 
     CHECK(cogo_rwmutex_rlock(&s_rwc) == COGO_OK, "hold read side");
@@ -879,6 +884,15 @@ static void test_rwm_cancel_chain(void)
     cogo_id w1 = cogo_go(rwc_writer, (void *)(intptr_t)1);
     cogo_id w2 = cogo_go(rwc_writer, (void *)(intptr_t)2);
     CHECK(w1 && w2, "writers submitted");
+    /* w1 MUST have started its body before we cancel it: cancel of a
+     * never-started READY task retires it without running the body
+     * (scheduler.c "queued, never started" hunt), so the wg_done() in
+     * rwc_writer would never land and cogo_waitgroup_wait below would
+     * hang forever (2/10 runs hung on gcc before this wait was added). */
+    for (int i = 0; i < 100000 && !atomic_load(&s_rwc_w1_started); i++) {
+        cogo_yield();
+    }
+    CHECK(atomic_load(&s_rwc_w1_started) == 1, "writer 1 started before cancel");
     for (int i = 0; i < 10000; i++) {      /* until wq is non-empty        */
         if (cogo_rwmutex_try_rlock(&s_rwc) == COGO_EBUSY) {
             break;

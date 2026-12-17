@@ -173,13 +173,19 @@ T_TEST(timer_heap_random_order_fires_sorted)
     unsigned seed = 4242;
     cogo_timer_id ids[40];
     int i;
+    /* One fixed base for every deadline: with relative arming the deadline
+     * was (arm time + delay), and a >1 ms scheduling hiccup between two
+     * arms inverted the deadline order vs the delay order (flaked on the
+     * loaded Windows box). Absolute deadlines make heap order == delay
+     * order by construction. */
+    cogo_us base = cogo_now_us() + 5000;
     for (i = 0; i < 40; i++) {
         seed = seed * 1103515245u + 12345u;
         g_slot_delay[i] = 10 + (cogo_us)((seed >> 16) % 140); /* 10..149 ms */
         atomic_store(&g_slot_fired[i], 0);
         atomic_store(&g_slot_fire_ord[i], 0);
-        ids[i] = cogo_timer_after_ms(ts, g_slot_delay[i], t_slot_cb,
-                                     (void *)(intptr_t)i);
+        ids[i] = cogo_timer_at(ts, base + g_slot_delay[i] * 1000, t_slot_cb,
+                               (void *)(intptr_t)i);
         T_REQUIRE(ids[i].id != 0);
     }
     int waited = 0;
@@ -534,21 +540,39 @@ static cogo_result wbt_fire(void *ctx)
     return COGO_OK;
 }
 
-/* saturating arithmetic: after(UINT64_MAX) clamps at_us to UINT64_MAX
- * and still schedules (never overflows to a past time) */
+/* saturating arithmetic: after(COGO_US_MAX) clamps at_us to COGO_US_MAX
+ * and still schedules (never overflows to a past time); a negative delay is
+ * a past deadline and fires on the next pass */
 T_TEST(wb_timer_after_saturating_max)
 {
     T_REQUIRE(t_ensure_started());
     cogo_timer_set *ts = cogo_default_timer();
     T_REQUIRE(ts != NULL);
+    /* cogo_us is int64_t: saturation must clamp to COGO_US_MAX (INT64_MAX),
+     * not (cogo_us)UINT64_MAX = -1 = COGO_NO_DEADLINE. The old -1 landed in
+     * the heap as an always-due entry (fired on the first dispatch pass;
+     * caught by the mingw matrix run). now + COGO_US_MAX overflows int64,
+     * so this arm must take the saturating branch. */
     atomic_store(&wbt_fired, 0);
-    cogo_timer_id id = cogo_timer_after(ts, UINT64_MAX, wbt_fire, NULL);
+    cogo_timer_id id = cogo_timer_after(ts, COGO_US_MAX, wbt_fire, NULL);
     T_CHECK(id.id != 0);            /* scheduled, saturating arm */
     T_CHECK(cogo_timer_pending(ts) >= 1);
     T_CHECK_EQ(cogo_timer_cancel(ts, id), 1); /* cancel, never fires */
     T_CHECK_EQ(cogo_timer_cancel(ts, id), 0); /* double cancel: stale */
     cogo_sleep_us(10 * 1000);
     T_CHECK_EQ(atomic_load(&wbt_fired), 0);
+
+    /* A negative delay is a deadline in the past (at = now + delay) and
+     * fires on the next dispatch pass. UINT64_MAX cast into the signed
+     * cogo_us parameter is -1, so the old UINT64_MAX probe was really
+     * exercising this path, not saturation. */
+    atomic_store(&wbt_fired, 0);
+    cogo_timer_id past = cogo_timer_after(ts, (cogo_us)-1, wbt_fire, NULL);
+    T_CHECK(past.id != 0);
+    for (int i = 0; i < 2000 && atomic_load(&wbt_fired) == 0; i++) {
+        cogo_sleep_us(1000);
+    }
+    T_CHECK_EQ(atomic_load(&wbt_fired), 1);
 }
 
 /* reschedule refuses: unknown id, and an already-canceled entry */

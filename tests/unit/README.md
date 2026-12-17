@@ -17,7 +17,12 @@ bash scripts/test_unit.sh --tsan
 bash scripts/test_unit.sh --filter rendezvous
 
 # x64 盒 MSVC（改动涉及平台分叉后跑；单套件单命令，防批量超时）
-# 见 scripts/msvc_x64.bat unit_<t>；盒路径 C:\Users\yanfa\cogo
+# 见 scripts/msvc_x64.bat unit_<t>；盒路径 C:\Users\<user>\cogo
+
+# x64 盒全矩阵（15 目标 = 白盒 6 + integ_core + stress_writable + 7 smoke）
+#   msvc  -> scripts\msvc_x64.bat         mingw -> scripts\mingw_x64.bat (C:\mingw64 gcc 8.1)
+#   zig   -> 本机 zig cc 交叉产物 *_zig.exe 预先推到盒上（-Compiler zig 只跑不编）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run_matrix_win.ps1 -Compiler msvc
 ```
 
 判定标准（2026-12-16 白盒 W 系落地后实测，clang 本地）：`cases=95 failed=0`，
@@ -233,6 +238,9 @@ ASAN_OPTIONS=detect_leaks=0 /tmp/u_<t>
 
 x64 盒（MSVC）：`scripts/msvc_x64.bat unit_<t>` —— 白盒 netio 套件自动走
 `netio_win.c + ws2_32.lib`；unit TU 单行 `if exist` 分支（LF bat 禁括号 if 块）。
+x64 盒（MinGW-w64）：`scripts\mingw_x64.bat unit_<t>`（gcc 8.1，自带 `-D_WIN32_WINNT=0x0601`
+开 WSAPoll 声明；unit_sync/unit_boundary 也带 netio_win.c + ws2_32）；
+盒上全矩阵：`scripts\run_matrix_win.ps1 -Compiler msvc|mingw|zig`，结果落 `matrix_<c>.txt`。
 
 ## m14d（2026-12-10）：deadline 实装 + testlib 补洞 + 潜伏败清理
 

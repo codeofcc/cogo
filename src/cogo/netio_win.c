@@ -1010,16 +1010,55 @@ COGO_EXPORT int cogo_net_connect(int fd, const struct sockaddr *addr,
     return 0;
 }
 
+/* cogo_net_poll public contract: fds[].events and revents use the cogo
+ * EV_* bits (= Linux poll numbers). Winsock WSAPoll uses its own numbers
+ * (0x0001 is POLLERR there), so translate in place around every call and
+ * restore the COGO_EV_* events afterwards. */
+static int win_poll_cogo(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
+    if (nfds == 0) {
+        /* poll(NULL, 0, t) is legal POSIX (sleep t ms, return 0); WSAPoll
+         * rejects it with WSAEINVAL */
+        if (timeout_ms > 0) {
+            Sleep((DWORD)timeout_ms);
+        }
+        return 0;
+    }
+    for (nfds_t i = 0; i < nfds; i++) {
+        if ((intptr_t)fds[i].fd < 0) {
+            fds[i].revents = 0;
+            continue;
+        }
+        fds[i].events = ev_to_poll(fds[i].events);
+        fds[i].revents = 0;
+    }
+    int r = raw_poll(fds, nfds, timeout_ms);
+    for (nfds_t i = 0; i < nfds; i++) {
+        if ((intptr_t)fds[i].fd < 0) {
+            continue;
+        }
+        int orig = 0;
+        if (fds[i].events & POLLRDNORM) {
+            orig |= COGO_EV_READ;
+        }
+        if (fds[i].events & POLLWRNORM) {
+            orig |= COGO_EV_WRITE;
+        }
+        fds[i].events = (short)orig;
+        fds[i].revents = (short)ev_from_poll(fds[i].revents);
+    }
+    return r;
+}
+
 COGO_EXPORT int cogo_net_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
     if (!cogo_in_coroutine()) {
-        return raw_poll(fds, nfds, timeout_ms);
+        return win_poll_cogo(fds, nfds, timeout_ms);
     }
     /* same first-ready loop as netio.c, WSAPoll fast path */
     cogo_us now = cogo_now_us();
     cogo_us dl = (timeout_ms < 0) ? COGO_NO_DEADLINE : now +
                     (cogo_us)timeout_ms * 1000;
     for (;;) {
-        int r = raw_poll(fds, nfds, 0);
+        int r = win_poll_cogo(fds, nfds, 0);
         if (r != 0) {
             return r;
         }
@@ -1044,7 +1083,7 @@ COGO_EXPORT int cogo_net_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
         if (wr == COGO_ETIMEDOUT) {
             return 0;
         }
-        r = raw_poll(fds, nfds, 0);
+        r = win_poll_cogo(fds, nfds, 0);
         return r;
     }
 }

@@ -32,6 +32,9 @@
 #define WINVER 0x0601
 #endif
 
+#include <stdint.h> /* uint64_t for cogo_os_sleep_us below (MinGW's windows.h
+                      * does not pull stdint in, so smoke_sync.c's include
+                      * order tripped on it) */
 #include <windows.h>
 #include <time.h> /* struct timespec (UCRT provides it) */
 

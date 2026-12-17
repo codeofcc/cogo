@@ -23,9 +23,15 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#define b_pipe(p) _pipe((p), 256, _O_BINARY)
+#define b_close(fd) _close(fd)
 #else
 #include <sys/wait.h>
 #include <unistd.h>
+#define b_pipe(p) pipe(p)
+#define b_close(fd) close(fd)
 #endif
 
 /* ---- raw-fault harness (POSIX) ----------------------------------------- */
@@ -461,10 +467,10 @@ T_TEST(b_null_guards)
                COGO_EINVAL);
     {
         int p[2];
-        T_REQUIRE(pipe(p) == 0);
+        T_REQUIRE(b_pipe(p) == 0);
         T_CHECK_EQ(cogo_fd_wait(p[0], 0, COGO_NO_DEADLINE, NULL),
                    COGO_EINVAL);                 /* events == 0 */
-        close(p[0]); close(p[1]);
+        b_close(p[0]); b_close(p[1]);
     }
     T_CHECK_EQ(cogo_netio_describe(NULL, sizeof(report)), COGO_EINVAL);
     T_CHECK_EQ(cogo_netio_describe(report, 0), COGO_EINVAL);

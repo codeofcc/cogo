@@ -702,8 +702,8 @@ static void test_close_clears(void) {
     int sv2[2] = {-1, -1};
     CHECK(t_socketpair(sv2) == 0, "socketpair2");
     if (sv2[0] == sv[0]) { /* kernel reused the number */
-        CHECK(cogo_fd_get_recv_timeout(sv2[0]) == COGO_NO_DEADLINE,
-              "fd reuse does not inherit timeout");
+        CHECK(cogo_fd_get_recv_timeout(sv2[0]) == 0,
+              "fd reuse does not inherit timeout (fresh ctx: 0 round-trips)");
     }
     close_pair(sv2);
     x_close(sv[1]);

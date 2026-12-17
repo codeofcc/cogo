@@ -388,7 +388,7 @@ COGO_EXPORT cogo_timer_id cogo_timer_after(cogo_timer_set *ts, cogo_us delay_us,
         return (cogo_timer_id){0, 0};
     }
     cogo_us now = cogo_now_us();
-    cogo_us at = ((uint64_t)delay_us > UINT64_MAX - (uint64_t)now) ? (cogo_us)UINT64_MAX : now + delay_us;
+    cogo_us at = cogo_deadline_add_us(now, delay_us);
     return timer_add(ts, at, TENTRY_PUBLIC, fn, ctx, (cogo_suspend_token){0, 0});
 }
 
@@ -537,7 +537,7 @@ cogo_result cogo_suspend_for(cogo_us duration_us, cogo_suspend_token *out)
         return cogo_yield();
     }
     cogo_us now = cogo_now_us();
-    cogo_us at = ((uint64_t)duration_us > UINT64_MAX - (uint64_t)now) ? (cogo_us)UINT64_MAX : now + duration_us;
+    cogo_us at = cogo_deadline_add_us(now, duration_us);
     return cogo_suspend_until(at, out);
 }
 
@@ -547,7 +547,7 @@ cogo_result cogo_suspend_for(cogo_us duration_us, cogo_suspend_token *out)
 static cogo_result sleep_plain(cogo_us us)
 {
     cogo_us now = cogo_now_us();
-    cogo_us target = ((uint64_t)us > UINT64_MAX - (uint64_t)now) ? (cogo_us)UINT64_MAX : now + us;
+    cogo_us target = cogo_deadline_add_us(now, us);
     for (;;) {
         cogo_us rest = target - cogo_now_us();
         if ((int64_t)rest <= 0) {
@@ -725,7 +725,7 @@ COGO_EXPORT cogo_result cogo_pacer_set_interval(cogo_pacer *p, cogo_us interval_
     if (p->interval_us == 0) {
         p->next_due = COGO_NO_DEADLINE;
     } else if (p->next_due == COGO_NO_DEADLINE) {
-        p->next_due = cogo_now_us() + p->interval_us;
+        p->next_due = cogo_deadline_add_us(cogo_now_us(), p->interval_us);
     }
     return COGO_OK;
 }
@@ -740,10 +740,8 @@ COGO_EXPORT cogo_us cogo_pacer_due_us(cogo_pacer *p)
 static cogo_us pacer_commit(cogo_pacer *p, cogo_us now, cogo_us due)
 {
     cogo_us behind = (now > due) ? now - due : 0;
-    p->next_due = behind ? now + p->interval_us
-                         : ((uint64_t)due > UINT64_MAX - (uint64_t)p->interval_us
-                                ? (cogo_us)UINT64_MAX
-                                : due + p->interval_us);
+    p->next_due = behind ? cogo_deadline_add_us(now, p->interval_us)
+                         : cogo_deadline_add_us(due, p->interval_us);
     return behind;
 }
 

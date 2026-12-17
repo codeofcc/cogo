@@ -49,6 +49,12 @@ if "%TEST%"=="integ_core" set NETIO_LIB=ws2_32.lib
 if "%TEST%"=="stress_writable" set NETIO_SRC=src\cogo\netio_win.c
 if "%TEST%"=="stress_writable" set NETIO_OBJ=netio_win.obj
 if "%TEST%"=="stress_writable" set NETIO_LIB=ws2_32.lib
+if "%TEST%"=="unit_sync" set NETIO_SRC=src\cogo\netio_win.c
+if "%TEST%"=="unit_sync" set NETIO_OBJ=netio_win.obj
+if "%TEST%"=="unit_sync" set NETIO_LIB=ws2_32.lib
+if "%TEST%"=="unit_boundary" set NETIO_SRC=src\cogo\netio_win.c
+if "%TEST%"=="unit_boundary" set NETIO_OBJ=netio_win.obj
+if "%TEST%"=="unit_boundary" set NETIO_LIB=ws2_32.lib
 
 cl /nologo /std:c11 /experimental:c11atomics /O2 /W3 ^
    /D_WIN32_WINNT=0x0601 /D_CRT_SECURE_NO_WARNINGS %EXTRA_INC% ^

@@ -50,6 +50,37 @@
 
 #define COGO_MAX_THREADS 256
 
+/* Saturating absolute deadline for the *_for entry points (now + delta).
+ * cogo_us is int64_t: clamping to (cogo_us)UINT64_MAX yields -1, which IS
+ * COGO_NO_DEADLINE ("forever") - a saturated timer_after landed at -1 in
+ * the heap (always "due" -> fired on the next dispatch pass) and a
+ * saturated suspend_for slept forever. Clamp to COGO_US_MAX instead, and
+ * detect the overflow in the signed domain (now + delta overflows int64 =
+ * UB). delta <= 0 is a past deadline and is returned as now + delta
+ * (Callers hand COGO_NO_DEADLINE to the _for wrappers explicitly; every
+ * now >= 0, so no underflow). */
+static inline cogo_us cogo_deadline_add_us(cogo_us now, cogo_us delta_us)
+{
+    if (delta_us > 0 && delta_us > COGO_US_MAX - now) {
+        return COGO_US_MAX;
+    }
+    return now + delta_us;
+}
+
+/* Millisecond variant: compare before scaling so a huge delta_ms cannot
+ * overflow delta_ms * 1000. Negative deltas are rejected by the callers;
+ * clamp them to "now" instead of multiplying into overflow. */
+static inline cogo_us cogo_deadline_add_ms(cogo_us now, cogo_ms delta_ms)
+{
+    if (delta_ms > 0 && delta_ms > (COGO_US_MAX - now) / 1000) {
+        return COGO_US_MAX;
+    }
+    if (delta_ms <= 0) {
+        return now;
+    }
+    return now + delta_ms * 1000;
+}
+
 /* timer.c: arm a TENTRY_WAKE for the current coroutine on the default
  * timer (shared by suspend_until and the chan deadline parks). Returns
  * {0,0} on failure; pair with cogo_timer_cancel and classify. */

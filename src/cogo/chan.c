@@ -594,9 +594,7 @@ COGO_EXPORT cogo_result cogo_chan_push_for(cogo_chan *ch, const void *elem,
                                            cogo_us duration_us)
 {
     cogo_us now = cogo_now_us();
-    cogo_us at = ((uint64_t)duration_us > UINT64_MAX - (uint64_t)now)
-                     ? (cogo_us)UINT64_MAX
-                     : now + duration_us;
+    cogo_us at = cogo_deadline_add_us(now, duration_us);
     return cogo_chan_push_until(ch, elem, at);
 }
 
@@ -840,9 +838,7 @@ COGO_EXPORT cogo_result cogo_chan_pop_for(cogo_chan *ch, void *out,
                                           cogo_us duration_us)
 {
     cogo_us now = cogo_now_us();
-    cogo_us at = ((uint64_t)duration_us > UINT64_MAX - (uint64_t)now)
-                     ? (cogo_us)UINT64_MAX
-                     : now + duration_us;
+    cogo_us at = cogo_deadline_add_us(now, duration_us);
     return cogo_chan_pop_until(ch, out, at);
 }
 
