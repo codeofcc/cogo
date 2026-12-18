@@ -72,7 +72,7 @@ COGO_EXPORT cogo_spsc *cogo_spsc_create(size_t capacity, size_t elem_size)
         }
         cap <<= 1;
     }
-    if (cap > SIZE_MAX / elem_size) {
+    if (cap > (SIZE_MAX - sizeof(cogo_spsc)) / elem_size) {
         return NULL;
     }
     cogo_spsc *q = malloc(sizeof(*q) + cap * elem_size);
@@ -93,9 +93,11 @@ COGO_EXPORT cogo_result cogo_spsc_destroy(cogo_spsc *q)
     if (!q) {
         return COGO_EINVAL;
     }
-    /* Same refusal rule as cogo_chan_destroy: a waiter could be parked
-     * right now; refuse rather than let a coroutine wait on memory that
-     * stops existing. */
+    /* Caller contract (sync.h): destroy is not synchronized with an active
+     * consumer; the caller must ensure no cogo_spsc_read is in flight
+     * (including one notified but not yet resumed).  Checking waiter is a
+     * cheap diagnostic for an obviously parked reader, not a lifetime
+     * barrier. */
     if (atomic_load(&q->waiter) != 0) {
         return COGO_EBADSTATE;
     }
@@ -137,6 +139,9 @@ COGO_EXPORT cogo_result cogo_spsc_read(cogo_spsc *q, void *out)
         if (cogo_spsc_try_read(q, out)) {
             return COGO_OK;
         }
+        if (cogo_task_canceled()) {
+            return COGO_ECANCELED;
+        }
 
         /* Ring empty. Register a waiter (publish-before-suspend), then
          * re-check: a notify that fired before the registration must not
@@ -174,6 +179,9 @@ COGO_EXPORT cogo_result cogo_spsc_read(cogo_spsc *q, void *out)
         uintptr_t cur = (uintptr_t)heap;
         if (atomic_compare_exchange_strong(&q->waiter, &cur, 0)) {
             free(heap);
+        }
+        if (cogo_task_canceled()) {
+            return COGO_ECANCELED;
         }
         /* Loop: the ring may still be empty if the wake raced a consumer
          * that got there first (not in SPSC, but tolerate and retry). */

@@ -400,7 +400,7 @@ COGO_EXPORT cogo_result cogo_fd_unregister(int fd) {
         return COGO_EINVAL;
     }
     pthread_mutex_lock(&s_fdmu);
-    s_fd[fd].registered = 0;
+    memset(&s_fd[fd], 0, sizeof(s_fd[fd]));
     pthread_mutex_unlock(&s_fdmu);
     return COGO_OK;
 }
@@ -712,26 +712,18 @@ COGO_EXPORT cogo_result cogo_fd_wait(int fd, int events, cogo_us deadline_us,
 COGO_EXPORT cogo_result cogo_fd_wait_for(int fd, int events, cogo_us dur_us,
                                          int *events_out) {
     cogo_us dl = (dur_us == COGO_NO_DEADLINE) ? COGO_NO_DEADLINE
-                                              : cogo_now_us() + dur_us;
+                                              : cogo_deadline_add_us(cogo_now_us(), dur_us);
     return cogo_fd_wait(fd, events, dl, events_out);
 }
 
 
 
 COGO_EXPORT cogo_result cogo_fd_wait_readable(int fd, cogo_us deadline_us) {
-    int ev = 0;
-    cogo_result r = cogo_fd_wait(fd, COGO_EV_READ | COGO_EV_ERROR |
-                                          COGO_EV_HUP,
-                                 deadline_us, &ev);
-    if (r == COGO_OK && (ev & COGO_EV_ERROR) && !(ev & COGO_EV_READ)) {
-        /* Only an error condition is ready: report it via SO_ERROR so the
-         * caller's next syscall fails with the real reason. */
-        int soerr = 0;
-        socklen_t sl = sizeof(soerr);
-        (void)syscall(__NR_getsockopt, fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
-        (void)soerr; /* visible via the caller's next syscall errno */
-    }
-    return r;
+    /* Do NOT read SO_ERROR here: getsockopt(SO_ERROR) clears the pending
+     * socket error, so the next syscall would lose the real reason.  The
+     * header promises ERROR/HUP are left for the syscall to report. */
+    return cogo_fd_wait(fd, COGO_EV_READ | COGO_EV_ERROR | COGO_EV_HUP,
+                        deadline_us, NULL);
 }
 
 COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us) {
@@ -747,13 +739,17 @@ COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us) {
  * ABSOLUTE deadline for fd_wait (table stores a duration). */
 static cogo_us wait_deadline_for_fd(int fd, int send, cogo_us per_call) {
     if (per_call != COGO_NO_DEADLINE) {
-        return cogo_now_us() + per_call;
+        return cogo_deadline_add_us(cogo_now_us(), per_call);
+    }
+    if (!fd_ok(fd)) {
+        return COGO_NO_DEADLINE;   /* fd_wait reports COGO_EINVAL */
     }
     pthread_mutex_lock(&s_fdmu);
     cogo_us to = fd_timeout_get(&s_fd[fd], send);
     pthread_mutex_unlock(&s_fdmu);
     /* table stores a DURATION; fd_wait takes an ABSOLUTE deadline */
-    return (to == COGO_NO_DEADLINE) ? COGO_NO_DEADLINE : cogo_now_us() + to;
+    return (to == COGO_NO_DEADLINE) ? COGO_NO_DEADLINE
+                                    : cogo_deadline_add_us(cogo_now_us(), to);
 }
 
 /* The one loop behind net_read/write/recv/send/sendto/recvfrom: run the
@@ -764,11 +760,16 @@ static ssize_t rw_generic(int fd, void *buf, size_t n, int flags,
                           struct sockaddr *addr, socklen_t *alen, int send,
                           int datagram) {
     (void)datagram;
+    if (!fd_ok(fd)) {
+        errno = EINVAL;
+        return -1;
+    }
     int is_recv = !send;
     for (;;) {
-        ssize_t r = is_recv ? (flags ? orig_recvfrom(fd, buf, n, flags, addr,
-                                                     alen)
-                                     : orig_read(fd, buf, n))
+        ssize_t r = is_recv ? ((flags || addr || alen)
+                                   ? orig_recvfrom(fd, buf, n, flags, addr,
+                                                   alen)
+                                   : orig_read(fd, buf, n))
                             : (flags || addr ? orig_sendto(fd, buf, n, flags,
                                                            addr,
                                                            alen ? *alen : 0)
@@ -875,16 +876,28 @@ static ssize_t msg_generic(int fd, struct msghdr *msg, int flags, int send) {
 }
 
 COGO_EXPORT ssize_t cogo_net_recvmsg(int fd, struct msghdr *msg, int flags) {
+    if (!fd_ok(fd)) {
+        errno = EINVAL;
+        return -1;
+    }
     return msg_generic(fd, msg, flags, 0);
 }
 COGO_EXPORT ssize_t cogo_net_sendmsg(int fd, const struct msghdr *msg,
                                      int flags) {
+    if (!fd_ok(fd)) {
+        errno = EINVAL;
+        return -1;
+    }
     /* sendmsg takes the msghdr by value; the kernel does not write it. */
     return msg_generic(fd, (struct msghdr *)(uintptr_t)msg, flags, 1);
 }
 
 COGO_EXPORT int cogo_net_accept(int fd, struct sockaddr *addr,
                                 socklen_t *len) {
+    if (!fd_ok(fd)) {
+        errno = EINVAL;
+        return -1;
+    }
     for (;;) {
         int cfd = orig_accept(fd, addr, len);
         if (cfd >= 0) {
@@ -917,6 +930,10 @@ COGO_EXPORT int cogo_net_accept(int fd, struct sockaddr *addr,
 
 COGO_EXPORT int cogo_net_connect(int fd, const struct sockaddr *addr,
                                  socklen_t len) {
+    if (!fd_ok(fd)) {
+        errno = EINVAL;
+        return -1;
+    }
     /* require non-blocking fd for the connect itself */
     int nb = cogo_fd_is_nonblocking(fd);
     if (!nb && cogo_fd_set_nonblocking(fd, 1) != COGO_OK) {
@@ -959,9 +976,32 @@ COGO_EXPORT int cogo_net_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
      * Full N-fd reactor support lands with the multi-wait milestone;
      * callers needing N-fd waits today use cogo_net_epoll_wait or the
      * explicit per-fd waits. */
+    int any = 0;
+    for (nfds_t i = 0; i < nfds; i++) {
+        if (fds[i].fd >= 0 && fds[i].events != 0) {
+            any = 1;
+            break;
+        }
+    }
+    if (!any) {
+        /* POSIX poll sleeps for the timeout even with no positive fd. */
+        if (timeout_ms == 0) {
+            return 0;
+        }
+        if (timeout_ms < 0) {
+            cogo_suspend_for(COGO_NO_DEADLINE, NULL);
+            return 0;
+        }
+        cogo_result sr = cogo_sleep_ms(timeout_ms);
+        if (sr == COGO_ECANCELED) {
+            errno = EINTR;
+            return -1;
+        }
+        return 0;
+    }
     cogo_us now = cogo_now_us();
-    cogo_us dl = (timeout_ms < 0) ? COGO_NO_DEADLINE : now +
-                    (cogo_us)timeout_ms * 1000;
+    cogo_us dl = (timeout_ms < 0) ? COGO_NO_DEADLINE
+                                  : cogo_deadline_add_ms(now, timeout_ms);
     for (;;) {
         /* fast path: anything already ready? */
         int r = orig_poll(fds, nfds, 0);
@@ -1012,7 +1052,7 @@ COGO_EXPORT int cogo_net_epoll_wait(int epfd, struct epoll_event *events,
     /* Park this coroutine on the epfd itself (epoll-in-epoll is legal).
      * Arm it for READ, wait, then let the caller drain the real events. */
     cogo_us dl = (timeout_ms < 0) ? COGO_NO_DEADLINE
-                                  : cogo_now_us() + (cogo_us)timeout_ms * 1000;
+                                  : cogo_deadline_add_ms(cogo_now_us(), timeout_ms);
     cogo_result wr =
         cogo_fd_wait(epfd, COGO_EV_READ | COGO_EV_ERROR, dl, NULL);
     if (wr == COGO_ETIMEDOUT) {
@@ -1372,19 +1412,42 @@ COGO_EXPORT int dup(int fd) {
     int nfd = orig_dup(fd);
     if (nfd >= 0 && atomic_load(&s_installed) && fd_ok(nfd)) {
         cogo_fd_register(nfd);
+        cogo_fd_set_nonblocking(nfd, 1);
     }
     return nfd;
 }
 COGO_EXPORT int dup2(int oldfd, int newfd) {
     int r = orig_dup2(oldfd, newfd);
-    if (r == 0 && atomic_load(&s_installed) && fd_ok(newfd)) {
+    if (r >= 0 && atomic_load(&s_installed) && fd_ok(newfd)) {
         cogo_fd_register(newfd);
+        cogo_fd_set_nonblocking(newfd, 1);
     }
     return r;
 }
 COGO_EXPORT int fcntl(int fd, int cmd, ...) {
     /* fcntl stays raw; O_NONBLOCK toggles are the caller's business and
-     * cogo_fd_is_nonblocking reads the real state when it needs it. */
+     * cogo_fd_is_nonblocking reads the real state when it needs it.
+     * Commands with no third argument must not pop a va_arg (UB). */
+    switch (cmd) {
+    case F_GETFD:
+    case F_GETFL:
+    case F_GETOWN:
+#ifdef F_GETSIG
+    case F_GETSIG:
+#endif
+#ifdef F_GETLEASE
+    case F_GETLEASE:
+#endif
+#ifdef F_GETPIPE_SZ
+    case F_GETPIPE_SZ:
+#endif
+#ifdef F_GET_SEALS
+    case F_GET_SEALS:
+#endif
+        return orig_fcntl(fd, cmd, 0);
+    default:
+        break;
+    }
     va_list ap;
     va_start(ap, cmd);
     long arg = va_arg(ap, long);
@@ -1405,11 +1468,30 @@ COGO_EXPORT int usleep(unsigned int us) {
 }
 COGO_EXPORT int nanosleep(const struct timespec *req, struct timespec *rem) {
     if (atomic_load(&s_installed) && cogo_in_coroutine()) {
-        cogo_us total = (cogo_us)req->tv_sec * 1000000u +
-                        (cogo_us)(req->tv_nsec / 1000u);
+        if (!req || req->tv_sec < 0 || req->tv_nsec < 0 ||
+            req->tv_nsec >= 1000000000L) {
+            errno = EINVAL;
+            return -1;
+        }
+        cogo_us sec = (cogo_us)req->tv_sec;
+        cogo_us nsec_us = (cogo_us)req->tv_nsec / 1000u;
+        cogo_us total;
+        if (sec > (COGO_NO_DEADLINE - 1 - nsec_us) / 1000000) {
+            total = COGO_NO_DEADLINE - 1; /* saturate, do not overflow */
+        } else {
+            total = sec * 1000000u + nsec_us;
+        }
+        cogo_us start = cogo_now_us();
         cogo_result r = cogo_sleep_us(total);
-        if (r != COGO_OK && rem) {
-            memset(rem, 0, sizeof(*rem)); /* slept in full */
+        if (r != COGO_OK) {
+            if (rem) {
+                cogo_us elapsed = cogo_now_us() - start;
+                cogo_us left = (total > elapsed) ? total - elapsed : 0;
+                rem->tv_sec = (time_t)(left / 1000000);
+                rem->tv_nsec = (long)((left % 1000000) * 1000);
+            }
+            errno = EINTR;
+            return -1;
         }
         return 0;
     }
@@ -1429,6 +1511,26 @@ COGO_EXPORT int ioctl(int fd, int req, ...) {
 #else
 COGO_EXPORT int ioctl(int fd, unsigned long req, ...) {
 #endif
+    switch (req) {
+#ifdef FIOCLEX
+    case FIOCLEX:
+#endif
+#ifdef FIONCLEX
+    case FIONCLEX:
+#endif
+#ifdef TIOCEXCL
+    case TIOCEXCL:
+#endif
+#ifdef TIOCNXCL
+    case TIOCNXCL:
+#endif
+#ifdef TIOCNOTTY
+    case TIOCNOTTY:
+#endif
+        return (int)syscall(__NR_ioctl, fd, req, 0);
+    default:
+        break;
+    }
     va_list ap;
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
@@ -1437,8 +1539,9 @@ COGO_EXPORT int ioctl(int fd, unsigned long req, ...) {
 }
 COGO_EXPORT int dup3(int oldfd, int newfd, int flags) {
     int r = (int)syscall(__NR_dup3, oldfd, newfd, flags);
-    if (r == 0 && atomic_load(&s_installed) && fd_ok(newfd)) {
+    if (r >= 0 && atomic_load(&s_installed) && fd_ok(newfd)) {
         cogo_fd_register(newfd);
+        cogo_fd_set_nonblocking(newfd, 1);
     }
     return r;
 }
@@ -1448,6 +1551,7 @@ COGO_EXPORT int pipe2(int fds[2], int flags) {
         for (int i = 0; i < 2; i++) {
             if (fd_ok(fds[i])) {
                 cogo_fd_register(fds[i]);
+                cogo_fd_set_nonblocking(fds[i], 1);
             }
         }
     }

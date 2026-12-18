@@ -141,6 +141,8 @@ struct cogo_task {
     int            state;         /* cogo_task_state, g_lock held         */
     int            requeue_hint;  /* yield: park handler requeues us      */
     int            wake_flag;     /* wakeup landed during SUSPENDING      */
+    int            suspended;     /* cogo_suspend() ran: bump epoch on    */
+                                  /* re-dispatch (one-shot token)         */
     int            started;       /* jumped into at least once (g_lock)   */
 
     /* pending wakeup handover (cogo_wakeup's `then`), g_lock held */
@@ -180,7 +182,7 @@ struct cogo_scheduler {
                                  /* from start; freed in stop/rollback  */
     int           nthreads;
     int           max_threads;    /* growth beyond nthreads: v0.2         */
-    int           rr;             /* foreign-push round-robin, g_lock     */
+    unsigned int  rr;             /* foreign-push round-robin, g_lock     */
     _Atomic int   state;          /* cogo_sched_state; workers read it    */
                                 /* without g_lock (park/break check)      */
     _Atomic uint64_t live;        /* live coroutine count, g_lock held    */

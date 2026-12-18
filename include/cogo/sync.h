@@ -81,10 +81,9 @@ COGO_EXPORT cogo_result cogo_waitgroup_destroy(cogo_waitgroup *wg);
  * must be able to take the same lock a coroutine holds. */
 COGO_EXPORT cogo_result cogo_mutex_lock(cogo_mutex *m);
 
-/* [ANY] 1 = acquired now, 0 = held by someone else. Never blocks.
- * NOTE the return is a boolean cast into cogo_result, not an error code:
- * COGO_OK(1) = acquired, 0 = refused. NULL m is a management-plane check
- * here: COGO_EINVAL (this is a low-frequency entry, not the data plane). */
+/* [ANY] COGO_OK = acquired now, COGO_EBUSY = held by someone else. Never
+ * blocks. NULL m is a management-plane check here: COGO_EINVAL (this is a
+ * low-frequency entry, not the data plane). */
 COGO_EXPORT cogo_result cogo_mutex_try_lock(cogo_mutex *m);
 
 /* [CORO] Lock with a deadline (from cogo_now_us) or a duration.
@@ -96,8 +95,10 @@ COGO_EXPORT cogo_result cogo_mutex_try_lock(cogo_mutex *m);
 COGO_EXPORT cogo_result cogo_mutex_lock_until(cogo_mutex *m, cogo_us deadline_us);
 COGO_EXPORT cogo_result cogo_mutex_lock_for(cogo_mutex *m, cogo_us duration_us);
 
-/* [ANY] Release. Must be called by the thread/coroutine that holds it.
- * Not doing so is COGO_EPERM, detected: the blob records the holder. */
+/* [ANY] Release. Must be called by the holder. Wrong-coroutine unlocks
+ * are refused with COGO_EPERM; for an OS-thread holder the fast path can
+ * see owner_task == 0 (acquire/release race), so cross-OS-thread misuse is
+ * a caller contract violation and is not guaranteed to be detected. */
 COGO_EXPORT cogo_result cogo_mutex_unlock(cogo_mutex *m);
 
 /* [ANY] 1 if currently held. Informational only - the answer is stale the
@@ -374,11 +375,15 @@ typedef struct cogo_spsc cogo_spsc;
  * NULL faults at the call site. create/destroy keep their checks. */
 
 /* [ANY] capacity is rounded up to a power of two. Slots hold `elem_size`
- * bytes inline; no allocation per item. elem_size must be >= 1; returns
- * NULL on failure (capacity 0 rounds to 1, allocation failure, overflow). */
+ * bytes inline; no allocation per item. elem_size must be >= 1; capacity 0
+ * or elem_size 0 returns NULL. Returns NULL on allocation failure or size
+ * overflow. */
 COGO_EXPORT cogo_spsc *cogo_spsc_create(size_t capacity, size_t elem_size);
-/* [ANY] Frees the ring. COGO_EBADSTATE (refused, ring intact) if a consumer
- * is parked in cogo_spsc_read right now - destroy would strand it. */
+/* [ANY] Frees the ring. Destroy is not synchronized with an active consumer:
+ * the caller must ensure no cogo_spsc_read call is in flight (including a
+ * coroutine that was notified and has not resumed yet) before destroying.
+ * If a consumer is parked in cogo_spsc_read right now, returns COGO_EBADSTATE
+ * (refused, ring intact) as a diagnostic. */
 COGO_EXPORT cogo_result cogo_spsc_destroy(cogo_spsc *q);
 
 /* [ANY] 1 on success, 0 when full (try_write) / empty (try_read). Never
@@ -436,7 +441,8 @@ COGO_EXPORT cogo_result cogo_rwmutex_destroy(cogo_rwmutex *m);
 /* [ANY] Take the read side. Coroutine callers park when a writer holds the
  * lock or waits; OS-thread callers block. */
 COGO_EXPORT cogo_result cogo_rwmutex_rlock(cogo_rwmutex *m);
-/* [ANY] 1 = acquired, 0 = refused (a writer holds or waits). Never blocks. */
+/* [ANY] COGO_OK = acquired, COGO_EBUSY = refused (a writer holds or waits).
+ * Never blocks. */
 COGO_EXPORT cogo_result cogo_rwmutex_try_rlock(cogo_rwmutex *m);
 /* [ANY] Release the read side. */
 COGO_EXPORT cogo_result cogo_rwmutex_runlock(cogo_rwmutex *m);
@@ -444,7 +450,8 @@ COGO_EXPORT cogo_result cogo_rwmutex_runlock(cogo_rwmutex *m);
 /* [ANY] Take the write side (exclusive). Owner-checked on unlock, like
  * cogo_mutex: cogo_rwmutex_wunlock by anyone else is COGO_EPERM. */
 COGO_EXPORT cogo_result cogo_rwmutex_wlock(cogo_rwmutex *m);
-/* [ANY] 1 = acquired, 0 = refused (any holder or waiter). Never blocks. */
+/* [ANY] COGO_OK = acquired, COGO_EBUSY = refused (any holder or waiter).
+ * Never blocks. */
 COGO_EXPORT cogo_result cogo_rwmutex_try_wlock(cogo_rwmutex *m);
 /* [ANY] Release the write side. Must be the owner. */
 COGO_EXPORT cogo_result cogo_rwmutex_wunlock(cogo_rwmutex *m);

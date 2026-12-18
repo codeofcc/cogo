@@ -334,7 +334,7 @@ COGO_EXPORT cogo_result cogo_fd_unregister(int fd) {
         return COGO_EINVAL;
     }
     cogo_os_mu_lock(&s_fdmu);
-    s_fd[fd].registered = 0;
+    memset(&s_fd[fd], 0, sizeof(s_fd[fd]));
     cogo_os_mu_unlock(&s_fdmu);
     return COGO_OK;
 }
@@ -480,9 +480,30 @@ static void reactor_poll_accepts(void) {
     }
 }
 
+/* Deliver one completion and settle ownership under s_fdmu. Checking the
+ * canceled flag here (not before taking the lock) closes the stale-wake
+ * window: fd_wait marks an abandoned op canceled while holding s_fdmu,
+ * so a packet arriving after a timeout can never wake a new waiter on the
+ * same fd number. */
+static void reactor_complete(wsaop *op, int good) {
+    int fd = op->fd;
+    op_kind kind = op->kind;
+    cogo_os_mu_lock(&s_fdmu);
+    if (atomic_load(&op->canceled)) {
+        /* abandoned by fd_wait (timeout/cancel/close): the packet's only
+         * remaining job is proving it safe to free. */
+        cogo_os_mu_unlock(&s_fdmu);
+        free(op);
+        return;
+    }
+    waiter_finish_locked(fd, 1, ev_kind_to_cogo(kind, good), 0);
+    cogo_os_mu_unlock(&s_fdmu);
+}
+
 /* Reactor thread body: GetQueuedCompletionStatus loop delivering packets
- * via reactor_handle; also polls FD_ACCEPT for listening sockets; exits
- * when s_reactor_on clears. */
+ * via reactor_complete; also polls FD_ACCEPT after every iteration (bounded
+ * by the 200ms timeout previously, which starved listeners under a steady
+ * completion stream); exits when s_reactor_on clears. */
 static void *reactor_main(void *arg) {
     (void)arg;
     while (atomic_load(&s_reactor_on)) {
@@ -490,26 +511,18 @@ static void *reactor_main(void *arg) {
         ULONG_PTR key = 0;
         OVERLAPPED *ov = NULL;
         BOOL ok = GetQueuedCompletionStatus(s_iocp, &bytes, &key, &ov, 200);
+        reactor_poll_accepts();
         if (!ok && ov == NULL) {
             /* timeout or spurious: loop to the flag check / accept poll */
-            reactor_poll_accepts();
             continue;
         }
         wsaop *op = CONTAINING_RECORD(ov, wsaop, ov);
-        int fd = op->fd;
-        if (atomic_load(&op->canceled)) {
-            /* abandoned by fd_wait (timeout/cancel/close): the packet's
-             * only remaining job is proving it safe to free. Never wake
-             * the CURRENT waiter on this fd - it may be someone new. */
-            free(op);
-            continue;
-        }
         if (!ok) {
             int e = (int)GetLastError();
-            reactor_handle(op->kind, e == 0 ? 1 : 0, fd);
+            reactor_complete(op, e == 0 ? 1 : 0);
             continue;
         }
-        reactor_handle(op->kind, 1, fd);
+        reactor_complete(op, 1);
     }
     return NULL;
 }
@@ -779,27 +792,28 @@ COGO_EXPORT cogo_result cogo_fd_wait(int fd, int events, cogo_us deadline_us,
     int canceled = w.canceled;
     int was_listening = s_fd[fd].listening;
     s_fd[fd].listening = 0;
-    if (!fired && !canceled) {
-        s_wait[fd] = NULL;
+    if (!fired) {
+        if (!canceled) {
+            s_wait[fd] = NULL;
+        }
+        if (!was_listening && op != NULL) {
+            /* Mark canceled and cancel while s_fdmu is held: the reactor
+             * checks this flag under the same lock before touching s_wait,
+             * so this op can never wake a following waiter on this fd. */
+            atomic_store(&op->canceled, 1);
+            op_cancel(op);
+        }
     }
     cogo_os_mu_unlock(&s_fdmu);
 
     /* Disarm. */
     if (was_listening) {
         WSAEventSelect((SOCKET)(uintptr_t)fd, NULL, 0);
-    } else if (op != NULL) {
-        if (fired) {
-            /* The reactor consumed our packet to wake us: the op has no
-             * in-flight IO and the reactor will never touch it again. */
-            free(op);
-        } else {
-            /* Packet not consumed yet (timeout/cancel). Hand the op to
-             * the reactor: cancel the IO precisely, mark canceled; the
-             * reactor frees when the packet lands. Never free here -
-             * that races the queued packet (UAF). */
-            op_cancel(op);
-            atomic_store(&op->canceled, 1);
-        }
+        free(op);                  /* listener arm never submitted op */
+    } else if (op != NULL && fired) {
+        /* The reactor consumed our packet to wake us: the op has no
+         * in-flight IO and the reactor will never touch it again. */
+        free(op);
     }
 
     if (canceled || cogo_task_canceled()) {
@@ -820,22 +834,15 @@ COGO_EXPORT cogo_result cogo_fd_wait(int fd, int events, cogo_us deadline_us,
 COGO_EXPORT cogo_result cogo_fd_wait_for(int fd, int events, cogo_us dur_us,
                                          int *events_out) {
     cogo_us dl = (dur_us == COGO_NO_DEADLINE) ? COGO_NO_DEADLINE
-                                              : cogo_now_us() + dur_us;
+                                              : cogo_deadline_add_us(cogo_now_us(), dur_us);
     return cogo_fd_wait(fd, events, dl, events_out);
 }
 
 COGO_EXPORT cogo_result cogo_fd_wait_readable(int fd, cogo_us deadline_us) {
-    int ev = 0;
-    cogo_result r = cogo_fd_wait(fd, COGO_EV_READ | COGO_EV_ERROR |
-                                          COGO_EV_HUP,
-                                 deadline_us, &ev);
-    if (r == COGO_OK && (ev & COGO_EV_ERROR) && !(ev & COGO_EV_READ)) {
-        int soerr = 0;
-        socklen_t sl = sizeof(soerr);
-        (void)raw_getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
-        (void)soerr;
-    }
-    return r;
+    /* Do NOT read SO_ERROR here: it clears the pending socket error so
+     * the caller's next syscall would lose the real reason. */
+    return cogo_fd_wait(fd, COGO_EV_READ | COGO_EV_ERROR | COGO_EV_HUP,
+                        deadline_us, NULL);
 }
 
 COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us) {
@@ -851,12 +858,16 @@ COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us) {
  * ABSOLUTE deadline for fd_wait (table stores a duration). */
 static cogo_us wait_deadline_for_fd(int fd, int send, cogo_us per_call) {
     if (per_call != COGO_NO_DEADLINE) {
-        return cogo_now_us() + per_call;
+        return cogo_deadline_add_us(cogo_now_us(), per_call);
+    }
+    if (!fd_ok(fd)) {
+        return COGO_NO_DEADLINE;   /* fd_wait reports COGO_EINVAL */
     }
     cogo_os_mu_lock(&s_fdmu);
     cogo_us to = fd_timeout_get(&s_fd[fd], send);
     cogo_os_mu_unlock(&s_fdmu);
-    return (to == COGO_NO_DEADLINE) ? COGO_NO_DEADLINE : cogo_now_us() + to;
+    return (to == COGO_NO_DEADLINE) ? COGO_NO_DEADLINE
+                                    : cogo_deadline_add_us(cogo_now_us(), to);
 }
 
 /* The one loop behind net_read/write/recv/send/sendto/recvfrom (raw
@@ -866,11 +877,16 @@ static ssize_t rw_generic(int fd, void *buf, size_t n, int flags,
                           struct sockaddr *addr, socklen_t *alen, int send,
                           int datagram) {
     (void)datagram;
+    if (!fd_ok(fd)) {
+        errno = EINVAL;
+        return -1;
+    }
     int is_recv = !send;
     for (;;) {
-        ssize_t r = is_recv ? (flags ? raw_recvfrom(fd, buf, n, flags, addr,
-                                                    alen)
-                                     : raw_read(fd, buf, n))
+        ssize_t r = is_recv ? ((flags || addr || alen)
+                                   ? raw_recvfrom(fd, buf, n, flags, addr,
+                                                  alen)
+                                   : raw_read(fd, buf, n))
                             : (flags || addr ? raw_sendto(fd, buf, n, flags,
                                                           addr,
                                                           alen ? *alen : 0)
@@ -934,15 +950,27 @@ COGO_EXPORT ssize_t cogo_net_sendto(int fd, const void *buf, size_t n,
                       1, 1);
 }
 COGO_EXPORT ssize_t cogo_net_recvmsg(int fd, struct msghdr *msg, int flags) {
+    if (!fd_ok(fd)) {
+        errno = EINVAL;
+        return -1;
+    }
     return raw_recvmsg(fd, msg, flags);
 }
 COGO_EXPORT ssize_t cogo_net_sendmsg(int fd, const struct msghdr *msg,
                                      int flags) {
+    if (!fd_ok(fd)) {
+        errno = EINVAL;
+        return -1;
+    }
     return raw_sendmsg(fd, (struct msghdr *)(uintptr_t)msg, flags);
 }
 
 COGO_EXPORT int cogo_net_accept(int fd, struct sockaddr *addr,
                                 socklen_t *len) {
+    if (!fd_ok(fd)) {
+        errno = EINVAL;
+        return -1;
+    }
     for (;;) {
         int cfd = raw_accept(fd, addr, len);
         if (cfd >= 0) {
@@ -975,6 +1003,10 @@ COGO_EXPORT int cogo_net_accept(int fd, struct sockaddr *addr,
 
 COGO_EXPORT int cogo_net_connect(int fd, const struct sockaddr *addr,
                                  socklen_t len) {
+    if (!fd_ok(fd)) {
+        errno = EINVAL;
+        return -1;
+    }
     int nb = cogo_fd_is_nonblocking(fd);
     if (!nb && cogo_fd_set_nonblocking(fd, 1) != COGO_OK) {
         return -1;
@@ -1054,9 +1086,33 @@ COGO_EXPORT int cogo_net_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
         return win_poll_cogo(fds, nfds, timeout_ms);
     }
     /* same first-ready loop as netio.c, WSAPoll fast path */
+    int any = 0;
+    for (nfds_t i = 0; i < nfds; i++) {
+        if (fds[i].fd >= 0 && fds[i].events != 0) {
+            any = 1;
+            break;
+        }
+    }
+    if (!any) {
+        /* WSAPoll-compatible poll semantics: sleep for the timeout even
+         * with no positive fd (the coroutine must yield, not busy-return). */
+        if (timeout_ms == 0) {
+            return 0;
+        }
+        if (timeout_ms < 0) {
+            cogo_suspend_for(COGO_NO_DEADLINE, NULL);
+            return 0;
+        }
+        cogo_result sr = cogo_sleep_ms(timeout_ms);
+        if (sr == COGO_ECANCELED) {
+            errno = EINTR;
+            return -1;
+        }
+        return 0;
+    }
     cogo_us now = cogo_now_us();
-    cogo_us dl = (timeout_ms < 0) ? COGO_NO_DEADLINE : now +
-                    (cogo_us)timeout_ms * 1000;
+    cogo_us dl = (timeout_ms < 0) ? COGO_NO_DEADLINE
+                                  : cogo_deadline_add_ms(now, timeout_ms);
     for (;;) {
         int r = win_poll_cogo(fds, nfds, 0);
         if (r != 0) {
@@ -1143,7 +1199,7 @@ COGO_EXPORT cogo_result cogo_fd_on_close(int fd) {
             WSAEventSelect((SOCKET)(uintptr_t)fd, NULL, 0);
         }
     }
-    (void)raw_close(fd);
+    (void)saved;
     return COGO_OK;
 }
 

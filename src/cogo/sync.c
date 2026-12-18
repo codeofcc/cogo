@@ -599,18 +599,18 @@ static cogo_result mux_lock_impl(cogo_mutex *m, int honor_cancel)
             cogo_os_mu_unlock(&mi->mu);
 
             cogo_os_mu_lock(&mi->mu_os);
-            if (!mi->os_wake_pending || skips >= 64) {
-                /* Under heavy unlock traffic os_wake_pending is set
-                 * again on every release, so an unbounded skip-park loop
-                 * degenerates into a full-core spin livelock (observed:
-                 * 160 items/s with one thread burning 100% while the
-                 * others sleep on futexes). The signal chain itself is
-                 * never lost - every unlocker posts while n_os > 0 - so
-                 * after 64 consumed skips a real cv_wait is safe. */
+            if (!mi->os_wake_pending) {
+                /* Only park when no wake ticket is pending.  A pending
+                 * ticket was minted by an unlocker after our n_os++ and
+                 * is the wake we must consume; sleeping past it here
+                 * (the old `skips >= 64` branch) left nobody to signal
+                 * again and hung the lock.  Busy traffic still makes us
+                 * re-race promptly instead of spinning on a free lock. */
                 cogo_os_cv_wait(&mi->cv_os, &mi->mu_os);
                 skips = 0;
             } else {
                 skips++;
+                (void)skips;
             }
             mi->os_wake_pending = 0;
             cogo_os_mu_unlock(&mi->mu_os);
@@ -822,6 +822,7 @@ cogo_result cogo_mutex_lock_until(cogo_mutex *m, cogo_us deadline_us)
      * purpose: a deadline caller is already willing to park, and spinning
      * only skews the effective deadline. */
     swait w;
+    int first_push = 1;
     for (;;) {
         cogo_suspend_token tok = cogo_self_token();
         cogo_os_mu_lock(&mi->mu);
@@ -845,6 +846,12 @@ cogo_result cogo_mutex_lock_until(cogo_mutex *m, cogo_us deadline_us)
         }
         w.tok = tok;
         w.granted = 0;
+        if (first_push) {
+            w.enq_us = cogo_now_us();
+            first_push = 0;
+        } else if (cogo_now_us() - w.enq_us > COGO_MUX_STARVE_US) {
+            atomic_store_explicit(&mi->starving, 1, memory_order_relaxed);
+        }
         swait_push(&mi->q, &w);
         atomic_fetch_add(&mi->state, MUX_WAITER);
         /* Final recheck under mu (same as lock()): claim and self-unlink
@@ -1226,6 +1233,14 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
          * behind our own cv_wait deadlocks the whole pipeline
          * (observed: the granted coroutine never wakes, everyone
          * spins/sleeps forever). */
+        /* Publish ourselves as an OS waiter under ci->mu BEFORE releasing
+         * m.  Notifier holds m while checking the predicate and then takes
+         * ci->mu; if we released m first, a notify in that window would
+         * see n_os == 0, mint no ticket, and we would park forever.  The
+         * lock order is m -> ci->mu everywhere (cond_wait holds m, notify
+         * runs with m held), so taking ci->mu first is safe. */
+        cogo_os_mu_lock(&ci->mu);
+        ci->n_os++;
         cogo_suspend_token next;
         int handed, os_post;
         cogo_os_mu_lock(&mi->mu);
@@ -1241,17 +1256,11 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
             cogo_wakeup_now(next);
         }
         /* Park with ticket-consume semantics: a notify that raced ahead
-         * of our park (signal would land in the n_os++..cv_wait gap and
-         * be dropped) survives as os_wake_pending=1, which is consumed
-         * below exactly like a real wakeup - the caller re-checks its
-         * condition either way. The park only happens while pending==0
-         * under ci->mu, and from that point on every notify both sets
-         * the flag and signals the cv, so nothing can be lost. Each
-         * consumed ticket returns to the caller (which makes real
-         * progress), so unlike the mutex-side waiter there is no spin
-         * livelock here and no bound is needed. */
-        cogo_os_mu_lock(&ci->mu);
-        ci->n_os++;
+         * of our park survives as os_wake_pending, consumed below exactly
+         * like a real wakeup - the caller re-checks its condition either
+         * way.  We already published n_os, so every notify from here on
+         * either increments the ticket count or signals while we hold
+         * ci->mu across the predicate check. */
         while (!ci->os_wake_pending) {
             cogo_os_cv_wait(&ci->cv_os, &ci->mu);
         }
@@ -1351,13 +1360,13 @@ int cogo_cond_notify_one(cogo_cond *c)
          * from their first cond_wait until process teardown). */
         ci->os_wake_pending++;
         cogo_os_cv_signal(&ci->cv_os);
+        woke = 1;
     }
     cogo_os_mu_unlock(&ci->mu);
-    if (woke) {
+    if (tok.task_id != 0) {
         cogo_wakeup_now(tok);
-        return 1;
     }
-    return 0;
+    return woke;
 }
 
 int cogo_cond_notify_all(cogo_cond *c)
@@ -1372,6 +1381,7 @@ int cogo_cond_notify_all(cogo_cond *c)
     cogo_os_mu_lock(&ci->mu);
     int n_coros;
     swait *list = cond_take_all_locked(ci, &n_coros);
+    int n_os = ci->n_os;
     if (ci->n_os > 0) {
         /* One ticket per OS waiter, minted under ci->mu before the
          * broadcast: every waiter consumes exactly one, so a broadcast
@@ -1390,7 +1400,7 @@ int cogo_cond_notify_all(cogo_cond *c)
         list = next;
     }
     cogo_os_mu_unlock(&ci->mu);
-    return n_coros;
+    return n_coros + n_os;
 }
 
 int cogo_cond_waiter_count(cogo_cond *c)
@@ -1627,6 +1637,14 @@ cogo_result cogo_waitgroup_wait_ms(cogo_waitgroup *wg, cogo_ms timeout_ms)
         return COGO_ENOMEM;
     }
 
+    int done;
+    if (timeout_ms == 0) {
+        cogo_os_mu_lock(&w->mu);
+        done = (w->count == 0);
+        cogo_os_mu_unlock(&w->mu);
+        return done ? COGO_OK : COGO_ETIMEDOUT;
+    }
+
     if (!cogo_in_coroutine()) {
         /* OS-thread path: timed wait on the cv. cogo_os_cv_init uses the
          * default condattr, i.e. CLOCK_REALTIME, so the abstime is
@@ -1638,7 +1656,7 @@ cogo_result cogo_waitgroup_wait_ms(cogo_waitgroup *wg, cogo_ms timeout_ms)
         while (w->count != 0 && rc == 0) {
             rc = cogo_os_cv_wait_until(&w->cv_os, &w->mu, &dl);
         }
-        int done = (w->count == 0);
+        done = (w->count == 0);
         cogo_os_mu_unlock(&w->mu);
         return done ? COGO_OK : COGO_ETIMEDOUT;
     }
@@ -1727,10 +1745,20 @@ static cogo_result wg_go_common(cogo_waitgroup *wg, const cogo_go_opts *opts,
     t->fn = fn;
     t->ctx = ctx;
     t->w = w;
+    cogo_id id;
     if (opts) {
-        cogo_go_with(opts, wg_trampoline, t);
+        id = cogo_go_with(opts, wg_trampoline, t);
     } else {
-        cogo_go(wg_trampoline, t);
+        id = cogo_go(wg_trampoline, t);
+    }
+    if (id == 0) {
+        /* Task never started: roll the reservation back so the group
+         * does not wait forever on a phantom member. */
+        wg_release(w);
+        free(t);
+        const char *err = cogo_last_error();
+        return (err && strstr(err, "cannot allocate")) ? COGO_ENOMEM
+                                                       : COGO_EBADSTATE;
     }
     return COGO_OK;
 }
@@ -1914,13 +1942,30 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
                 cogo_os_mu_unlock(&cogo_g_lock);
                 return COGO_EINTERNAL; /* init re-entered this once       */
             }
+            /* Re-check after taking g_lock: the runner may have finished
+             * between our unlocked BUSY load and here, in which case its
+             * wait list was already drained (or init failed and reset to
+             * 0).  Publishing a waiter now would park with nobody left to
+             * wake it. */
+            int st2 = once_state(o);
+            if (st2 & ONCE_DONE) {
+                cogo_os_mu_unlock(&cogo_g_lock);
+                return COGO_OK;
+            }
+            if (!(st2 & ONCE_BUSY)) {
+                cogo_os_mu_unlock(&cogo_g_lock);
+                continue;
+            }
             if (!me.coro) {
                 /* OS thread: block on the global condvar. */
-                while (!(once_state(o) & ONCE_DONE)) {
+                while (once_state(o) & ONCE_BUSY) {
                     cogo_os_cv_wait(&g_once_os_cv, &cogo_g_lock);
                 }
                 cogo_os_mu_unlock(&cogo_g_lock);
-                return COGO_OK;
+                if (once_state(o) & ONCE_DONE) {
+                    return COGO_OK;
+                }
+                continue;              /* failed init reset to 0: retry   */
             }
             /* coroutine waiter: publish, then suspend */
             once_wait w = { wt, o, NULL };
@@ -1954,8 +1999,9 @@ cogo_result cogo_once_run(cogo_once *o, cogo_task_fn init, void *init_ctx)
         if (atomic_compare_exchange_strong(s, &want, ONCE_BUSY)) {
             once_runner r = { o, me.coro ? me.task_id : 0,
                               me.coro ? (cogo_os_tid)0 : cogo_os_tid_self(),
-                              g_once_runners };
+                              NULL };
             cogo_os_mu_lock(&cogo_g_lock);
+            r.next = g_once_runners;
             g_once_runners = &r;
             cogo_os_mu_unlock(&cogo_g_lock);
 
@@ -2025,6 +2071,7 @@ typedef struct rwm_impl {
     uint64_t    wtask;      /* writer owner task id, 0 = OS thread */
     cogo_os_tid wtid;
     int         n_os;       /* OS threads waiting on cv_os        */
+    int         n_os_writers; /* OS writers waiting (reader gate)   */
 } rwm_impl;
 
 /* slot_lazy_init build callback: construct the rwm impl members. */
@@ -2075,6 +2122,11 @@ static swait *rwm_release_locked(rwm_impl *r)
         r->wtask = h->tok.task_id;
         return h;
     }
+    /* OS-thread writer priority: coroutine readers queue behind an OS
+     * writer too, otherwise a steady reader stream starves it forever. */
+    if (r->n_os_writers > 0) {
+        return NULL;
+    }
     swait *chain = r->rq.head;
     if (chain) {
         int n = 0;
@@ -2123,7 +2175,7 @@ cogo_result cogo_rwmutex_rlock(cogo_rwmutex *m)
 
     if (!me.coro) {
         cogo_os_mu_lock(&r->mu);
-        while (r->writer || r->wq.head) {
+        while (r->writer || r->wq.head || r->n_os_writers > 0) {
             r->n_os++;
             cogo_os_cv_wait(&r->cv_os, &r->mu);
             r->n_os--;
@@ -2137,7 +2189,7 @@ cogo_result cogo_rwmutex_rlock(cogo_rwmutex *m)
     for (;;) {
         cogo_suspend_token tok = cogo_self_token();
         cogo_os_mu_lock(&r->mu);
-        if (!r->writer && !r->wq.head) {
+        if (!r->writer && !r->wq.head && r->n_os_writers == 0) {
             r->n_readers++;
             cogo_os_mu_unlock(&r->mu);
             return COGO_OK;
@@ -2157,6 +2209,9 @@ cogo_result cogo_rwmutex_rlock(cogo_rwmutex *m)
              * writer wake chain does not wait on a ghost. */
             r->n_readers--;
             swait *chain = (r->n_readers == 0) ? rwm_release_locked(r) : NULL;
+            if (r->n_os > 0) {
+                cogo_os_cv_bcast(&r->cv_os);
+            }
             rwm_wake_chain(chain);
             cogo_os_mu_unlock(&r->mu);
             return COGO_ECANCELED;
@@ -2183,7 +2238,7 @@ cogo_result cogo_rwmutex_try_rlock(cogo_rwmutex *m)
         return COGO_ENOMEM;
     }
     cogo_os_mu_lock(&r->mu);
-    if (r->writer || r->wq.head) {
+    if (r->writer || r->wq.head || r->n_os_writers > 0) {
         cogo_os_mu_unlock(&r->mu);
         return COGO_EBUSY;                 /* a writer holds or waits      */
     }
@@ -2207,7 +2262,9 @@ cogo_result cogo_rwmutex_wlock(cogo_rwmutex *m)
         cogo_os_mu_lock(&r->mu);
         while (r->writer || r->n_readers) {
             r->n_os++;
+            r->n_os_writers++;
             cogo_os_cv_wait(&r->cv_os, &r->mu);
+            r->n_os_writers--;
             r->n_os--;
         }
         r->writer = 1;
@@ -2248,6 +2305,9 @@ cogo_result cogo_rwmutex_wlock(cogo_rwmutex *m)
             r->writer = 0;
             r->wtask = 0;
             swait *chain = rwm_release_locked(r);
+            if (r->n_os > 0) {
+                cogo_os_cv_bcast(&r->cv_os);
+            }
             rwm_wake_chain(chain);
             cogo_os_mu_unlock(&r->mu);
             return COGO_ECANCELED;
@@ -2275,7 +2335,7 @@ cogo_result cogo_rwmutex_try_wlock(cogo_rwmutex *m)
     }
     whoami me = whoami_now();
     cogo_os_mu_lock(&r->mu);
-    if (r->writer || r->n_readers || r->wq.head) {
+    if (r->writer || r->n_readers || r->wq.head || r->n_os_writers > 0) {
         cogo_os_mu_unlock(&r->mu);
         return COGO_EBUSY;
     }

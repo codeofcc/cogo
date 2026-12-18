@@ -63,6 +63,7 @@ struct cogo_timer_set {
     int thread_alive;
     int stopping;
     int alone; /* recorded; see v0.1 note at the top */
+    cogo_scheduler *sched; /* owning scheduler (NULL -> default) */
 
     uint64_t next_id; /* monotonic, never reused -> epoch stays 0 */
     size_t pending;   /* scheduled, not yet fired, not canceled */
@@ -126,6 +127,11 @@ static void ts_free_all_locked(cogo_timer_set *ts)
 /* Absolute CLOCK_MONOTONIC timespec from monotonic microseconds. */
 static void abs_timespec_us(cogo_us us, struct timespec *out)
 {
+    /* Negative absolute deadlines are past times; clamp so timedwait never
+     * sees a negative tv_nsec (EINVAL -> timer thread busy-loop). */
+    if (us < 0) {
+        us = 0;
+    }
     out->tv_sec = (time_t)(us / 1000000);
     out->tv_nsec = (long)((us % 1000000) * 1000);
 }
@@ -190,7 +196,10 @@ static void *timer_thread(void *arg)
             ts->pending--;
             if (e->kind == TENTRY_PUBLIC) {
                 cogo_os_mu_unlock(&ts->mu);
-                cogo_go(e->u.pub.fn, e->u.pub.ctx); /* runs as a coroutine */
+                cogo_go_opts opts;
+                memset(&opts, 0, sizeof(opts));
+                opts.scheduler = ts->sched;
+                cogo_go_with(&opts, e->u.pub.fn, e->u.pub.ctx);
                 free(e);
                 cogo_os_mu_lock(&ts->mu);
             } else {
@@ -222,12 +231,13 @@ static void condattr_monotonic(cogo_os_cv *cv)
 }
 
 /* Allocate + init a timer set (g_lock held). */
-static cogo_timer_set *ts_create_locked(void)
+static cogo_timer_set *ts_create_locked(cogo_scheduler *sched)
 {
     cogo_timer_set *ts = calloc(1, sizeof(*ts));
     if (!ts) {
         return NULL;
     }
+    ts->sched = sched;
     cogo_os_mu_init(&ts->mu);
     condattr_monotonic(&ts->cv);
     return ts;
@@ -257,7 +267,7 @@ COGO_EXPORT cogo_timer_set *cogo_scheduler_timer(cogo_scheduler *s)
     static cogo_os_mu once_mu = COGO_OS_MU_INIT;
     cogo_os_mu_lock(&once_mu);
     if (!s->timer_set) {
-        cogo_timer_set *ts = ts_create_locked();
+        cogo_timer_set *ts = ts_create_locked(s);
         if (ts && ts_spawn_thread_locked(ts) == 0) {
             s->timer_set = ts;
         } else {
@@ -293,6 +303,23 @@ COGO_EXPORT cogo_result cogo_timer_set_stop(cogo_timer_set *ts)
     cogo_os_mu_lock(&ts->mu);
     int alive = ts->thread_alive;
     ts->stopping = 1;
+    /* Cancel every pending entry; for WAKE entries (coroutine deadline
+     * waits) also deliver the wake now, otherwise a coroutine parked in
+     * suspend_until on this set would sleep forever after stop() joined
+     * the timer thread.  ts->mu -> g_lock is the legal order. */
+    for (size_t i = 0; i < ts->heap_len; i++) {
+        tentry *e = ts->heap[i];
+        if (e->canceled) {
+            continue;
+        }
+        e->canceled = 1;
+        if (ts->pending > 0) {
+            ts->pending--;
+        }
+        if (e->kind == TENTRY_WAKE) {
+            cogo_wakeup_now(e->u.tok);
+        }
+    }
     cogo_os_cv_bcast(&ts->cv);
     cogo_os_mu_unlock(&ts->mu);
 
@@ -300,7 +327,11 @@ COGO_EXPORT cogo_result cogo_timer_set_stop(cogo_timer_set *ts)
         cogo_os_thread_join(ts->thread);
         ts->thread_alive = 0;
     }
-    /* The thread frees the heap entries on its way out; nothing left. */
+    /* The thread frees the heap on its way out; free again defensively for
+     * the never-started case (ts_free_all_locked is idempotent). */
+    cogo_os_mu_lock(&ts->mu);
+    ts_free_all_locked(ts);
+    cogo_os_mu_unlock(&ts->mu);
     return COGO_OK;
 }
 
@@ -320,6 +351,12 @@ static cogo_timer_id timer_add(cogo_timer_set *ts, cogo_us at_us, int kind,
     if (!e) {
         cogo_set_last_error("timer: out of memory");
         return bad;
+    }
+    /* Negative absolute times are in the past: fire as soon as possible
+     * (timer.h contract) rather than feeding a negative tv_nsec to the
+     * timedwait. */
+    if (at_us < 0) {
+        at_us = 0;
     }
     e->at_us = at_us;
     e->kind = kind;
@@ -399,7 +436,9 @@ COGO_EXPORT cogo_timer_id cogo_timer_after_ms(cogo_timer_set *ts, cogo_ms delay_
         cogo_set_last_error("timer_after_ms: negative delay");
         return (cogo_timer_id){0, 0};
     }
-    return cogo_timer_after(ts, (cogo_us)delay_ms * 1000, fn, ctx);
+    cogo_us delay_us = (delay_ms > COGO_US_MAX / 1000)
+                           ? COGO_US_MAX : (cogo_us)delay_ms * 1000;
+    return cogo_timer_after(ts, delay_us, fn, ctx);
 }
 
 COGO_EXPORT int cogo_timer_cancel(cogo_timer_set *ts, cogo_timer_id id)
@@ -519,6 +558,15 @@ cogo_result cogo_suspend_until(cogo_us deadline_us, cogo_suspend_token *out)
     cogo_suspend_token t = cogo_suspend();
     (void)t;
 
+    /* timer_set_stop cancels pending entries and wakes their waiters: a
+     * stopped set is a terminal cancellation, not a deadline expiry. */
+    cogo_os_mu_lock(&ts->mu);
+    int stopped = ts->stopping;
+    cogo_os_mu_unlock(&ts->mu);
+    if (stopped) {
+        return COGO_ECANCELED;
+    }
+
     /* 1 = the entry was still in the heap = the deadline did NOT fire;
      * we were woken by someone else. 0 = it fired (or was mid-dispatch),
      * which is what woke us: the deadline arrived with no wakeup. A
@@ -530,7 +578,10 @@ cogo_result cogo_suspend_until(cogo_us deadline_us, cogo_suspend_token *out)
 
 cogo_result cogo_suspend_for(cogo_us duration_us, cogo_suspend_token *out)
 {
-    if (duration_us == 0) {
+    if (duration_us == COGO_NO_DEADLINE) {
+        return cogo_suspend_until(COGO_NO_DEADLINE, out);
+    }
+    if (duration_us <= 0) {
         if (out) {
             *out = (cogo_suspend_token){0, 0};
         }
@@ -559,8 +610,16 @@ static cogo_result sleep_plain(cogo_us us)
 
 COGO_EXPORT cogo_result cogo_sleep_us(cogo_us us)
 {
+    if (us <= 0) {
+        return cogo_yield();           /* cogo.h: us <= 0 behaves like yield */
+    }
     if (cogo_in_coroutine()) {
         cogo_result r = cogo_suspend_for(us, NULL);
+        /* A cancel while parked is a canceled wait, not a completed sleep
+         * (libc nanosleep hook needs this to return EINTR/rem). */
+        if (r == COGO_OK && cogo_task_canceled()) {
+            return COGO_ECANCELED;
+        }
         /* Reaching the deadline is success for a sleep. */
         return (r == COGO_ETIMEDOUT) ? COGO_OK : r;
     }
@@ -572,7 +631,9 @@ COGO_EXPORT cogo_result cogo_sleep_ms(cogo_ms ms)
     if (ms <= 0) {
         return cogo_yield();
     }
-    return cogo_sleep_us((cogo_us)ms * 1000);
+    cogo_us us = (ms > COGO_US_MAX / 1000) ? COGO_US_MAX
+                                           : (cogo_us)ms * 1000;
+    return cogo_sleep_us(us);
 }
 
 /* ---------------------------------------------------------------- */
@@ -700,8 +761,9 @@ COGO_EXPORT cogo_pacer *cogo_pacer_new(cogo_us interval_us)
         return NULL;
     }
     p->interval_us = (interval_us > 0) ? interval_us : 0;
-    p->next_due = p->interval_us ? cogo_now_us() + p->interval_us
-                                 : COGO_NO_DEADLINE;
+    p->next_due = p->interval_us
+                      ? cogo_deadline_add_us(cogo_now_us(), p->interval_us)
+                      : COGO_NO_DEADLINE;
     return p;
 }
 

@@ -182,6 +182,11 @@ COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us);
  * Descriptor setup
  * ========================================================================== */
 
+/* Descriptor numbers must lie in [0, 4095]: cogo keeps a fixed per-fd table
+ * (timeouts, registration, one waiter slot). Larger descriptors are treated
+ * as invalid: setup/wait calls return COGO_EINVAL, and socket calls return
+ * -1 with errno=EINVAL instead of indexing outside the table. */
+
 /* [ANY] Set/clear O_NONBLOCK. cogo requires non-blocking fds for anything it
  * waits on. 1 = non-blocking. */
 COGO_EXPORT cogo_result cogo_fd_set_nonblocking(int fd, int nonblocking);

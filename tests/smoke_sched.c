@@ -300,8 +300,12 @@ static cogo_result race_task(void *ctx)
 {
     (void)ctx;
     for (int i = 0; i < RACE_ROUNDS; i++) {
-        atomic_store(&s_tok6_id, cogo_current_task_id());
-        atomic_store(&s_tok6_epoch, 0); /* live, never canceled: epoch stays 0 */
+        /* Publish the token for THIS suspension generation: epoch advances
+         * on every resume after cogo_suspend() (one-shot tokens), so it is
+         * no longer always 0. */
+        cogo_suspend_token tok = cogo_self_token();
+        atomic_store(&s_tok6_id, tok.task_id);
+        atomic_store(&s_tok6_epoch, tok.epoch);
         cogo_suspend();
         atomic_fetch_add(&s_race_round, 1);
     }

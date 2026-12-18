@@ -261,6 +261,11 @@ typedef enum cogo_fault_policy {
 typedef void (*cogo_fault_hook)(cogo_id task_id, cogo_result code,
                                 const char *msg, void *ctx);
 
+/* v0.1 status: stack_size, the stack allocator pair, reactor_count,
+ * fault_policy/fault_hook and debug/debug_output are live. protect_stack_page,
+ * cycle_timeout_us, dispatcher_thread_cycle_us, load_balance_rate,
+ * epoll_event_size and enable_task_stat are stored for forward-compatible
+ * options structs but are not consulted yet in this release. */
 typedef struct cogo_options {
     /* ---- coroutine stacks ----
      * Per-coroutine stack bytes. 0 -> COGO_OPT_DEFAULT_STACK_SIZE.
@@ -369,8 +374,9 @@ COGO_EXPORT int cogo_version(void);
  * Provided so embedders can control init order and check for failure. */
 COGO_EXPORT cogo_result cogo_init(const cogo_options *opt /* may be NULL */);
 
-/* [ANY] Stops the default scheduler and the netio layer.
- * One-way door: after this, starting a scheduler again returns COGO_EBADSTATE.
+/* [ANY] Stops the default scheduler and the netio layer. Custom schedulers
+ * are not stopped by this call; stop them yourself. One-way door: after
+ * this, starting a scheduler again returns COGO_EBADSTATE.
  * A scheduler thread stuck inside a coroutine that is blocked on a dead
  * socket will not return until that block ends - same caveat libgo had. */
 COGO_EXPORT cogo_result cogo_shutdown(void);

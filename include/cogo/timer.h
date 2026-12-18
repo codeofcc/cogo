@@ -35,15 +35,16 @@ COGO_EXPORT cogo_timer_set *cogo_scheduler_timer(cogo_scheduler *s);
 /* [ANY] The default scheduler's timer set. Always non-NULL after init. */
 COGO_EXPORT cogo_timer_set *cogo_default_timer(void);
 
-/* [ANY] Give a scheduler its own dedicated timer thread instead of running
- * timers from a scheduler thread. Do this when a timer callback is long or
- * must fire at a hard deadline; do not do it by default, because a timer
- * thread is a thread that is not running coroutines.
- * (libgo called this UseAloneTimerThread.) */
+/* [ANY] Select dedicated-timer-thread mode (validated: alone must be 0/1).
+ * v0.1 status: every timer set already dispatches from its own dedicated
+ * thread, so the flag is recorded but does not change dispatch yet; 0 and 1
+ * currently behave identically. (libgo called this UseAloneTimerThread.) */
 COGO_EXPORT cogo_result cogo_timer_set_alone_thread(cogo_timer_set *ts, int alone);
 
-/* [ANY] Stop the timer set. After this, pending timers are cancelled and
- * cogo_timer_after() returns COGO_EBADSTATE. */
+/* [ANY] Stop the timer set. After this, pending timers are cancelled,
+ * coroutines parked on this set's deadlines are woken with COGO_ECANCELED,
+ * and cogo_timer_at/after/after_ms return {0,0} with cogo_last_error()
+ * reporting the stopped set. Idempotent. */
 COGO_EXPORT cogo_result cogo_timer_set_stop(cogo_timer_set *ts);
 
 /* ==========================================================================
@@ -60,7 +61,8 @@ typedef struct cogo_timer_id { cogo_id id; uint32_t epoch; } cogo_timer_id;
 
 /* [ANY] Schedule. `at_us` is an ABSOLUTE monotonic time from cogo_now_us().
  * A time in the past fires as soon as possible (next dispatch pass), it is
- * not skipped and not an error.
+ * not skipped and not an error. Negative at_us is clamped to 0, which is
+ * likewise in the past and fires on the next pass.
  * Returns the id; {0,0} means failure (see cogo_last_error()). */
 COGO_EXPORT cogo_timer_id cogo_timer_at(cogo_timer_set *ts, cogo_us at_us,
                                         cogo_timer_fn fn, void *ctx);

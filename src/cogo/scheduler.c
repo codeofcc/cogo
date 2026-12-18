@@ -36,6 +36,7 @@ cogo_os_mu cogo_g_lock = COGO_OS_MU_INIT;
 enum { LIB_UNINIT = 0, LIB_READY, LIB_SHUTDOWN };
 static int g_lib_state = LIB_UNINIT;              /* g_lock */
 static int g_any_started = 0;                     /* g_lock */
+static int g_custom_running = 0;                  /* custom schedulers RUNNING, g_lock */
 static cogo_options g_options;                    /* g_lock */
 static int g_options_set = 0;                     /* g_lock */
 
@@ -49,6 +50,10 @@ static _Atomic uint64_t g_stat_created = 0, g_stat_done = 0, g_stat_canceled = 0
  * found here, under g_lock, so a freed task can never be reached. */
 static cogo_task **g_reg_buckets;                 /* g_lock */
 static size_t g_reg_cap = 0;                      /* g_lock */
+/* First-level buckets live in BSS so the very first cogo_go() cannot fail
+ * before the registry exists (an OOM there used to leave cap==0 and index
+ * g_reg_buckets with SIZE_MAX).  Larger tables are heap-allocated. */
+static cogo_task *g_reg_static[256];
 static size_t g_reg_count = 0;                    /* g_lock */
 
 /* per-thread coroutine state (scheduler-level). These are only read right
@@ -131,6 +136,18 @@ static COGO_THREAD_LOCAL unsigned tls_stack_n;
 static COGO_THREAD_LOCAL uint32_t tls_stack_fl_size;
 
 /* Drain the per-thread stack cache: worker exit and size-class switch. */
+static void stack_release(void *stack)
+{
+    if (!stack) {
+        return;
+    }
+    if (g_options.stack_malloc_fn && g_options.stack_free_fn) {
+        g_options.stack_free_fn(stack);
+    } else {
+        free(stack);
+    }
+}
+
 static void tls_stack_drop_all(void)
 {
     cogo_stack_node *n = tls_stack_fl;
@@ -201,7 +218,12 @@ static size_t reg_hash(cogo_id id, size_t cap)
  * just gets longer, correctness is unaffected. */
 static void reg_grow_locked(void)
 {
-    size_t new_cap = g_reg_cap ? g_reg_cap * 4 : 256;
+    if (!g_reg_buckets) {
+        g_reg_buckets = g_reg_static;
+        g_reg_cap = sizeof(g_reg_static) / sizeof(g_reg_static[0]);
+        return;
+    }
+    size_t new_cap = g_reg_cap * 4;
     cogo_task **nb = calloc(new_cap, sizeof *nb);
     if (!nb) {
         return; /* keep the old table; chaining just gets longer */
@@ -216,7 +238,9 @@ static void reg_grow_locked(void)
             t = next;
         }
     }
-    free(g_reg_buckets);
+    if (g_reg_buckets != g_reg_static) {
+        free(g_reg_buckets);
+    }
     g_reg_buckets = nb;
     g_reg_cap = new_cap;
 }
@@ -313,7 +337,7 @@ static void runq_push_locked(cogo_scheduler *s, int waker, cogo_task *t,
 {
     int nt = s->nthreads;
     int me = (waker >= 0 && waker < nt) ? waker
-             : (nt > 0 ? (s->rr++ % nt) : 0);
+             : (nt > 0 ? (int)(s->rr++ % (unsigned)nt) : 0);
     cogo_runq *q = &s->qs[me];
 
     if (lane_ok) {
@@ -592,7 +616,7 @@ static void worker_settle_locked(cogo_scheduler *s, cogo_task *S,
 #endif
         if (S->stack) {
             if (g_options.stack_malloc_fn) {
-                free(S->stack); /* custom allocator pairs with free */
+                stack_release(S->stack); /* stack_free_fn paired with malloc */
             } else {
                 tls_stack_put(S->stack, S->stack_size);
             }
@@ -684,6 +708,15 @@ static void *worker_main(void *arg)
             abort();
         }
 #endif
+        /* A resumed cogo_suspend() starts a new suspension generation: a
+         * token from the previous park stays consumed (old tokens fail
+         * the epoch check in cogo_wakeup). Yields do NOT bump: a token
+         * captured via cogo_self_token() remains valid across yields
+         * until the actual suspend it is meant to wake. */
+        if (T->suspended) {
+            T->epoch++;
+            T->suspended = 0;
+        }
         T->state = COGO_TASK_RUNNING;
         T->started = 1;
 
@@ -725,6 +758,12 @@ static void *worker_main(void *arg)
                 T->sched->live--; /* atomic */
                 atomic_fetch_add(&g_stat_canceled, 1);
                 cogo_os_mu_unlock(&cogo_g_lock);
+                stack_release(T->stack);
+                free(T);
+                tls_task = NULL;
+                tls_sched = NULL;
+                tls_token.task_id = 0;
+                tls_token.epoch = 0;
                 settled = NULL;
                 continue;
             }
@@ -880,7 +919,12 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
         s->nthreads = spawned;
         s->state = COGO_SCHED_STOPPED;
         for (int i = 0; i < spawned; i++) {
+            /* Broadcast under qs[i].mu: workers check state under mu and
+             * then wait on cv, so a signal without mu can land in that
+             * gap and be lost, leaving join stuck forever. */
+            cogo_os_mu_lock(&s->qs[i].mu);
             cogo_os_cv_bcast(&s->qs[i].cv);
+            cogo_os_mu_unlock(&s->qs[i].mu);
         }
         cogo_os_thread *threads = s->threads;
         s->threads = NULL;
@@ -891,6 +935,7 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
         free(threads);
         free(wargs); /* joined workers no longer touch it */
         cogo_os_mu_lock(&cogo_g_lock);
+        s->nthreads = 0; /* no workers remain; stop must see an empty pool */
         s->state = COGO_SCHED_CREATED; /* retryable again */
         cogo_os_mu_unlock(&cogo_g_lock);
         set_errf("scheduler_start: thread create failed at %d", spawned);
@@ -902,6 +947,9 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
     s->worker_args = wargs; /* freed in scheduler_stop after the joins */
     s->state = COGO_SCHED_RUNNING;
     g_any_started = 1;
+    if (!s->is_default) {
+        g_custom_running++;
+    }
     cogo_os_mu_unlock(&cogo_g_lock);
     return COGO_OK;
 }
@@ -909,10 +957,17 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
 cogo_result cogo_start(int min_threads, int max_threads, int *cores_out)
 {
     cogo_scheduler *s = cogo_default_scheduler();
+    cogo_result r = cogo_scheduler_start(s, min_threads, max_threads);
     if (cores_out) {
-        *cores_out = cores_online();
+        if (r == COGO_OK) {
+            cogo_os_mu_lock(&cogo_g_lock);
+            *cores_out = s->nthreads;
+            cogo_os_mu_unlock(&cogo_g_lock);
+        } else {
+            *cores_out = 0;
+        }
     }
-    return cogo_scheduler_start(s, min_threads, max_threads);
+    return r;
 }
 
 cogo_result cogo_scheduler_stop(cogo_scheduler *s)
@@ -921,16 +976,28 @@ cogo_result cogo_scheduler_stop(cogo_scheduler *s)
         set_errf("scheduler_stop: NULL scheduler");
         return COGO_EINVAL;
     }
+    /* If called from a coroutine running on this scheduler's own worker, we
+     * cannot pthread_join ourselves (EDEADLK ignored -> remaining workers
+     * wait for our task while we wait in join: deadlock).  Detach that one
+     * thread; it finishes its current coroutine, drains, and exits on its
+     * own because state is STOPPED. */
+    int self_idx = (tls_worker_sch == s) ? tls_worker_id : -1;
     cogo_os_mu_lock(&cogo_g_lock);
     if (s->state == COGO_SCHED_STOPPED) {
         cogo_os_mu_unlock(&cogo_g_lock);
         set_errf("scheduler_stop: already stopped");
         return COGO_EBADSTATE;
     }
+    if (s->state == COGO_SCHED_RUNNING && !s->is_default &&
+        g_custom_running > 0) {
+        g_custom_running--;
+    }
     s->state = COGO_SCHED_STOPPED;
     int n = s->nthreads;
     for (int i = 0; i < n; i++) {
+        cogo_os_mu_lock(&s->qs[i].mu);
         cogo_os_cv_bcast(&s->qs[i].cv);
+        cogo_os_mu_unlock(&s->qs[i].mu);
     }
     cogo_os_thread *threads = s->threads;
     s->threads = NULL;
@@ -940,7 +1007,11 @@ cogo_result cogo_scheduler_stop(cogo_scheduler *s)
      * exit when the queue is empty (a coroutine parked forever keeps its
      * worker - documented libgo caveat, unchanged here). */
     for (int i = 0; i < n; i++) {
-        cogo_os_thread_join(threads[i]);
+        if (i == self_idx) {
+            cogo_os_thread_detach(threads[i]);
+        } else {
+            cogo_os_thread_join(threads[i]);
+        }
     }
     free(threads);
     free(s->worker_args); /* worker_arg[] owned since start; joined now */
@@ -1052,14 +1123,14 @@ static cogo_task *task_alloc_locked(cogo_scheduler *s, cogo_task_fn fn,
         t->handle = cogo_ctx_make((char *)t->stack + stack_size, stack_size,
                                   task_tramp);
         if (!t->handle) {
-            free(t->stack);
+            stack_release(t->stack);
             free(t);
             return NULL;
         }
 #if defined(COGO_TSAN)
         t->tsan_fiber = cogo_tsan_fiber_new();
         if (!t->tsan_fiber) {
-            free(t->stack);
+            stack_release(t->stack);
             free(t);
             return NULL;
         }
@@ -1108,7 +1179,7 @@ static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
     if (g_lib_state == LIB_SHUTDOWN) {
         cogo_os_mu_unlock(&cogo_g_lock);
         if (t) {
-            free(t->stack);
+            stack_release(t->stack);
             free(t);
         }
         set_errf("go: library is shut down");
@@ -1120,7 +1191,7 @@ static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
     if (s->state == COGO_SCHED_STOPPED) {
         cogo_os_mu_unlock(&cogo_g_lock);
         if (t) {
-            free(t->stack);
+            stack_release(t->stack);
             free(t);
         }
         set_errf("go: scheduler is stopped");
@@ -1380,7 +1451,7 @@ cogo_result cogo_task_cancel(cogo_id task_id)
         cogo_tsan_fiber_free(to_free->tsan_fiber);
 #endif
         if (to_free->stack) {
-            free(to_free->stack);
+            stack_release(to_free->stack);
         }
         free(to_free);
     }
@@ -1428,6 +1499,7 @@ cogo_suspend_token cogo_suspend(void)
     cogo_os_mu_lock(&cogo_g_lock);
     tok.task_id = self->id;
     tok.epoch = self->epoch;
+    self->suspended = 1;
     self->state = COGO_TASK_SUSPENDING;
     cogo_os_mu_unlock(&cogo_g_lock);
     atomic_fetch_add(&self->yield_count, 1);
@@ -1607,7 +1679,13 @@ cogo_us cogo_now_us(void)
         freq = f;
     }
     QueryPerformanceCounter(&c);
-    return (cogo_us)((uint64_t)c.QuadPart * 1000000ULL / (uint64_t)freq.QuadPart);
+    {
+        uint64_t q = (uint64_t)c.QuadPart;
+        uint64_t f = (uint64_t)freq.QuadPart;
+        /* Split before scaling: (q * 1e6) overflowed after ~21 days at
+         * 10 MHz and ~9 days at 24 MHz, making the monotonic clock wrap. */
+        return (cogo_us)((q / f) * 1000000ULL + ((q % f) * 1000000ULL) / f);
+    }
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1666,9 +1744,18 @@ cogo_result cogo_shutdown(void)
     if (needs_stop) {
         cogo_scheduler_stop(d);
     }
-    /* workers joined (or were never started): nothing can still be parked
-     * inside a destroyed impl's mu_lock - the graveyard is safe to reap. */
-    cogo_sync_zomb_reap();
+    /* The shared sync graveyard can only be reaped once no worker of any
+     * scheduler can still be parked on a destroyed impl's mu. Default
+     * workers are joined above; custom schedulers are the caller's to stop
+     * (shutdown only owns the default one). If any is still running, keep
+     * the zombies allocated until process exit rather than free memory a
+     * live worker may still wake on. */
+    cogo_os_mu_lock(&cogo_g_lock);
+    int custom_alive = (g_custom_running > 0);
+    cogo_os_mu_unlock(&cogo_g_lock);
+    if (!custom_alive) {
+        cogo_sync_zomb_reap();
+    }
     /* every scheduler is stopped and joined: no settle can run anymore;
      * each worker drained its TLS stack cache at exit */
     return COGO_OK;

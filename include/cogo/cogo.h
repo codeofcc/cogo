@@ -28,9 +28,9 @@ COGO_EXPORT cogo_scheduler *cogo_default_scheduler(void);   /* [ANY] */
 COGO_EXPORT cogo_scheduler *cogo_scheduler_create(void);
 
 /* [ANY] min_threads: 0 -> number of CPU cores.
- * max_threads: 0 -> == min_threads. If max > min, the scheduler may grow
- * its thread pool when a coroutine blocks a thread for longer than
- * options.cycle_timeout_us. Upper bound is COGO_MAX_THREADS.
+ * max_threads: 0 -> == min_threads. v0.1 runs a fixed pool of min_threads
+ * (max_threads is validated and stored, dynamic growth lands later).
+ * Upper bound is COGO_MAX_THREADS.
  *
  * Returns COGO_OK, or COGO_EBADSTATE if already started/shut down,
  * COGO_EINVAL for min_threads < 1 or max < min.
@@ -42,8 +42,8 @@ COGO_EXPORT cogo_result cogo_scheduler_start(cogo_scheduler *s,
                                              int min_threads, int max_threads);
 
 /* [ANY] Convenience for the default scheduler.
- * `cores` is filled with the value actually used (so a caller that wants
- * `cores * 2` can compute it without calling sysconf itself). */
+ * `cores_out` (when non-NULL) is filled with the worker count actually used:
+ * the started pool's thread count on COGO_OK, 0 on failure. */
 COGO_EXPORT cogo_result cogo_start(int min_threads, int max_threads,
                                    int *cores_out /* may be NULL */);
 
@@ -122,6 +122,9 @@ COGO_EXPORT cogo_id cogo_spawn_thread(cogo_task_fn fn, void *ctx);
  *   - suspended on a wait      -> it wakes with COGO_ECANCELED from that wait
  *   - actively executing       -> COGO_OK, but it runs to completion.
  *                                  Use cogo_task_canceled() to notice.
+ * The queued/active boundary is linearized with worker dispatch: a cancel
+ * that observes "queued" guarantees the body never starts; once a worker
+ * has claimed the task it is "active" and returns COGO_OK on that path too.
  * COGO_ENOENT if the task already finished. */
 COGO_EXPORT cogo_result cogo_task_cancel(cogo_id task_id);
 
@@ -249,7 +252,9 @@ COGO_EXPORT cogo_suspend_token cogo_self_token(void);
 
 /* [ANY] cogo_wakeup without the `then` trampoline: resume the parked
  * coroutine immediately on the caller's thread. Same one-shot contract
- * and return value as cogo_wakeup(token, NULL, NULL). Internal emitters
+ * and return value as cogo_wakeup(token, NULL, NULL). If the target is
+ * still RUNNING, the wake is recorded in its wake_flag and its next
+ * suspend returns immediately (pre-suspend delivery). Internal emitters
  * (timer dispatch, sync primitives) use this for guaranteed delivery. */
 COGO_EXPORT int cogo_wakeup_now(cogo_suspend_token token);
 
