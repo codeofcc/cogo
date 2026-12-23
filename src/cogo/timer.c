@@ -6,14 +6,19 @@
  *   - WAKE entries wake a suspended coroutine (cogo_wakeup_now) - these are
  *     how suspend_until/for, sleep_*, and the pacer get their deadline.
  *
- * Driver: each timer set owns one dedicated thread parked in
- * timed wait on the nearest deadline (os.h). v0.1 note: timer.h
- * describes alone_thread(0) as "run from a scheduler thread"; this
- * implementation always uses the dedicated thread (the alone=1 shape),
- * because folding dispatch into the scheduler worker loop is a scheduler
- * change that lands with the reactor milestone. The flag is recorded and
- * validated, dispatch behaviour is identical, and the dedicated thread is
- * always correct - just not always optimal.
+ * Driver: on Linux full-library builds each timer set creates a timerfd
+ * registered on reactor 0 of the shared epoll reactor in netio.c; the
+ * reactor callback drains the timerfd, dispatches due entries and re-arms
+ * for the next heap top (no per-set thread). On Windows each timer set
+ * registers a poll node with the process-wide IOCP hub
+ * (win_iocp_internal.c, shared with file and socket completions); the hub
+ * reactor dispatches due entries and folds the nearest deadline into its
+ * GQCS/control-event timeout (no per-set thread). Core-only builds that do
+ * not link netio.c/win_iocp_internal.c, and other platforms, fall back to
+ * one dedicated thread per timer set parked in timed wait on the nearest
+ * deadline (os.h). timer.h alone_thread(0) is still recorded but dispatch
+ * shape is the same either way in v0.1; the flag is validated, and the
+ * fallback thread remains available for every build.
  *
  * Lock ordering: ts->mu -> cogo_g_lock, one-way (dispatch calls
  * cogo_go / cogo_wakeup_now which take g_lock; nothing under g_lock ever
@@ -23,6 +28,11 @@
  * (cogo_now_us), and a wall-clock step must not fire every timer early or
  * never.
  */
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1 /* timerfd_* declarations */
+#endif
+#endif
 #define _POSIX_C_SOURCE 200809L /* pthread_condattr_setclock */
 
 #include "cogo/timer.h"
@@ -36,8 +46,36 @@
 #include "internal.h"
 #include "os.h"
 
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__BIONIC__)
+#include <sys/epoll.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
+#include "reactor_internal.h"
+#define COGO_TIMER_SHARED_REACTOR 1
+/* Weak so core-only builds/tests that do not link netio.c keep the
+ * dedicated timer thread; full library builds resolve these to netio.c's
+ * shared epoll reactor (reactor 0). */
+extern int cogo_reactor_source_add(cogo_reactor_source *src)
+    __attribute__((weak));
+extern void cogo_reactor_source_del(cogo_reactor_source *src)
+    __attribute__((weak));
+#else
+#define COGO_TIMER_SHARED_REACTOR 0
+#endif
+
+/* Windows: timer sets poll their heap top from the process-wide IOCP hub
+ * reactor (win_iocp_internal.c); no per-set OS thread is created.  The
+ * dedicated timer_thread below stays as the fallback when the hub cannot
+ * start. */
+#if defined(_WIN32)
+#include "win_iocp_internal.h"
+#define COGO_TIMER_IOCP_HUB 1
+#else
+#define COGO_TIMER_IOCP_HUB 0
+#endif
+
 /* ---------------------------------------------------------------- */
-/* timer set: min-heap of entries + dedicated dispatch thread        */
+/* timer set: min-heap of entries + shared-reactor (or thread) driver */
 /* ---------------------------------------------------------------- */
 
 enum { TENTRY_PUBLIC = 0, TENTRY_WAKE = 1 };
@@ -64,6 +102,15 @@ struct cogo_timer_set {
     int stopping;
     int alone; /* recorded; see v0.1 note at the top */
     cogo_scheduler *sched; /* owning scheduler (NULL -> default) */
+#if COGO_TIMER_SHARED_REACTOR
+    int timerfd;       /* -1 until the shared reactor driver is armed */
+    int shared_driver; /* 1 while rsrc is registered on reactor 0 */
+    cogo_reactor_source rsrc;
+#endif
+#if COGO_TIMER_IOCP_HUB
+    int hub_driver; /* 1 while hub_node is polled by the IOCP hub reactor */
+    cogo_win_iocp_timer_node hub_node; /* immutable list link, never freed */
+#endif
 
     uint64_t next_id; /* monotonic, never reused -> epoch stays 0 */
     size_t pending;   /* scheduled, not yet fired, not canceled */
@@ -136,7 +183,92 @@ static void abs_timespec_us(cogo_us us, struct timespec *out)
     out->tv_nsec = (long)((us % 1000000) * 1000);
 }
 
-/* Dedicated timer thread body (alone-thread mode): wait on the cv until
+#if COGO_TIMER_SHARED_REACTOR
+/*
+ * Arm the shared reactor's timerfd for the current heap top (or disarm it
+ * when the heap is empty).  Caller holds ts->mu.  Deadlines are monotonic
+ * microseconds; timerfd takes a relative monotonic interval, so a due or
+ * past deadline arms 1ns rather than 0 (0 would disarm the timer).
+ */
+static void timer_shared_arm_locked(cogo_timer_set *ts)
+{
+    if (!ts->shared_driver || ts->timerfd < 0) {
+        return;
+    }
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    if (!ts->stopping && ts->heap_len > 0) {
+        cogo_us now = cogo_now_us();
+        cogo_us d = (ts->heap[0]->at_us > now) ? ts->heap[0]->at_us - now : 0;
+        if (d <= 0) {
+            its.it_value.tv_nsec = 1;
+        } else {
+            its.it_value.tv_sec = (time_t)(d / 1000000);
+            its.it_value.tv_nsec = (long)((d % 1000000) * 1000);
+        }
+    }
+    (void)timerfd_settime(ts->timerfd, 0, &its, NULL);
+}
+#endif
+
+/* Wake the current driver after the heap top may have changed.  Shared
+ * mode re-arms timerfd; thread mode broadcasts the condvar. */
+static void ts_rearm_locked(cogo_timer_set *ts)
+{
+#if COGO_TIMER_IOCP_HUB
+    if (ts->hub_driver) {
+        cogo_win_iocp_kick();
+        return;
+    }
+#endif
+#if COGO_TIMER_SHARED_REACTOR
+    if (ts->shared_driver) {
+        timer_shared_arm_locked(ts);
+        return;
+    }
+#endif
+    cogo_os_cv_bcast(&ts->cv);
+}
+
+/* Dispatch every due entry.  Stays under ts->mu on purpose (except the
+ * PUBLIC cogo_go_with publish, matching the original timer thread): the
+ * pop + wake must be atomic with respect to cancel() so that
+ * suspend_until can trust cancel()'s 1/0 as "timer fired or not".
+ * ts->mu -> g_lock is a one-way order (see top). */
+static void ts_dispatch_due_locked(cogo_timer_set *ts)
+{
+    cogo_us now = cogo_now_us();
+    while (ts->heap_len > 0 && ts->heap[0]->at_us <= now) {
+        tentry *e = ts->heap[0];
+        ts->heap[0] = ts->heap[ts->heap_len - 1];
+        ts->heap_len--;
+        heap_sift_down(ts->heap, ts->heap_len, 0);
+
+        if (e->canceled) {
+            free(e);
+            continue;
+        }
+        ts->pending--;
+        if (e->kind == TENTRY_PUBLIC) {
+            cogo_os_mu_unlock(&ts->mu);
+            cogo_go_opts opts;
+            memset(&opts, 0, sizeof(opts));
+            opts.scheduler = ts->sched;
+            cogo_go_with(&opts, e->u.pub.fn, e->u.pub.ctx);
+            free(e);
+            cogo_os_mu_lock(&ts->mu);
+            if (ts->stopping) {
+                break;
+            }
+        } else {
+            cogo_wakeup_now(e->u.tok); /* guaranteed delivery */
+            free(e);
+        }
+        now = cogo_now_us();
+    }
+}
+
+/* Dedicated timer thread body (alone-thread fallback): wait on the cv until
  * the earliest at_us, dispatch due entries as coroutines, exit when
  * stopping. Freed heap entries on the way out. */
 static void *timer_thread(void *arg)
@@ -177,42 +309,78 @@ static void *timer_thread(void *arg)
         if (r != ETIMEDOUT && r != 0) {
             continue; /* spurious: re-read the heap top */
         }
-
-        /* Dispatch everything due. Stays under ts->mu on purpose: the
-         * pop + wake must be atomic with respect to cancel() so that
-         * suspend_until can trust cancel()'s 1/0 as "timer fired or
-         * not". ts->mu -> g_lock is a one-way order (see top). */
-        cogo_us now = cogo_now_us();
-        while (ts->heap_len > 0 && ts->heap[0]->at_us <= now) {
-            tentry *e = ts->heap[0];
-            ts->heap[0] = ts->heap[ts->heap_len - 1];
-            ts->heap_len--;
-            heap_sift_down(ts->heap, ts->heap_len, 0);
-
-            if (e->canceled) {
-                free(e);
-                continue;
-            }
-            ts->pending--;
-            if (e->kind == TENTRY_PUBLIC) {
-                cogo_os_mu_unlock(&ts->mu);
-                cogo_go_opts opts;
-                memset(&opts, 0, sizeof(opts));
-                opts.scheduler = ts->sched;
-                cogo_go_with(&opts, e->u.pub.fn, e->u.pub.ctx);
-                free(e);
-                cogo_os_mu_lock(&ts->mu);
-            } else {
-                cogo_wakeup_now(e->u.tok); /* guaranteed delivery */
-                free(e);
-            }
-            now = cogo_now_us();
-        }
+        ts_dispatch_due_locked(ts);
     }
     ts_free_all_locked(ts);
     cogo_os_mu_unlock(&ts->mu);
     return NULL;
 }
+
+#if COGO_TIMER_SHARED_REACTOR
+/* Shared-reactor callback: timerfd readability on reactor 0.  Drains the
+ * expiration count, dispatches due entries, re-arms for the next top. */
+static void timer_shared_cb(void *arg)
+{
+    cogo_timer_set *ts = (cogo_timer_set *)arg;
+    cogo_os_mu_lock(&ts->mu);
+    if (ts->stopping || !ts->shared_driver || ts->timerfd < 0) {
+        cogo_os_mu_unlock(&ts->mu);
+        return;
+    }
+    for (;;) {
+        uint64_t exp = 0;
+        ssize_t r = read(ts->timerfd, &exp, sizeof(exp));
+        if (r == (ssize_t)sizeof(exp)) {
+            continue;
+        }
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    ts_dispatch_due_locked(ts);
+    if (!ts->stopping) {
+        timer_shared_arm_locked(ts);
+    }
+    cogo_os_mu_unlock(&ts->mu);
+}
+#endif
+
+#if COGO_TIMER_IOCP_HUB
+/* IOCP-hub callback for one timer set: runs on the shared hub reactor thread.
+ * Dispatches due entries and reports the wait until the next heap top so the
+ * reactor's GQCS/control-event timeout wakes precisely for this set.  The set
+ * must stay alive for the process lifetime because hub_node remains linked
+ * after cogo_timer_set_stop() (stop clears hub_driver so this becomes a
+ * no-op).  Caller (hub) holds no timer locks; ts->mu -> g_lock order holds
+ * because ts_dispatch_due_locked is the same dispatch path as the thread. */
+static void timer_hub_poll(void *arg, unsigned long long *next_wait_ms)
+{
+    cogo_timer_set *ts = (cogo_timer_set *)arg;
+    cogo_os_mu_lock(&ts->mu);
+    if (ts->hub_driver && !ts->stopping) {
+        ts_dispatch_due_locked(ts);
+        if (!ts->stopping && ts->heap_len > 0) {
+            cogo_us now = cogo_now_us();
+            cogo_us top = ts->heap[0]->at_us;
+            unsigned long long ms;
+            if (top <= now) {
+                ms = 0;
+            } else {
+                uint64_t d = (uint64_t)top - (uint64_t)now;
+                ms = d / 1000 + ((d % 1000) ? 1 : 0);
+            }
+            if (ms > 0x7FFFFFFFULL) {
+                ms = 0x7FFFFFFFULL;
+            }
+            if (ms < *next_wait_ms) {
+                *next_wait_ms = ms;
+            }
+        }
+    }
+    cogo_os_mu_unlock(&ts->mu);
+}
+#endif
 
 /* cv with CLOCK_MONOTONIC so an NTP/step never moves a timer wait. */
 static void condattr_monotonic(cogo_os_cv *cv)
@@ -240,16 +408,53 @@ static cogo_timer_set *ts_create_locked(cogo_scheduler *sched)
     ts->sched = sched;
     cogo_os_mu_init(&ts->mu);
     condattr_monotonic(&ts->cv);
+#if COGO_TIMER_SHARED_REACTOR
+    ts->timerfd = -1;
+#endif
     return ts;
 }
 
-/* Spawn the dedicated timer thread if not alive (ts->mu held); 0 ok,
- * -1 on thread-create failure. */
+/* Start a timer driver if not alive (ts->mu held); 0 ok, -1 on failure.
+ * Windows builds prefer the process-wide IOCP hub poll node (no dedicated
+ * thread); Linux/full-library builds prefer the shared reactor's timerfd
+ * (no dedicated thread); core-only builds without the hub/netio.c, and other
+ * platforms, fall back to the dedicated timer thread. */
 static int ts_spawn_thread_locked(cogo_timer_set *ts)
 {
     if (ts->thread_alive) {
         return 0;
     }
+#if COGO_TIMER_IOCP_HUB
+    if (ts->hub_driver) {
+        return 0;
+    }
+    if (cogo_win_iocp_start() == 0) {
+        ts->hub_driver = 1;
+        cogo_win_iocp_timer_register(&ts->hub_node, ts, timer_hub_poll);
+        return 0;
+    }
+#endif
+#if COGO_TIMER_SHARED_REACTOR
+    if (ts->shared_driver) {
+        return 0;
+    }
+    if (cogo_reactor_source_add != NULL && cogo_reactor_source_del != NULL) {
+        int fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (fd >= 0) {
+            memset(&ts->rsrc, 0, sizeof(ts->rsrc));
+            ts->rsrc.fd = fd;
+            ts->rsrc.events = EPOLLIN;
+            ts->rsrc.cb = timer_shared_cb;
+            ts->rsrc.arg = ts;
+            if (cogo_reactor_source_add(&ts->rsrc) == 0) {
+                ts->timerfd = fd;
+                ts->shared_driver = 1;
+                return 0;
+            }
+            close(fd);
+        }
+    }
+#endif
     if (cogo_os_thread_create(&ts->thread, timer_thread, ts) != 0) {
         return -1;
     }
@@ -289,8 +494,9 @@ COGO_EXPORT cogo_result cogo_timer_set_alone_thread(cogo_timer_set *ts, int alon
         return COGO_EINVAL;
     }
     cogo_os_mu_lock(&ts->mu);
-    ts->alone = alone; /* recorded; dispatch shape is the dedicated
-                        * thread either way in v0.1 - see top comment */
+    ts->alone = alone; /* recorded; dispatch shape is the timerfd driver on
+                        * Linux shared-reactor builds, or the fallback
+                        * dedicated thread - see top comment */
     cogo_os_mu_unlock(&ts->mu);
     return COGO_OK;
 }
@@ -302,6 +508,16 @@ COGO_EXPORT cogo_result cogo_timer_set_stop(cogo_timer_set *ts)
     }
     cogo_os_mu_lock(&ts->mu);
     int alive = ts->thread_alive;
+#if COGO_TIMER_IOCP_HUB
+    int hub = ts->hub_driver;
+    ts->hub_driver = 0;
+#endif
+#if COGO_TIMER_SHARED_REACTOR
+    int shared = ts->shared_driver;
+    int shared_fd = ts->timerfd;
+    ts->shared_driver = 0;
+    ts->timerfd = -1;
+#endif
     ts->stopping = 1;
     /* Cancel every pending entry; for WAKE entries (coroutine deadline
      * waits) also deliver the wake now, otherwise a coroutine parked in
@@ -323,6 +539,25 @@ COGO_EXPORT cogo_result cogo_timer_set_stop(cogo_timer_set *ts)
     cogo_os_cv_bcast(&ts->cv);
     cogo_os_mu_unlock(&ts->mu);
 
+#if COGO_TIMER_IOCP_HUB
+    if (hub) {
+        /* The node stays linked in the hub's process-lifetime timer list;
+         * timer_hub_poll sees hub_driver == 0 and ignores the set.  Wake the
+         * reactor so it drops this set's deadline from its next wait.  The
+         * timer set itself must remain allocated (owned by its scheduler). */
+        cogo_win_iocp_kick();
+    }
+#endif
+#if COGO_TIMER_SHARED_REACTOR
+    if (shared) {
+        cogo_reactor_source_del(&ts->rsrc);
+        /* Keep rsrc.cb/arg intact: the reactor may still be holding a
+         * stale epoll event that reads them after source_del. */
+        if (shared_fd >= 0) {
+            close(shared_fd);
+        }
+    }
+#endif
     if (alive) {
         cogo_os_thread_join(ts->thread);
         ts->thread_alive = 0;
@@ -398,7 +633,7 @@ static cogo_timer_id timer_add(cogo_timer_set *ts, cogo_us at_us, int kind,
     heap_sift_up(ts->heap, ts->heap_len - 1);
     ts->pending++;
     if (was_top) {
-        cogo_os_cv_bcast(&ts->cv); /* wake the driver to the new top */
+        ts_rearm_locked(ts); /* wake the driver to the new top */
     }
     uint64_t id = e->id;
     cogo_os_mu_unlock(&ts->mu);
@@ -451,6 +686,9 @@ COGO_EXPORT int cogo_timer_cancel(cogo_timer_set *ts, cogo_timer_id id)
         if (ts->heap[i]->id == id.id && !ts->heap[i]->canceled) {
             ts->heap[i]->canceled = 1;
             ts->pending--;
+            if (i == 0) {
+                ts_rearm_locked(ts);
+            }
             cogo_os_mu_unlock(&ts->mu);
             return 1; /* cancelled before it started running */
         }
@@ -479,7 +717,7 @@ COGO_EXPORT int cogo_timer_reschedule(cogo_timer_set *ts, cogo_timer_id id,
             }
             heap_sift_down(ts->heap, ts->heap_len, j);
             if (ts->heap[0] == e || was_top) {
-                cogo_os_cv_bcast(&ts->cv);
+                ts_rearm_locked(ts);
             }
             cogo_os_mu_unlock(&ts->mu);
             return 1;

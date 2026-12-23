@@ -75,6 +75,26 @@ cogo_result  cogo_us  cogo_ms  cogo_id  cogo_options  cogo_go_opts
 cogo_suspend_token  cogo_timer_id  cogo_io_event  cogo_libc_hooks
 ```
 
+### Enabling hooks
+
+Hooks are opt-in and selected by a bitmask target (`0` = none, `2` = network,
+`4` = file, `6` = both):
+
+```c
+#include "cogo/cogo.h"
+#include "cogo/netio.h"
+
+cogo_hook_install(COGO_HOOK_TARGET_NET);  /* POSIX: libc socket/poll hooks */
+cogo_hook_install(COGO_HOOK_TARGET_FILE); /* Linux: io_uring file hooks; Windows: IOCP */
+/* COGO_HOOK_TARGET_ALL (6) asks for both; returns EUNSUPPORTED when the
+ * requested backend is unavailable on this platform, including Linux kernels
+ * without io_uring (5.1+). */
+cogo_hook_install(COGO_HOOK_TARGET_NONE); /* explicit API only */
+```
+
+`cogo_hook_install(target)` is process-wide, idempotent and must be called before
+starting coroutines/I/O. `cogo_netio_uninstall()` detaches the hooks.
+
 ### The calling-context contract
 
 Every function is tagged. This is the main way to get a port wrong.
@@ -107,8 +127,7 @@ take the same lock a coroutine holds. Non-negotiable for a media player.
    `usleep()` macro that only works if the hook layer happens to be compiled in.
 6. **Netio is not optional**, because ffmpeg blocks inside `recv`/`read`/`poll`
    and no explicit-API-only design can rescue a scheduler thread from that.
-   Hook mode is explicit (`AUTO/DYNAMIC/STATIC/NONE`) — the predecessor's
-   heuristic misclassified Android and shipped a broken build.
+   Hook target is explicit (`cogo_hook_install(COGO_HOOK_TARGET_NONE/ NET/ FILE/ ALL)`) — the predecessor's static-link heuristic misclassified Android and shipped a broken build.
 7. **Every wait has a cancelable deadline** (`cogo_deadline`), including for
    hooked libc calls made by third-party code you cannot edit.
 8. **One waiter per (fd, event set)** → `COGO_EBUSY`. A reactor cannot promise

@@ -26,6 +26,9 @@
 #else
 #include <unistd.h>
 #endif
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 /* ------------------------------------------------------------------ */
 /* globals                                                             */
@@ -135,14 +138,122 @@ static COGO_THREAD_LOCAL cogo_stack_node *tls_stack_fl;
 static COGO_THREAD_LOCAL unsigned tls_stack_n;
 static COGO_THREAD_LOCAL uint32_t tls_stack_fl_size;
 
-/* Drain the per-thread stack cache: worker exit and size-class switch. */
-static void stack_release(void *stack)
+static _Atomic int g_stat_enabled = 1;            /* enable_task_stat snapshot */
+
+static int stat_on(void)
+{
+    return atomic_load_explicit(&g_stat_enabled, memory_order_relaxed);
+}
+
+static void stat_inc(_Atomic uint64_t *p)
+{
+    if (stat_on()) {
+        atomic_fetch_add_explicit(p, 1, memory_order_relaxed);
+    }
+}
+
+/* Page size for guard-page stacks (Linux; 0 elsewhere -> guard disabled). */
+static uint32_t stack_page_size(void)
+{
+#if defined(__linux__)
+    long p = sysconf(_SC_PAGESIZE);
+    return p > 0 ? (uint32_t)p : 4096u;
+#else
+    return 0;
+#endif
+}
+
+/* Guard pages are a property of the built-in stack allocator: custom
+ * stack_malloc_fn callers own their mapping/protection. Linux only. */
+static int stack_guard_pages(void)
+{
+#if defined(__linux__)
+    if (g_options.protect_stack_page > 0 && !g_options.stack_malloc_fn) {
+        return g_options.protect_stack_page;
+    }
+#else
+    (void)0;
+#endif
+    return 0;
+}
+
+static uint32_t stack_guard_bytes(void)
+{
+    int g = stack_guard_pages();
+    if (g <= 0) {
+        return 0;
+    }
+    uint64_t b = (uint64_t)g * (uint64_t)stack_page_size();
+    return b > UINT32_MAX ? UINT32_MAX : (uint32_t)b;
+}
+
+/* Requested stack bytes -> page-rounded usable bytes (guard layout). */
+static uint32_t stack_guard_usable(uint32_t size)
+{
+    uint32_t page = stack_page_size();
+    if (page == 0) {
+        return size;
+    }
+    uint64_t r = ((uint64_t)size + page - 1u) / page * page;
+    return r > UINT32_MAX ? 0 : (uint32_t)r;
+}
+
+/* Total mapping bytes: usable rounded up + guard pages at the low end. */
+static uint32_t stack_guard_total(uint32_t size)
+{
+    int g = stack_guard_pages();
+    if (g <= 0) {
+        return size;
+    }
+    uint32_t usable = stack_guard_usable(size);
+    if (usable == 0) {
+        return 0;
+    }
+    uint64_t total = (uint64_t)usable + (uint64_t)g * stack_page_size();
+    return total > UINT32_MAX ? 0 : (uint32_t)total;
+}
+
+/* Allocate a guarded stack mapping (PROT_NONE low pages). NULL on failure. */
+static void *stack_mmap_guarded(uint32_t total)
+{
+#if defined(__linux__)
+    uint32_t guard = stack_guard_bytes();
+    if (guard == 0 || total <= guard) {
+        return NULL;
+    }
+    void *p = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        return NULL;
+    }
+    if (mprotect(p, guard, PROT_NONE) != 0) {
+        munmap(p, total);
+        return NULL;
+    }
+    return p;
+#else
+    (void)total;
+    return NULL;
+#endif
+}
+
+/* Free a raw stack allocation (no TLS cache; caller is settle/cancel/rollback).
+ * total == 0 falls back to stack_size-class free when unknown (legacy path). */
+static void stack_release_sized(void *stack, uint32_t total)
 {
     if (!stack) {
         return;
     }
     if (g_options.stack_malloc_fn && g_options.stack_free_fn) {
         g_options.stack_free_fn(stack);
+    } else if (stack_guard_pages() > 0) {
+#if defined(__linux__)
+        if (total > 0) {
+            munmap(stack, total);
+            return;
+        }
+#endif
+        free(stack);
     } else {
         free(stack);
     }
@@ -153,7 +264,7 @@ static void tls_stack_drop_all(void)
     cogo_stack_node *n = tls_stack_fl;
     while (n) {
         cogo_stack_node *nx = n->next;
-        free(n);
+        stack_release_sized(n, n->size);
         n = nx;
     }
     tls_stack_fl = NULL;
@@ -191,7 +302,7 @@ static void tls_stack_put(void *stack, uint32_t size)
         tls_stack_n++;
         tls_stack_fl_size = size;
     } else {
-        free(n);
+        stack_release_sized(n, size);
     }
 }
 
@@ -200,6 +311,8 @@ static void lazy_init_locked(void)
 {
     if (g_lib_state == LIB_UNINIT) {
         cogo_options_init(&g_options);
+        atomic_store_explicit(&g_stat_enabled, g_options.enable_task_stat,
+                              memory_order_relaxed);
         g_lib_state = LIB_READY;
     }
 }
@@ -302,6 +415,7 @@ static void runq_fifo_push(cogo_runq *q, cogo_task *t)
         q->head = t;
     }
     q->tail = t;
+    q->len++;
 }
 
 /* FIFO pop: take the head (NULL when empty). */
@@ -314,6 +428,9 @@ static cogo_task *runq_fifo_pop(cogo_runq *q)
     q->head = t->qnext;
     if (!q->head) {
         q->tail = NULL;
+    }
+    if (q->len > 0) {
+        q->len--;
     }
     t->qnext = NULL;
     return t;
@@ -566,7 +683,7 @@ static void task_tramp(cogo_transfer t)
      * done + canceled <= created (observed live: smoke_sync "done+canceled
      * <= created" failed on every run since the cancel-stats went in). */
     if (!self->canceled) {
-        atomic_fetch_add(&g_stat_done, 1);
+        stat_inc(&g_stat_done);
     }
     cogo_os_mu_unlock(&cogo_g_lock);
 
@@ -615,8 +732,8 @@ static void worker_settle_locked(cogo_scheduler *s, cogo_task *S,
         cogo_tsan_fiber_free(S->tsan_fiber);
 #endif
         if (S->stack) {
-            if (g_options.stack_malloc_fn) {
-                stack_release(S->stack); /* stack_free_fn paired with malloc */
+            if (g_options.stack_malloc_fn || stack_guard_pages() > 0) {
+                stack_release_sized(S->stack, S->stack_total);
             } else {
                 tls_stack_put(S->stack, S->stack_size);
             }
@@ -637,12 +754,12 @@ static void worker_settle_locked(cogo_scheduler *s, cogo_task *S,
 }
 
 /* Worker main loop: pop (settle first, park when empty) - the full pop/
- * park/settle protocol is documented on the runq invariants above. */
+ * park/settle protocol is documented on the runq invariants above.
+ * arg is copied immediately: spawned workers point into s->worker_args
+ * (freed in stop after joins); start_here passes a local because stop
+ * cannot join the caller and may free worker_args while it drains. */
 static void *worker_main(void *arg)
 {
-    /* arg points into the start-owned worker_arg[] (s->worker_args);
-     * the array is freed in scheduler_stop / the start rollback path
-     * after every worker has been joined - never here. */
     worker_arg wa = *(worker_arg *)arg;
     cogo_scheduler *s = wa.s;
     tls_worker_id = wa.idx;
@@ -672,7 +789,11 @@ static void *worker_main(void *arg)
          * CAS + own-FIFO mu + steal), none of which need g_lock. Keeping
          * the g_lock window to settle+assemble only minimizes hold time
          * and therefore contention with the producers' go() path. */
-        cogo_task *T = runq_try_pop(s, wa.idx, wa.nt);
+        int nt = atomic_load_explicit(&s->nthreads_live, memory_order_acquire);
+        if (nt <= 0) {
+            nt = wa.nt; /* startup/rollback snapshot fallback */
+        }
+        cogo_task *T = runq_try_pop(s, wa.idx, nt);
         if (!T) {
             /* About to park: reconcile the pending settle FIRST. A
              * wakeup landing while the task is SUSPENDING sets wake_flag
@@ -685,7 +806,7 @@ static void *worker_main(void *arg)
                 settled = NULL;
                 cogo_os_mu_unlock(&cogo_g_lock);
             }
-            T = runq_pop(s, wa.idx, wa.nt);
+            T = runq_pop(s, wa.idx, nt);
             if (!T) {
                 /* NULL only when stopped and drained (runq_pop parks
                  * internally otherwise) */
@@ -743,9 +864,14 @@ static void *worker_main(void *arg)
          * cache (fill_task_stack): T is RUNNING, exclusively owned by
          * this worker, so the racy fields are safe to write unlocked. */
         if (!T->stack) {
-            T->stack = tls_stack_take(T->stack_size);
-            if (!T->stack) {
-                T->stack = malloc(T->stack_size);
+            uint32_t guard_bytes = stack_guard_bytes();
+            if (stack_guard_pages() > 0) {
+                T->stack = stack_mmap_guarded(T->stack_total);
+            } else {
+                T->stack = tls_stack_take(T->stack_size);
+                if (!T->stack) {
+                    T->stack = malloc(T->stack_size);
+                }
             }
             if (!T->stack) {
                 /* stack OOM: retire without running; waiters observe
@@ -756,9 +882,9 @@ static void *worker_main(void *arg)
                 T->epoch++;
                 reg_remove_locked(T);
                 T->sched->live--; /* atomic */
-                atomic_fetch_add(&g_stat_canceled, 1);
+                stat_inc(&g_stat_canceled);
                 cogo_os_mu_unlock(&cogo_g_lock);
-                stack_release(T->stack);
+                stack_release_sized(T->stack, T->stack_total);
                 free(T);
                 tls_task = NULL;
                 tls_sched = NULL;
@@ -767,21 +893,387 @@ static void *worker_main(void *arg)
                 settled = NULL;
                 continue;
             }
-            T->handle = cogo_ctx_make((char *)T->stack + T->stack_size,
-                                      T->stack_size, task_tramp);
+            T->handle = cogo_ctx_make((char *)T->stack + T->stack_total,
+                                      T->stack_total - guard_bytes, task_tramp);
 #if defined(COGO_TSAN)
             T->tsan_fiber = cogo_tsan_fiber_new();
 #endif
         }
         cogo_fctx h = T->handle;
 
+        /* Dispatcher probe: mark the worker busy inside this jump and
+         * refresh the tick at entry/return. A coroutine that spins without
+         * yielding past cycle_timeout_us is what the dispatcher treats as
+         * a blocked worker. */
+        atomic_store_explicit(&s->mark_tick[wa.idx], cogo_now_us(),
+                              memory_order_relaxed);
+        atomic_store_explicit(&s->worker_running[wa.idx], 1,
+                              memory_order_release);
         back = cogo_ctx_jump(h, T, COGO_TSAN_FIBER_OF(T));
+        atomic_store_explicit(&s->worker_running[wa.idx], 0,
+                              memory_order_release);
         /* back from the task: parked, yielded, or finished - the loop
          * top re-locks and settles it together with the next pop. */
     }
+    atomic_store(&s->worker_running[wa.idx], 0);
     tls_stack_drop_all();
     /* tls_worker_fiber is the implicit fiber of this OS thread - TSan
      * owns its lifetime; nothing to free here. */
+    /* Leave no worker identity behind: in start_here mode this is the
+     * caller's long-lived OS thread and must be a plain thread again once
+     * worker_main returns. Spawned workers die right after this anyway. */
+    tls_worker_id = -1;
+    tls_worker_sch = NULL;
+#if defined(COGO_TSAN)
+    tls_worker_fiber = NULL;
+#endif
+    if (wa.idx == 0 && s->external_worker) {
+        /* Wake scheduler_stop(), which cannot join this thread: it waits
+         * for worker0_exited on qs[0] before freeing start-owned arrays. */
+        cogo_os_mu_lock(&s->qs[0].mu);
+        s->worker0_exited = 1;
+        cogo_os_cv_bcast(&s->worker0_cv);
+        cogo_os_mu_unlock(&s->qs[0].mu);
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* dispatcher thread: blocking detection, pool growth, rebalancing    */
+/* ------------------------------------------------------------------ */
+
+/* Pop up to max FIFO entries (max == 0: the whole FIFO) into a detached
+ * singly-linked list. g_lock held by the caller; q->mu protects the FIFO. */
+static void runq_take_fifo_locked(cogo_scheduler *s, int src, int max,
+                                  cogo_task **oh, cogo_task **ot, int *oc)
+{
+    *oh = NULL;
+    *ot = NULL;
+    *oc = 0;
+    cogo_runq *q = &s->qs[src];
+    cogo_os_mu_lock(&q->mu);
+    cogo_task *first = q->head;
+    if (!first) {
+        cogo_os_mu_unlock(&q->mu);
+        return;
+    }
+    cogo_task *last = first;
+    int cnt = 1;
+    if (max == 0) {
+        while (last->qnext) {
+            last = last->qnext;
+            cnt++;
+        }
+    } else {
+        while (cnt < max && last->qnext) {
+            last = last->qnext;
+            cnt++;
+        }
+    }
+    q->head = last->qnext;
+    if (!q->head) {
+        q->tail = NULL;
+    }
+    q->len -= cnt;
+    if (q->len < 0) {
+        q->len = 0;
+    }
+    last->qnext = NULL;
+    cogo_os_mu_unlock(&q->mu);
+    *oh = first;
+    *ot = last;
+    *oc = cnt;
+}
+
+/* Approximate queued load for one worker: FIFO length + lane occupied. */
+static int runq_load_locked(cogo_scheduler *s, int idx)
+{
+    cogo_runq *q = &s->qs[idx];
+    int n;
+    cogo_os_mu_lock(&q->mu);
+    n = q->len;
+    cogo_os_mu_unlock(&q->mu);
+    if (atomic_load_explicit(&q->lane, memory_order_acquire) != NULL) {
+        n++;
+    }
+    return n;
+}
+
+/* Push a detached task list to worker target_idx (g_lock held). */
+static void runq_push_list_locked(cogo_scheduler *s, int target_idx,
+                                  cogo_task *list)
+{
+    while (list) {
+        cogo_task *nx = list->qnext;
+        runq_push_locked(s, target_idx, list, 1);
+        list = nx;
+    }
+}
+
+/* Spawn worker idx at startup or dispatcher growth (g_lock held, arrays
+ * already sized max_threads). Returns 0 on success. */
+static int spawn_worker_locked(cogo_scheduler *s, int idx)
+{
+    worker_arg *a = &((worker_arg *)s->worker_args)[idx];
+    a->s = s;
+    a->idx = idx;
+    a->nt = idx + 1;
+    atomic_store(&s->worker_running[idx], 0);
+    atomic_store(&s->mark_tick[idx], 0);
+    if (cogo_os_thread_create(&s->threads[idx], worker_main, a) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+/* Move queued coroutines off workers considered blocked onto active
+ * workers (the libgo DispatchBlocks shape). g_lock held. */
+static void dispatcher_dispatch_blocks_locked(cogo_scheduler *s,
+                                              const int *blocked, int nb,
+                                              const int *active, int na)
+{
+    if (nb <= 0 || na <= 0) {
+        return;
+    }
+    int rr = 0;
+    for (int b = 0; b < nb; b++) {
+        int src = blocked[b];
+        cogo_task *list = NULL;
+        cogo_task *tail = NULL;
+        cogo_task *lane = atomic_exchange_explicit(&s->qs[src].lane, NULL,
+                                                   memory_order_acquire);
+        if (lane) {
+            lane->qnext = NULL;
+            list = tail = lane;
+        }
+        cogo_task *fh = NULL, *ft = NULL;
+        int fn = 0;
+        runq_take_fifo_locked(s, src, 0, &fh, &ft, &fn);
+        if (fn > 0) {
+            if (!list) {
+                list = fh;
+                tail = ft;
+            } else {
+                tail->qnext = fh;
+                tail = ft;
+            }
+        }
+        while (list) {
+            cogo_task *nx = list->qnext;
+            int ti = active[rr % na];
+            rr++;
+            runq_push_locked(s, ti, list, 1);
+            list = nx;
+        }
+    }
+}
+
+/* Load balancing among active workers using load_balance_rate. g_lock held. */
+static void dispatcher_load_balance_locked(cogo_scheduler *s,
+                                           const int *active, int na,
+                                           float rate)
+{
+    if (na <= 1) {
+        return;
+    }
+    int loads[COGO_MAX_THREADS];
+    size_t total = 0;
+    int minload = 0;
+    for (int i = 0; i < na; i++) {
+        loads[i] = runq_load_locked(s, active[i]);
+        total += (size_t)loads[i];
+        if (i == 0 || loads[i] < minload) {
+            minload = loads[i];
+        }
+    }
+    if (total == 0) {
+        return;
+    }
+    size_t avg = total / (size_t)na;
+    if ((double)minload > (double)avg * (double)rate) {
+        return;
+    }
+    /* When avg floors to 0 (fewer queued tasks than workers), target 1
+     * task per worker instead of libgo's floor-0 thrash. */
+    int target_load = (int)avg;
+    if (target_load == 0) {
+        target_load = 1;
+    }
+    for (int guard = 0; guard < COGO_MAX_THREADS * 2; guard++) {
+        int hi = -1, hi_load = -1;
+        for (int i = 0; i < na; i++) {
+            if (loads[i] > target_load && loads[i] > hi_load) {
+                hi = i;
+                hi_load = loads[i];
+            }
+        }
+        if (hi < 0) {
+            break;
+        }
+        int lo = -1, lo_load = 0;
+        for (int i = 0; i < na; i++) {
+            if (loads[i] < target_load && (lo < 0 || loads[i] < lo_load)) {
+                lo = i;
+                lo_load = loads[i];
+            }
+        }
+        if (lo < 0) {
+            break;
+        }
+        int move = loads[hi] - target_load;
+        if (target_load - loads[lo] < move) {
+            move = target_load - loads[lo];
+        }
+        if (move <= 0) {
+            break;
+        }
+        cogo_task *fh = NULL, *ft = NULL;
+        int fn = 0;
+        runq_take_fifo_locked(s, active[hi], move, &fh, &ft, &fn);
+        if (fn < move) {
+            cogo_task *lane = atomic_exchange_explicit(
+                &s->qs[active[hi]].lane, NULL, memory_order_acquire);
+            if (lane) {
+                lane->qnext = NULL;
+                if (!fh) {
+                    fh = ft = lane;
+                } else {
+                    ft->qnext = lane;
+                    ft = lane;
+                }
+                fn++;
+            }
+        }
+        if (fn <= 0) {
+            break;
+        }
+        runq_push_list_locked(s, active[lo], fh);
+        loads[hi] -= fn;
+        loads[lo] += fn;
+    }
+}
+
+/* One dispatcher evaluation pass. */
+static void dispatcher_cycle(cogo_scheduler *s, const cogo_options *opt)
+{
+    uint32_t timeout = opt->cycle_timeout_us ? opt->cycle_timeout_us
+                                             : COGO_OPT_DEFAULT_CYCLE_TIMEOUT_US;
+    float rate = opt->load_balance_rate;
+    if (!(rate >= 0.0f && rate <= 1.0f)) {
+        rate = COGO_OPT_DEFAULT_LOAD_RATE;
+    }
+
+    cogo_os_mu_lock(&cogo_g_lock);
+    if (atomic_load_explicit(&s->state, memory_order_acquire)
+            != COGO_SCHED_RUNNING) {
+        cogo_os_mu_unlock(&cogo_g_lock);
+        return;
+    }
+    int n = s->nthreads;
+    if (n <= 0) {
+        cogo_os_mu_unlock(&cogo_g_lock);
+        return;
+    }
+    int blocked[COGO_MAX_THREADS];
+    int active[COGO_MAX_THREADS];
+    int nb = 0, na = 0;
+    cogo_us now = cogo_now_us();
+    for (int i = 0; i < n; i++) {
+        int running = atomic_load_explicit(&s->worker_running[i],
+                                           memory_order_acquire);
+        uint64_t tick = atomic_load(&s->mark_tick[i]);
+        int is_blocked = 0;
+        if (running) {
+            if (tick == 0) {
+                tick = (uint64_t)now;
+            }
+            if ((uint64_t)now > tick &&
+                (uint64_t)now - tick > (uint64_t)timeout) {
+                is_blocked = 1;
+            }
+        }
+        if (is_blocked) {
+            blocked[nb++] = i;
+        } else if (na < COGO_MAX_THREADS) {
+            active[na++] = i;
+        }
+    }
+
+    /* All workers blocked, queued work waiting, and headroom under
+     * max_threads: grow the pool by one worker this cycle (libgo
+     * DispatcherThread shape). The new worker steals queued coroutines
+     * (including the lanes moved below). */
+    if (na == 0 && n < s->max_threads && n < COGO_MAX_THREADS) {
+        size_t queued = 0;
+        for (int i = 0; i < n; i++) {
+            queued += (size_t)runq_load_locked(s, i);
+        }
+        if (queued > 0) {
+            int idx = n;
+            atomic_store_explicit(&s->nthreads_live, idx + 1,
+                                  memory_order_release);
+            if (spawn_worker_locked(s, idx) == 0) {
+                s->nthreads = idx + 1;
+                active[na++] = idx;
+                n++;
+            } else {
+                atomic_store_explicit(&s->nthreads_live, n,
+                                      memory_order_release);
+            }
+        }
+    }
+
+    if (na > 0) {
+        dispatcher_dispatch_blocks_locked(s, blocked, nb, active, na);
+        dispatcher_load_balance_locked(s, active, na, rate);
+    }
+    cogo_os_mu_unlock(&cogo_g_lock);
+}
+
+/* Dispatcher thread body: sample load/blocking every
+ * dispatcher_thread_cycle_us until the scheduler stops. */
+static void *dispatcher_main(void *arg)
+{
+    cogo_scheduler *s = (cogo_scheduler *)arg;
+    while (atomic_load_explicit(&s->state, memory_order_acquire)
+            == COGO_SCHED_CREATED) {
+        cogo_os_sleep_us(1000);
+    }
+    if (atomic_load_explicit(&s->state, memory_order_acquire)
+            != COGO_SCHED_RUNNING) {
+        return NULL;
+    }
+    cogo_options opt;
+    if (cogo_get_options(&opt) != COGO_OK) {
+        return NULL;
+    }
+    uint32_t cycle = opt.dispatcher_thread_cycle_us
+                         ? opt.dispatcher_thread_cycle_us
+                         : COGO_OPT_DEFAULT_DISPATCHER_US;
+    for (;;) {
+        if (atomic_load_explicit(&s->state, memory_order_acquire)
+                != COGO_SCHED_RUNNING) {
+            break;
+        }
+        cogo_us target = cogo_now_us() + (cogo_us)cycle;
+        while (atomic_load_explicit(&s->state, memory_order_acquire)
+                == COGO_SCHED_RUNNING) {
+            cogo_us now = cogo_now_us();
+            if (now >= target) {
+                break;
+            }
+            cogo_us rest = target - now;
+            if (rest > 10000) {
+                rest = 10000; /* prompt stop even with a huge cycle */
+            }
+            cogo_os_sleep_us((uint64_t)rest);
+        }
+        if (atomic_load_explicit(&s->state, memory_order_acquire)
+                != COGO_SCHED_RUNNING) {
+            break;
+        }
+        dispatcher_cycle(s, &opt);
+    }
     return NULL;
 }
 
@@ -827,9 +1319,20 @@ cogo_scheduler *cogo_scheduler_create(void)
     return s;
 }
 
-cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
-                                 int max_threads)
+/* Shared start path. here==0 is cogo_scheduler_start: all min_threads
+ * workers are spawned and the call returns immediately. here==1 is the
+ * libgo Scheduler::Start() shape: worker 0 is the calling thread (no thread
+ * is spawned for it, one fewer cogo_os_thread is created), and after the
+ * shared setup this function runs worker_main on the caller until stop.
+ * cores_out (optional) is filled before a here-start blocks. */
+static cogo_result scheduler_start_impl(cogo_scheduler *s, int min_threads,
+                                        int max_threads, int here,
+                                        int *cores_out)
 {
+    if (here && (tls_task != NULL || tls_worker_sch != NULL)) {
+        set_errf("scheduler_start_here: caller is already a coroutine/worker");
+        return COGO_EBADSTATE;
+    }
     if (!s) {
         set_errf("scheduler_start: NULL scheduler");
         return COGO_EINVAL;
@@ -876,6 +1379,9 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
     if (min_threads > COGO_MAX_THREADS) {
         min_threads = COGO_MAX_THREADS;
     }
+    if (max_threads > COGO_MAX_THREADS) {
+        max_threads = COGO_MAX_THREADS;
+    }
 #if defined(_WIN32)
     /* 1 ms timer resolution: the default 15.6 ms system tick makes every
      * cond-timeout deadline (timer dispatch, suspend_until) late by up to
@@ -885,13 +1391,13 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
      * everywhere (the thread-bound Win32 Fiber backend with its
      * double-run scheduler-fiber crash is gone - see context.c). */
 #endif
-    s->threads = calloc((size_t)min_threads, sizeof *s->threads);
+    s->threads = calloc((size_t)max_threads, sizeof *s->threads);
     if (!s->threads) {
         cogo_os_mu_unlock(&cogo_g_lock);
         set_errf("scheduler_start: out of memory");
         return COGO_ENOMEM;
     }
-    worker_arg *wargs = calloc((size_t)min_threads, sizeof *wargs);
+    worker_arg *wargs = calloc((size_t)max_threads, sizeof *wargs);
     if (!wargs) {
         free(s->threads);
         s->threads = NULL;
@@ -899,26 +1405,35 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
         set_errf("scheduler_start: out of memory");
         return COGO_ENOMEM;
     }
-    int spawned = 0;
-    for (; spawned < min_threads; spawned++) {
-        wargs[spawned].s = s;
-        wargs[spawned].idx = spawned;
-        wargs[spawned].nt = min_threads;
-        if (cogo_os_thread_create(&s->threads[spawned], worker_main,
-                                  &wargs[spawned]) != 0) {
+    int first = here ? 1 : 0; /* here-start: slot 0 is the caller */
+    int created = 0;
+    if (here) {
+        wargs[0].s = s;
+        wargs[0].idx = 0;
+        wargs[0].nt = min_threads;
+    }
+    for (int idx = first; idx < min_threads; idx++) {
+        wargs[idx].s = s;
+        wargs[idx].idx = idx;
+        wargs[idx].nt = min_threads;
+        if (cogo_os_thread_create(&s->threads[idx], worker_main,
+                                  &wargs[idx]) != 0) {
             break;
         }
+        created++;
     }
-    if (spawned < min_threads) {
+    int total = first + created;
+    if (total < min_threads) {
         /* roll back: stop what we spawned (workers exit when their queue
          * and every peer FIFO drain), join, then restore CREATED so the
          * caller may retry with a smaller bound. The previous code only
          * broadcast the cv while leaving state CREATED - the woken
          * worker re-checked the loop condition and went right back to
          * sleep, hanging the join below. */
-        s->nthreads = spawned;
+        s->nthreads = total;
+        atomic_store(&s->nthreads_live, total);
         s->state = COGO_SCHED_STOPPED;
-        for (int i = 0; i < spawned; i++) {
+        for (int i = 0; i < total; i++) {
             /* Broadcast under qs[i].mu: workers check state under mu and
              * then wait on cv, so a signal without mu can land in that
              * gap and be lost, leaving join stuck forever. */
@@ -929,29 +1444,76 @@ cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
         cogo_os_thread *threads = s->threads;
         s->threads = NULL;
         cogo_os_mu_unlock(&cogo_g_lock);
-        for (int i = 0; i < spawned; i++) {
+        for (int i = first; i < total; i++) {
             cogo_os_thread_join(threads[i]);
         }
         free(threads);
         free(wargs); /* joined workers no longer touch it */
         cogo_os_mu_lock(&cogo_g_lock);
         s->nthreads = 0; /* no workers remain; stop must see an empty pool */
+        atomic_store(&s->nthreads_live, 0);
         s->state = COGO_SCHED_CREATED; /* retryable again */
+        s->external_worker = 0;
+        s->worker0_exited = 0;
         cogo_os_mu_unlock(&cogo_g_lock);
-        set_errf("scheduler_start: thread create failed at %d", spawned);
+        set_errf("scheduler_start: thread create failed at %d", total);
         return COGO_ERROR;
     }
 
     s->nthreads = min_threads;
     s->max_threads = max_threads;
     s->worker_args = wargs; /* freed in scheduler_stop after the joins */
+    s->external_worker = here;
+    s->worker0_exited = 0;
+    atomic_store_explicit(&s->nthreads_live, min_threads,
+                          memory_order_release);
     s->state = COGO_SCHED_RUNNING;
     g_any_started = 1;
     if (!s->is_default) {
         g_custom_running++;
     }
+    /* A fixed single-worker pool (min == max == 1, including start_here)
+     * cannot grow and has nothing to balance: the dispatcher would only
+     * wake every ms to re-check the same two integers.  Skip the thread;
+     * max > min and multi-worker pools keep the dispatcher unchanged. */
+    s->dispatch_started = 0;
+    if (!(min_threads == 1 && max_threads == 1)) {
+        if (cogo_os_thread_create(&s->dispatch_thread, dispatcher_main, s) == 0) {
+            s->dispatch_started = 1;
+        }
+    }
+    if (cores_out) {
+        *cores_out = min_threads;
+    }
     cogo_os_mu_unlock(&cogo_g_lock);
+    if (here) {
+        /* Local copy: scheduler_stop() may free worker_args while this
+         * thread is still inside worker_main, and cannot join us. */
+        worker_arg self_arg = { s, 0, min_threads };
+        worker_main(&self_arg);
+    }
     return COGO_OK;
+}
+
+cogo_result cogo_scheduler_start(cogo_scheduler *s, int min_threads,
+                                 int max_threads)
+{
+    return scheduler_start_impl(s, min_threads, max_threads, 0, NULL);
+}
+
+cogo_result cogo_scheduler_start_here(cogo_scheduler *s, int min_threads,
+                                      int max_threads)
+{
+    return scheduler_start_impl(s, min_threads, max_threads, 1, NULL);
+}
+
+cogo_result cogo_start_here(int min_threads, int max_threads, int *cores_out)
+{
+    cogo_scheduler *s = cogo_default_scheduler();
+    if (cores_out) {
+        *cores_out = 0;
+    }
+    return scheduler_start_impl(s, min_threads, max_threads, 1, cores_out);
 }
 
 cogo_result cogo_start(int min_threads, int max_threads, int *cores_out)
@@ -994,24 +1556,46 @@ cogo_result cogo_scheduler_stop(cogo_scheduler *s)
     }
     s->state = COGO_SCHED_STOPPED;
     int n = s->nthreads;
+    int external = s->external_worker;
     for (int i = 0; i < n; i++) {
         cogo_os_mu_lock(&s->qs[i].mu);
         cogo_os_cv_bcast(&s->qs[i].cv);
         cogo_os_mu_unlock(&s->qs[i].mu);
     }
+    int has_dispatch = s->dispatch_started;
+    cogo_os_thread dthr = s->dispatch_thread;
+    s->dispatch_started = 0;
     cogo_os_thread *threads = s->threads;
     s->threads = NULL;
     s->nthreads = 0;
+    atomic_store_explicit(&s->nthreads_live, 0, memory_order_release);
     cogo_os_mu_unlock(&cogo_g_lock);
+    if (has_dispatch) {
+        cogo_os_thread_join(dthr);
+    }
     /* join outside the lock; workers drain remaining queued tasks and
      * exit when the queue is empty (a coroutine parked forever keeps its
-     * worker - documented libgo caveat, unchanged here). */
+     * worker - documented libgo caveat, unchanged here). In start_here
+     * mode slot 0 is the caller's OS thread with no thread handle: skip
+     * it here and wait for worker_main to signal worker0_exited below
+     * (unless stop was called from that same worker, which returns after
+     * draining on its own, exactly like self_idx detachment). */
     for (int i = 0; i < n; i++) {
+        if (external && i == 0) {
+            continue;
+        }
         if (i == self_idx) {
             cogo_os_thread_detach(threads[i]);
         } else {
             cogo_os_thread_join(threads[i]);
         }
+    }
+    if (external && self_idx != 0) {
+        cogo_os_mu_lock(&s->qs[0].mu);
+        while (!s->worker0_exited) {
+            cogo_os_cv_wait(&s->worker0_cv, &s->qs[0].mu);
+        }
+        cogo_os_mu_unlock(&s->qs[0].mu);
     }
     free(threads);
     free(s->worker_args); /* worker_arg[] owned since start; joined now */
@@ -1080,7 +1664,7 @@ void cogo_cls_set(void *p)
 
 uint64_t cogo_current_yield_count(void)
 {
-    return tls_task ? atomic_load(&tls_task->yield_count) : 0;
+    return (stat_on() && tls_task) ? atomic_load(&tls_task->yield_count) : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1107,6 +1691,7 @@ static cogo_task *task_alloc_locked(cogo_scheduler *s, cogo_task_fn fn,
         return NULL;
     }
     t->stack_size = stack_size;
+    t->stack_total = stack_size;
     t->fn = fn;
     t->ctx = ctx;
     t->name = name;
@@ -1123,18 +1708,34 @@ static cogo_task *task_alloc_locked(cogo_scheduler *s, cogo_task_fn fn,
         t->handle = cogo_ctx_make((char *)t->stack + stack_size, stack_size,
                                   task_tramp);
         if (!t->handle) {
-            stack_release(t->stack);
+            stack_release_sized(t->stack, t->stack_total);
             free(t);
             return NULL;
         }
 #if defined(COGO_TSAN)
         t->tsan_fiber = cogo_tsan_fiber_new();
         if (!t->tsan_fiber) {
-            stack_release(t->stack);
+            stack_release_sized(t->stack, t->stack_total);
             free(t);
             return NULL;
         }
 #endif
+    } else {
+        int gp = stack_guard_pages();
+        if (gp > 0) {
+            uint64_t need = ((uint64_t)gp + 1u) * stack_page_size();
+            if ((uint64_t)stack_size < need) {
+                free(t);
+                set_errf("task: stack_size %u too small for %d guard page(s)",
+                         stack_size, gp);
+                return NULL;
+            }
+            t->stack_total = stack_guard_total(stack_size);
+            if (t->stack_total == 0) {
+                free(t);
+                return NULL;
+            }
+        }
     }
     /* malloc path: stack + context are taken by the worker that pops
      * the task (worker_main) so the 64KiB buffer never crosses threads;
@@ -1179,7 +1780,7 @@ static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
     if (g_lib_state == LIB_SHUTDOWN) {
         cogo_os_mu_unlock(&cogo_g_lock);
         if (t) {
-            stack_release(t->stack);
+            stack_release_sized(t->stack, t->stack_total);
             free(t);
         }
         set_errf("go: library is shut down");
@@ -1191,7 +1792,7 @@ static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
     if (s->state == COGO_SCHED_STOPPED) {
         cogo_os_mu_unlock(&cogo_g_lock);
         if (t) {
-            stack_release(t->stack);
+            stack_release_sized(t->stack, t->stack_total);
             free(t);
         }
         set_errf("go: scheduler is stopped");
@@ -1207,7 +1808,7 @@ static cogo_id go_impl(cogo_scheduler *s, const cogo_go_opts *opts,
     }
     reg_insert_locked(t);
     s->live++; /* atomic; workers read without g_lock */
-    atomic_fetch_add(&g_stat_created, 1);
+    stat_inc(&g_stat_created);
     /* Lane-first, like every other push. A never-started task CAN now sit
      * in a lane, so cancel's READY scan must check the lane slot (via
      * CAS) before walking the FIFOs, and the stop-path drain exchanges
@@ -1249,7 +1850,7 @@ static void *thread_main(void *p)
     free(p);
 
     cogo_result r = a.fn(a.ctx);
-    atomic_fetch_add(&g_stat_done, 1);
+    stat_inc(&g_stat_done);
     if (r != COGO_OK) {
         cogo_fault_report(a.id, r, NULL);
     }
@@ -1280,20 +1881,21 @@ cogo_id cogo_spawn_thread(cogo_task_fn fn, void *ctx)
         return 0;
     }
     cogo_os_thread_detach(th);
-    atomic_fetch_add(&g_stat_created, 1);
+    stat_inc(&g_stat_created);
     return id;
 }
 
 void cogo_task_stats(uint64_t *created, uint64_t *done, uint64_t *canceled)
 {
+    int on = stat_on();
     if (created) {
-        *created = atomic_load(&g_stat_created);
+        *created = on ? atomic_load(&g_stat_created) : 0;
     }
     if (done) {
-        *done = atomic_load(&g_stat_done);
+        *done = on ? atomic_load(&g_stat_done) : 0;
     }
     if (canceled) {
-        *canceled = atomic_load(&g_stat_canceled);
+        *canceled = on ? atomic_load(&g_stat_canceled) : 0;
     }
 }
 
@@ -1326,7 +1928,7 @@ cogo_result cogo_task_cancel(cogo_id task_id)
             T->canceled = 1;
             T->epoch++;
             if (!was_canceled) {
-                atomic_fetch_add(&g_stat_canceled, 1);
+                stat_inc(&g_stat_canceled);
             }
             r = COGO_OK;
             break;
@@ -1341,7 +1943,7 @@ cogo_result cogo_task_cancel(cogo_id task_id)
             T->canceled = 1;
             T->epoch++;
             if (!was_canceled) {
-                atomic_fetch_add(&g_stat_canceled, 1);
+                stat_inc(&g_stat_canceled);
             }
             r = COGO_OK;
             break;
@@ -1383,6 +1985,9 @@ cogo_result cogo_task_cancel(cogo_id task_id)
             }
             if (*pp) {
                 *pp = T->qnext;
+                if (q->len > 0) {
+                    q->len--;
+                }
                 if (q->tail == T) {
                     cogo_task *qq = q->head;
                     q->tail = NULL;
@@ -1399,7 +2004,7 @@ cogo_result cogo_task_cancel(cogo_id task_id)
             T->state = COGO_TASK_DONE;
             T->epoch++;
             if (!was_canceled) {
-                atomic_fetch_add(&g_stat_canceled, 1);
+                stat_inc(&g_stat_canceled);
             }
             T->canceled = 1;
             reg_remove_locked(T);
@@ -1410,7 +2015,7 @@ cogo_result cogo_task_cancel(cogo_id task_id)
             T->canceled = 1;
             T->epoch++;
             if (!was_canceled) {
-                atomic_fetch_add(&g_stat_canceled, 1);
+                stat_inc(&g_stat_canceled);
             }
         }
         r = COGO_OK;
@@ -1427,13 +2032,13 @@ cogo_result cogo_task_cancel(cogo_id task_id)
         /* SUSPENDING: the worker finishing the park requeues canceled
          * tasks (worker checks T->canceled), so this always resumes. */
         if (!was_canceled) {
-            atomic_fetch_add(&g_stat_canceled, 1);
+            stat_inc(&g_stat_canceled);
         }
         r = COGO_OK;
         break;
     case COGO_TASK_RUNNING:
         if (!was_canceled) {
-            atomic_fetch_add(&g_stat_canceled, 1);
+            stat_inc(&g_stat_canceled);
         }
         T->canceled = 1;
         r = COGO_OK; /* runs to completion; poll cogo_task_canceled() */
@@ -1451,7 +2056,7 @@ cogo_result cogo_task_cancel(cogo_id task_id)
         cogo_tsan_fiber_free(to_free->tsan_fiber);
 #endif
         if (to_free->stack) {
-            stack_release(to_free->stack);
+            stack_release_sized(to_free->stack, to_free->stack_total);
         }
         free(to_free);
     }
@@ -1479,7 +2084,9 @@ cogo_result cogo_yield(void)
     self->state = COGO_TASK_SUSPENDING;
     self->requeue_hint = 1;
     cogo_os_mu_unlock(&cogo_g_lock);
-    atomic_fetch_add(&self->yield_count, 1);
+    if (stat_on()) {
+        atomic_fetch_add(&self->yield_count, 1);
+    }
 
     cogo_transfer t = cogo_ctx_jump(self->back, self, tls_worker_fiber);
     self->back = t.fctx;
@@ -1502,7 +2109,9 @@ cogo_suspend_token cogo_suspend(void)
     self->suspended = 1;
     self->state = COGO_TASK_SUSPENDING;
     cogo_os_mu_unlock(&cogo_g_lock);
-    atomic_fetch_add(&self->yield_count, 1);
+    if (stat_on()) {
+        atomic_fetch_add(&self->yield_count, 1);
+    }
 
     cogo_transfer t = cogo_ctx_jump(self->back, self, tls_worker_fiber);
     self->back = t.fctx;
@@ -1720,8 +2329,12 @@ cogo_result cogo_init(const cogo_options *opt)
     if (opt) {
         g_options = *opt;
         g_options_set = 1;
+        atomic_store_explicit(&g_stat_enabled, g_options.enable_task_stat,
+                              memory_order_relaxed);
     } else if (!g_options_set) {
         cogo_options_init(&g_options);
+        atomic_store_explicit(&g_stat_enabled, g_options.enable_task_stat,
+                              memory_order_relaxed);
     }
     g_lib_state = LIB_READY;
     cogo_os_mu_unlock(&cogo_g_lock);
@@ -1831,6 +2444,7 @@ void cogo_options_init(cogo_options *opt)
     opt->dispatcher_thread_cycle_us = COGO_OPT_DEFAULT_DISPATCHER_US;
     opt->load_balance_rate = COGO_OPT_DEFAULT_LOAD_RATE;
     opt->epoll_event_size = COGO_OPT_DEFAULT_EPOLL_EVENTS;
+    opt->enable_task_stat = 1;
     opt->fault_policy = COGO_FAULT_LOG;
 }
 
@@ -1848,6 +2462,8 @@ cogo_result cogo_set_options(const cogo_options *opt)
     }
     g_options = *opt;
     g_options_set = 1;
+    atomic_store_explicit(&g_stat_enabled, g_options.enable_task_stat,
+                          memory_order_relaxed);
     if (g_lib_state == LIB_UNINIT) {
         g_lib_state = LIB_READY;
     }

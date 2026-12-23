@@ -7,7 +7,7 @@
  *   fd_wait_readable wakes when data arrives (coroutine parks, main writes);
  *   read_full/write_full complete the full byte count;
  *   fd_on_close before close() keeps per-fd state consistent for fd reuse;
- *   install(NONE) is a valid no-hook mode and describe reports it.
+ *   install(TARGET_NONE) is a valid no-hook mode and describe reports it.
  */
 #include "test.h"
 #include "cogo/cogo.h"
@@ -134,6 +134,24 @@ static int t_managed_pair(int sv[2])
 }
 
 /* ---- fd state helpers ---------------------------------------------- */
+
+/* Netio option knobs are pre-start only: set reactor_count=2 and a small
+ * epoll_event_size for the whole suite (POSIX; Windows IOCP keeps one
+ * reactor thread). Must run before t_ensure_started anywhere. */
+T_TEST(options_netio_knobs)
+{
+    cogo_options opt;
+    cogo_options_init(&opt);
+#if !defined(_WIN32)
+    opt.reactor_count = 2;
+    opt.epoll_event_size = 8;
+#endif
+    T_REQUIRE_EQ(cogo_set_options(&opt), COGO_OK);
+    cogo_options got;
+    T_REQUIRE_EQ(cogo_get_options(&got), COGO_OK);
+    T_CHECK_EQ(got.reactor_count, opt.reactor_count);
+    T_CHECK_EQ(got.epoll_event_size, opt.epoll_event_size);
+}
 
 T_TEST(netio_fd_state_helpers)
 {
@@ -374,20 +392,50 @@ T_TEST(netio_fd_wait_sees_hup)
 
 T_TEST(netio_install_none_and_describe)
 {
-    /* NONE = explicit-API mode. POSIX returns OK without installing hooks
-     * (is_installed stays 0); the Windows IOCP backend has no preload, so
-     * NONE just records the mode and s_installed=1 (netio_win.c:1063). */
-    T_CHECK_EQ(cogo_netio_install(COGO_HOOK_NONE), COGO_OK);
-#if !defined(_WIN32)
+    /* target NONE = explicit-API mode: installs no hooks and leaves
+     * is_installed()==0 on both platforms. */
+    T_CHECK_EQ(cogo_hook_install(COGO_HOOK_TARGET_NONE), COGO_OK);
     T_CHECK_EQ(cogo_netio_is_installed(), 0);
-#else
-    T_CHECK_EQ(cogo_netio_is_installed(), 1);
-#endif
     char report[512];
     T_CHECK_EQ(cogo_netio_describe(report, sizeof(report)), COGO_OK);
     T_CHECK(strlen(report) > 0); /* non-empty multi-line report */
     T_CHECK_EQ(cogo_netio_uninstall(), COGO_OK);
     T_CHECK_EQ(cogo_netio_is_installed(), 0);
+    /* target bitmask: invalid bits rejected; FILE backend is Windows IOCP
+     * and Linux io_uring; other POSIX platforms still lack a file backend. */
+    T_CHECK_EQ(cogo_hook_install((cogo_hook_target)1),
+               COGO_EINVAL);
+#if defined(__linux__)
+    T_CHECK_EQ(cogo_hook_install(COGO_HOOK_TARGET_FILE),
+               COGO_OK);
+    T_CHECK_EQ(cogo_netio_is_installed(), 1);
+    T_CHECK_EQ(cogo_netio_hook_active("pread"), 1);
+    T_CHECK_EQ(cogo_netio_hook_active("open"), 1);
+    T_CHECK_EQ(cogo_netio_describe(report, sizeof(report)), COGO_OK);
+    T_CHECK(strstr(report, "io_uring") != NULL);
+    T_CHECK_EQ(cogo_netio_uninstall(), COGO_OK);
+    T_CHECK_EQ(cogo_netio_hook_active("pread"), 0);
+    T_CHECK_EQ(cogo_netio_is_installed(), 0);
+    /* ALL installs both the NET epoll hooks and the FILE io_uring backend. */
+    T_CHECK_EQ(cogo_hook_install(COGO_HOOK_TARGET_ALL), COGO_OK);
+    T_CHECK_EQ(cogo_netio_hook_active("socket"), 1);
+    T_CHECK_EQ(cogo_netio_hook_active("read"), 1);
+    T_CHECK_EQ(cogo_netio_hook_active("pread"), 1);
+    T_CHECK_EQ(cogo_netio_uninstall(), COGO_OK);
+    T_CHECK_EQ(cogo_netio_hook_active("socket"), 0);
+    T_CHECK_EQ(cogo_netio_hook_active("pread"), 0);
+#elif defined(_WIN32)
+    T_CHECK_EQ(cogo_hook_install(COGO_HOOK_TARGET_FILE),
+               COGO_OK);
+    T_CHECK_EQ(cogo_netio_is_installed(), 1);
+    T_CHECK_EQ(cogo_netio_hook_active("ReadFile"), 1);
+    T_CHECK_EQ(cogo_netio_uninstall(), COGO_OK);
+    T_CHECK_EQ(cogo_netio_hook_active("ReadFile"), 0);
+#else
+    T_CHECK_EQ(cogo_hook_install(COGO_HOOK_TARGET_FILE),
+               COGO_EUNSUPPORTED);
+    T_CHECK_EQ(cogo_netio_is_installed(), 0);
+#endif
 }
 
 /* ================= 白盒补充用例（WHITEBOX.md W-25: UDP/msg/poll family） ================= */
@@ -995,9 +1043,15 @@ T_TEST(wb_netio_introspection)
     while (atomic_load(&wb_intro_r) == -1 && iw++ < 5000) cogo_sleep_us(1000);
     T_CHECK_EQ((cogo_result)atomic_load(&wb_intro_r), COGO_OK);
     T_REQUIRE(t_wait_idle());
-    T_CHECK_EQ(cogo_netio_reactor_count(), 1);
+    int exp_reactor =
+#if defined(_WIN32)
+        1;
+#else
+        2; /* options_netio_knobs: reactor_count=2 on epoll */
+#endif
+    T_CHECK_EQ(cogo_netio_reactor_count(), exp_reactor);
 
-    T_CHECK_EQ(cogo_netio_install(COGO_HOOK_NONE), COGO_OK);
+    T_CHECK_EQ(cogo_hook_install(COGO_HOOK_TARGET_NONE), COGO_OK);
     cogo_libc_hooks h;
     memset(&h, 0, sizeof(h));
     T_CHECK_EQ(cogo_netio_get_hooks(&h), COGO_OK);
@@ -1102,8 +1156,8 @@ static cogo_result wbn_hook_reader(void *ctx)
 T_TEST(wb_netio_hook_static_lifecycle)
 {
     T_REQUIRE(t_ensure_started());
-    T_CHECK_EQ(cogo_netio_install(COGO_HOOK_STATIC), COGO_OK);
-    T_CHECK_EQ(cogo_netio_install(COGO_HOOK_STATIC), COGO_OK); /* idempotent */
+    T_CHECK_EQ(cogo_hook_install(COGO_HOOK_TARGET_NET), COGO_OK);
+    T_CHECK_EQ(cogo_hook_install(COGO_HOOK_TARGET_NET), COGO_OK); /* idempotent */
     T_CHECK_EQ(cogo_netio_hook_active("read"), 1);
     T_CHECK_EQ(cogo_netio_hook_active("sendmsg"), 1);
     T_CHECK_EQ(cogo_netio_hook_active("bogus_name"), 0);
@@ -1139,6 +1193,7 @@ T_TEST(wb_netio_hook_static_lifecycle)
 #endif /* !_WIN32 */
 
 T_MAIN_BEGIN
+T_CASE(options_netio_knobs)
 T_CASE(netio_fd_state_helpers)
 T_CASE(netio_register_unregister_roundtrip)
 T_CASE(netio_fd_wait_readable_wakes)

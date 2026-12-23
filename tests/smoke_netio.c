@@ -606,12 +606,12 @@ static void test_tcp_loop(void) {
 
 static void test_hook_install(void) {
 #if defined(_WIN32)
-    /* Windows: no preload mechanism, no STATIC hook layer. install(STATIC)
-     * must refuse, install(NONE) must succeed, describe must say so. */
-    CHECK(cogo_netio_install(COGO_HOOK_STATIC) == COGO_EUNSUPPORTED,
-          "install static refused");
-    CHECK(cogo_netio_install(COGO_HOOK_NONE) == COGO_OK, "install none ok");
-    CHECK(cogo_netio_is_installed() == 1, "installed flag");
+    /* Windows: no libc network preload. NET target must refuse, target NONE
+     * must succeed without marking hooks installed, describe must say so. */
+    CHECK(cogo_hook_install(COGO_HOOK_TARGET_NET) == COGO_EUNSUPPORTED,
+          "install net refused");
+    CHECK(cogo_hook_install(COGO_HOOK_TARGET_NONE) == COGO_OK, "install none ok");
+    CHECK(cogo_netio_is_installed() == 0, "installed flag clear");
     cogo_libc_hooks h;
     CHECK(cogo_netio_get_hooks(&h) == COGO_OK, "get_hooks");
     CHECK(h.read == NULL && h.poll == NULL, "hook table empty");
@@ -621,9 +621,9 @@ static void test_hook_install(void) {
     CHECK(strstr(rep, "win-IOCP") != NULL, "describe names backend");
     (void)rep;
 #else
-    CHECK(cogo_netio_install(COGO_HOOK_STATIC) == COGO_OK, "install static");
+    CHECK(cogo_hook_install(COGO_HOOK_TARGET_NET) == COGO_OK, "install net");
     CHECK(cogo_netio_is_installed() == 1, "installed flag");
-    CHECK(cogo_netio_install(COGO_HOOK_STATIC) == COGO_OK, "idempotent");
+    CHECK(cogo_hook_install(COGO_HOOK_TARGET_NET) == COGO_OK, "idempotent");
 
     cogo_libc_hooks h;
     CHECK(cogo_netio_get_hooks(&h) == COGO_OK, "get_hooks");
@@ -686,7 +686,9 @@ static void test_hook_park(void) {
 /* ---------------- 10. close clears fd context ---------------- */
 
 static void test_close_clears(void) {
+#if !defined(_WIN32)
     CHECK(cogo_netio_is_installed() == 1, "precondition: installed");
+#endif
     /* fd context: set a timeout, then close via libc (hooked close) */
     int sv[2] = {-1, -1};
     CHECK(t_socketpair(sv) == 0, "socketpair");

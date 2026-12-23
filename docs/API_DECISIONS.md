@@ -144,16 +144,28 @@ measurements on a single scheduler thread:
   `tick = 1` without.
 
 Two design fixes carried from the predecessor's bugs:
-- **Hook mode is explicit** (`COGO_HOOK_AUTO/DYNAMIC/STATIC/NONE`). The
-  predecessor detected "static link" as `BUILD_SHARED_LIBS == "OFF"` **or**
-  `CMAKE_EXE_LINKER_FLAGS MATCHES "-static"`. The first is unrelated to libc
-  linkage, and the second is a *substring* match that the NDK's always-present
-  `-static-libstdc++` satisfied — so Android builds were misclassified and
-  `static_hook.cpp` was compiled in, referencing 23 symbols bionic's `libc.a`
-  does not provide.
+- **No runtime hook-mode switch in the public API.** The POSIX backend always
+  uses the static symbol-wrapper layer (originals via libc.a aliases/syscall),
+  which works for both static and shared links without `RTLD_NEXT`; the
+  predecessor instead misdetected "static link" from build flags
+  (`BUILD_SHARED_LIBS == "OFF"` or a `-static` substring that matched
+  `-static-libstdc++`) and referenced 23 bionic symbols that `libc.a` lacks.
+  The public entry is one function, `cogo_hook_install(target)`.
 - **`cogo_netio_get_hooks()` / `cogo_netio_hook_active(name)`** exist so a test
   can distinguish "the reactor is broken" from "the hook was never installed".
   That ambiguity is what hid the broken Linux build.
+- **Hook target is a bitmask** (`cogo_hook_target`: 0 none, 2 network,
+  4 file, 6 both) passed to the unified `cogo_hook_install(target)`.
+  Network and file hooking are independent options: POSIX wires the libc
+  network layer, Windows wires the IOCP file IAT layer, and Linux wires the
+  FILE target to an in-tree raw-io_uring backend (`fs_uring_linux.c`, one
+  ring + reactor thread; regular files opened inside coroutines after
+  install are tracked, buffered hot-page pread first tries RWF_NOWAIT and
+  falls back to a parked io_uring request). Requesting a target without a
+  backend on the current platform, or FILE on a kernel/seccomp that rejects
+  `io_uring_setup` (Linux 4.4 board: ENOSYS), returns `COGO_EUNSUPPORTED`
+  and leaves hooks uninstalled. The two backends are installed and removed
+  together by `COGO_HOOK_TARGET_ALL`.
 
 ## 11. `ioctl()` prototype is platform-conditional
 
@@ -185,6 +197,13 @@ and raising it to 8 measured almost no end-to-end gain at 24 concurrent network
 players (`N=24: 8 → 12 instances producing frames`). `cogo_options.reactor_count`
 exists so this can be measured again, and its documentation says explicitly:
 treat raising it as an experiment, not a fix.
+
+Reactor 0 also carries *internal* sources that are not network fds: the Linux
+io_uring ring fd (`fs_uring_linux.c`) and each timer set's timerfd
+(`timer.c`). They are registered through `reactor_internal.h` as
+`cogo_reactor_source` callbacks and tagged with bit 63 of `epoll_event.data.u64`
+so the reactor loop can tell them apart from sockets. They do not show up in
+`cogo_netio_reactor_count()` and do not add threads.
 
 ## 15. `cogo_pacer` — and it refuses to burst-catch-up
 
@@ -244,3 +263,100 @@ Policy:
 Unit `tests/unit/unit_boundary.c` asserts the contract, both ways: in-domain
 values get their documented codes (`b_*`), and the raw data plane *must*
 fault on bad pointers (`c_*`, fork-based).
+
+## 20. `cogo_scheduler_start_here` / `cogo_start_here` mirror libgo `Scheduler::Start()`
+
+libgo has two startup shapes: `Scheduler::Start(min, max)` creates `min - 1`
+worker threads and then runs processer 0 (`mainProc->Process()`) on the
+calling thread, blocking until `Stop()`; `goStart()` wraps that in a detached
+`std::thread` so the caller returns immediately. cogo's existing
+`cogo_scheduler_start` / `cogo_start` only had the `goStart` shape (spawn all
+`min` workers, return). `*_start_here` adds the blocking shape: the caller
+becomes worker 0 with no thread handle, only `min - 1` extra threads are
+spawned, and `cogo_scheduler_stop` skips joining slot 0 and waits for
+`worker0_exited` instead. Calling it from a coroutine or a scheduler worker is
+rejected with `COGO_EBADSTATE`; after it returns, the caller's worker TLS is
+cleared and it is a plain OS thread again. The blocking start stops only via
+`cogo_scheduler_stop()` / `cogo_shutdown()` from another thread, or from a
+coroutine on worker 0 (same self-detach path as an ordinary worker). The stop
+waiter uses a dedicated `worker0_cv` (protected by `qs[0].mu`) instead of
+`qs[0].cv`, because a runq push's `cv_signal` must not be stolen from a parked
+worker by the stop waiter.
+
+## 21. Thread consolidation: one shared reactor, timerfd timers, no dispatcher for `min == max == 1`
+
+The default Linux thread inventory used to be five library threads besides the
+application: worker + dispatcher + net epoll reactor + io_uring private epoll
+reactor + dedicated timer thread. They are consolidated as follows:
+
+- **io_uring ring** (`fs_uring_linux.c`): the private epoll fd and thread are
+  gone. The ring fd is a tagged `cogo_reactor_source` on reactor 0. File-only
+  `cogo_hook_install(COGO_HOOK_TARGET_FILE)` still starts the shared reactor
+  (then attaches the ring); failure rolls back both the install flags and the
+  ring. `ring_created` (not `ring_fd >= 0`) is the existence test because a
+  failed start memsets the state (`ring_fd == 0` is a valid fd).
+- **Timers** (`timer.c`): on Linux full-library builds each timer set creates a
+  `timerfd` (`CLOCK_MONOTONIC`, nonblocking) registered on reactor 0; the
+  callback drains expirations, calls the same `ts_dispatch_due_locked()` used
+  by the fallback timer thread, and re-arms for the new heap top. Weak
+  references to the reactor-source API let core-only builds/tests keep the
+  dedicated timer thread; platforms without a shared driver still use the
+  thread. Windows full-library builds drive timer sets from the process-wide
+  IOCP hub (see §22).
+- **Source callback lifetime**: a `cogo_reactor_source` callback may still run
+  once after `cogo_reactor_source_del()` returns because the event was already
+  copied out of `epoll_wait`. Callbacks must tolerate stopped/closing state,
+  callers must keep `cb`/`arg` immutable and alive (the uring source lives
+  outside the memset-able state struct; the timer source is not zeroed on
+  stop). The callback runs on the reactor thread outside `s_fdmu`.
+- **Dispatcher** (`scheduler.c`): a fixed single-worker pool
+  (`min_threads == max_threads == 1`, including `*_start_here`) creates no
+  dispatcher thread. `max > min` and multi-worker pools are unchanged.
+- **Result** (measured with a `/proc/self/task` probe, Linux x64): `cogo_start(1,1)`
+  process threads go 1 → 2 (main + worker, no dispatcher); installing
+  `COGO_HOOK_TARGET_ALL` makes 3 (one shared reactor, no private uring
+  reactor); running a timer task stays 3 (no timer thread), versus main +
+  worker + dispatcher + net reactor + uring reactor + timer = 6 before
+  (library-owned component threads: 5 → 2). After shutdown the shared reactor
+  remains until process exit, as the net reactor always did.
+
+## 22. Windows thread consolidation: one process-wide IOCP hub for net, files and timers
+
+Windows used to have a separate IOCP reactor thread for socket completions
+(`netio_win.c`), another for regular-file completions (`fs_iocp_win.c`), plus a
+dedicated timer thread per `cogo_timer_set`. All three are now hosted by one
+process-wide hub in `src/cogo/win_iocp_internal.{h,c}`: a single completion
+port and one detached reactor thread that live for the process lifetime (they
+are shared, so an individual module cannot tear them down).
+
+- **Tagged completion keys**: the high four bits of the `ULONG_PTR` completion
+  key identify the source (`COGO_WIN_IOCP_KEY_NET(fd)` or
+  `COGO_WIN_IOCP_KEY_FILE`). Every handle associated with the hub must use a
+  tagged key; a bare fd or zero key could collide numerically with a HANDLE
+  and make the reactor apply `CONTAINING_RECORD` to the wrong structure.
+- **Merged waiter count**: netio and file waiters enter/leave
+  `cogo_win_iocp_waiter_enter/exit(WAIT_NET|WAIT_FS)`; the reactor only blocks
+  in `GetQueuedCompletionStatus` while the total is non-zero. At zero it waits
+  on the control event so an inline-polling file worker can drain completions
+  without contention. `cogo_win_iocp_poll_inline()` drains tagged packets and
+  returns whether a wake packet was consumed; `cogo_win_iocp_kick()` coalesces
+  wakeups via `g_wake_posted`/`g_in_gqcs`. The reactor calls
+  `reactor_poll_accepts()` on every loop iteration, not only on GQCS timeout.
+- **Timers**: `COGO_TIMER_IOCP_HUB` (Windows only) registers one immutable poll
+  node per timer set with the hub. Each reactor turn calls `timer_hub_poll()`
+  (locks `ts->mu`, calls `ts_dispatch_due_locked()`, returns the milliseconds
+  to the next heap top), and the smallest deadline across sets is used as the
+  GQCS timeout. `ts_spawn_thread_locked()` prefers the hub and falls back to
+  the dedicated timer thread if the hub cannot start. Nodes are never removed;
+  `cogo_timer_set_stop()` clears `hub_driver` and kicks the hub, and the timer
+  set memory must stay alive via its scheduler.
+- **Result** (measured with a `CreateToolhelp32Snapshot` thread probe, Windows
+  x64 and arm64 identical): before start 4 → `cogo_start(1,1)` 5 (worker) →
+  timer set 6 (hub thread created) → FILE hook install 6 → netio armed 6
+  (`cogo_netio_reactor_count()==1`) → mixed file+socket+timer workload 7.
+  The last +1 comes from Winsock itself (a bare `connect` probe creates one
+  helper thread), not cogo. `cogo_fs_iocp_stop()` is now a compatibility
+  no-op; callers still close handles and drain operations before shutdown.
+  Verified on Windows x64/arm64 (`smoke_sched_here`, `smoke_timer`,
+  `smoke_netio`, `unit_netio` 21 cases/197 checks) and with MinGW gcc 8.1 and
+  MSVC x64 builds/runs of `smoke_timer`, `smoke_netio` and `unit_netio`.

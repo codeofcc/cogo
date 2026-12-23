@@ -161,12 +161,19 @@ T_TEST(cond_notify_all_wakes_waiters)
     T_CHECK_EQ(cogo_mutex_destroy(&g_cmtx), COGO_OK);
 }
 
+static int t_cond_false_pred(void *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
 static cogo_result t_cond_timeout_waiter(void *ctx)
 {
     (void)ctx;
     T_REQUIRE_C(cogo_mutex_lock(&g_cmtx) == COGO_OK);
-    /* nobody ever notifies: wait_for must return ETIMEDOUT-ish, not hang */
-    cogo_result r = cogo_cond_wait_for_ms(&g_cond, &g_cmtx, 50, NULL, NULL);
+    /* nobody ever notifies: wait_for must return ETIMEDOUT, not hang */
+    cogo_result r = cogo_cond_wait_for_ms(&g_cond, &g_cmtx, 50,
+                                          t_cond_false_pred, NULL);
     cogo_mutex_unlock(&g_cmtx);
     atomic_store(&g_ret, (long)r);
     atomic_store(&g_flag, 1);
@@ -183,7 +190,53 @@ T_TEST(cond_wait_for_times_out)
     T_REQUIRE_EQ(cogo_go(t_cond_timeout_waiter, NULL) != (cogo_id)0, 1);
     T_REQUIRE(t_wait_flag(&g_flag));
     T_REQUIRE(t_wait_idle());
-    T_CHECK(atomic_load(&g_ret) != (long)COGO_OK); /* timed out, no notify */
+    T_CHECK_EQ(atomic_load(&g_ret), (long)COGO_ETIMEDOUT); /* timed out, no notify */
+    T_CHECK_EQ(cogo_cond_destroy(&g_cond), COGO_OK);
+    T_CHECK_EQ(cogo_mutex_destroy(&g_cmtx), COGO_OK);
+}
+
+static atomic_int g_pred_ready;
+static int t_cond_ready_pred(void *ctx)
+{
+    (void)ctx;
+    return atomic_load(&g_pred_ready);
+}
+static cogo_result t_cond_pred_waiter(void *ctx)
+{
+    (void)ctx;
+    T_REQUIRE_C(cogo_mutex_lock(&g_cmtx) == COGO_OK);
+    cogo_result r = cogo_cond_wait_until(&g_cond, &g_cmtx,
+                                         cogo_now_us() + 2000 * 1000,
+                                         t_cond_ready_pred, NULL);
+    cogo_mutex_unlock(&g_cmtx);
+    atomic_store(&g_ret, (long)r);
+    atomic_store(&g_flag, 1);
+    return COGO_OK;
+}
+
+T_TEST(cond_wait_pred_until_wakes)
+{
+    T_REQUIRE(t_ensure_started());
+    T_REQUIRE_EQ(cogo_mutex_init(&g_cmtx), COGO_OK);
+    T_REQUIRE_EQ(cogo_cond_init(&g_cond), COGO_OK);
+    atomic_store(&g_flag, 0);
+    atomic_store(&g_ret, 0);
+    atomic_store(&g_pred_ready, 0);
+    T_REQUIRE_EQ(cogo_go(t_cond_pred_waiter, NULL) != (cogo_id)0, 1);
+    {
+        int waited = 0;
+        while (cogo_cond_waiter_count(&g_cond) < 1) {
+            cogo_sleep_us(1000);
+            T_REQUIRE(++waited <= IDLE_TIMEOUT_MS);
+        }
+    }
+    T_REQUIRE_EQ(cogo_mutex_lock(&g_cmtx), COGO_OK);
+    atomic_store(&g_pred_ready, 1);
+    T_CHECK_EQ(cogo_cond_notify_all(&g_cond), 1);
+    T_REQUIRE_EQ(cogo_mutex_unlock(&g_cmtx), COGO_OK);
+    T_REQUIRE(t_wait_flag(&g_flag));
+    T_REQUIRE(t_wait_idle());
+    T_CHECK_EQ(atomic_load(&g_ret), (long)COGO_OK);
     T_CHECK_EQ(cogo_cond_destroy(&g_cond), COGO_OK);
     T_CHECK_EQ(cogo_mutex_destroy(&g_cmtx), COGO_OK);
 }
@@ -929,17 +982,43 @@ static int wbstub_pred(void *ctx)
     return 0;
 }
 
+static int wbstub_pred_true(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
 T_TEST(wb_cond_wait_pred_stubs)
 {
     cogo_mutex m;
     cogo_cond cv;
     T_REQUIRE_EQ(cogo_mutex_init(&m), COGO_OK);
     T_REQUIRE_EQ(cogo_cond_init(&cv), COGO_OK);
-    T_CHECK_EQ(cogo_cond_wait_for(&cv, &m, wbstub_pred, NULL),
-               COGO_EUNSUPPORTED);
-    T_CHECK_EQ(cogo_cond_wait_until(&cv, &m, cogo_now_us() + 1000,
-                                    wbstub_pred, NULL),
-               COGO_EUNSUPPORTED);
+    /* predicate forms require the mutex held */
+    T_CHECK_EQ(cogo_cond_wait_for(&cv, &m, wbstub_pred_true, NULL),
+               COGO_EPERM);
+    T_REQUIRE_EQ(cogo_mutex_lock(&m), COGO_OK);
+    T_CHECK_EQ(cogo_cond_wait_for(&cv, &m, wbstub_pred_true, NULL), COGO_OK);
+    T_CHECK_EQ(cogo_cond_wait_until(&cv, &m, cogo_now_us() - 1000,
+                                    wbstub_pred_true, NULL), COGO_OK);
+    T_CHECK_EQ(cogo_cond_wait_until(&cv, &m, cogo_now_us() - 1000,
+                                    wbstub_pred, NULL), COGO_ETIMEDOUT);
+    T_CHECK_EQ(cogo_cond_wait_for_ms(&cv, &m, 0, wbstub_pred, NULL),
+               COGO_ETIMEDOUT);
+    T_CHECK_EQ(cogo_cond_wait_for_ms(&cv, &m, 0, wbstub_pred_true, NULL),
+               COGO_OK);
+    T_CHECK_EQ(cogo_cond_wait_for(&cv, &m, NULL, NULL), COGO_EINVAL);
+    T_CHECK_EQ(cogo_cond_wait_for_ms(&cv, &m, -1, wbstub_pred_true, NULL),
+               COGO_EINVAL);
+    T_CHECK_EQ(cogo_cond_wait_until(&cv, &m, cogo_now_us(), NULL, NULL),
+               COGO_EINVAL);
+    /* OS-thread path: timed wait really sleeps and times out holding m */
+    cogo_us t0 = cogo_now_us();
+    T_CHECK_EQ(cogo_cond_wait_for_ms(&cv, &m, 20, wbstub_pred, NULL),
+               COGO_ETIMEDOUT);
+    T_CHECK(cogo_now_us() - t0 >= 10 * 1000);
+    T_CHECK_EQ(cogo_mutex_is_locked(&m), 1);
+    T_CHECK_EQ(cogo_mutex_unlock(&m), COGO_OK);
     T_CHECK_EQ(cogo_cond_destroy(&cv), COGO_OK);
     T_CHECK_EQ(cogo_mutex_destroy(&m), COGO_OK);
 }
@@ -1194,6 +1273,7 @@ T_CASE(mutex_lock_unlock_try)
 T_CASE(mutex_exclusion_across_coroutines)
 T_CASE(cond_notify_all_wakes_waiters)
 T_CASE(cond_wait_for_times_out)
+T_CASE(cond_wait_pred_until_wakes)
 T_CASE(wg_go_waits_for_all)
 T_CASE(wg_wait_ms_times_out)
 T_CASE(wg_wait_ms_wakes_on_done)

@@ -13,7 +13,7 @@
 set -u
 cd "$(dirname "$0")/.."
 
-SRC="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c"
+SRC="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c src/cogo/fs_uring_linux.c"
 ASM="src/cogo/asm/make_x86_64_sysv_elf_gas.S src/cogo/asm/jump_x86_64_sysv_elf_gas.S"
 UNITS="sched chan sync timer netio"
 MODE="asan"

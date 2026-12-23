@@ -178,7 +178,7 @@
 | cogo_net_read / write / read_full / write_full | netio_read_write_full | 部分读循环、EAGAIN、EOF | ✅ |
 | cogo_net_accept / connect | 🟡（integ echo 走） | 阻塞语义经 fd_wait | ✅ 间接 |
 | cogo_net_recv / send / recvfrom / sendto / recvmsg / sendmsg / poll / epoll_wait | **❌ 全部无调用点** | UDP/msg 边界/poll 族 | ❌ → W-25（UDP socketpair 回环 recvfrom/sendto + recvmsg/sendmsg 最小 case） |
-| cogo_netio_install / uninstall / describe / is_installed / get_hooks / hook_active / reactor_count | install_none_and_describe | NONE/STATIC/NETIO 三档、**POSIX 不置 installed 标志（平台分叉）**、重复 install | ✅；reactor_count ❌ 无调用 → 并入 W-25 |
+| cogo_hook_install / netio_uninstall / describe / is_installed / get_hooks / hook_active / reactor_count | install_none_and_describe | TARGET_NONE/FILE/NET、重复 install、target 位掩码 EINVAL、FILE Linux=OK（describe 含 io_uring、ALL 同时开 NET+FILE）、非 Linux POSIX FILE EUNSUPPORTED | ✅；reactor_count ❌ 无调用 → 并入 W-25 |
 | cogo_install_signal_shutdown | **❌ 无调用点** | 信号优雅停机 | ❌ → W-26 |
 | fd_ok / fd_registered / fd_timeout_get / waiter_finish_locked / epoll_to_ev / ev_to_epoll / fd_wait_os / wait_deadline_for_fd / rw_generic / msg_generic / reactor_main / reactor_start_locked / name_matches | 内核 | epoll 映射、等待簿记 | ✅ 经由上述 case |
 
@@ -636,7 +636,7 @@ c_* double-free 消息）。
 |---|---|---|
 | integ_spsc_os_bridge | main（OS 线程）try_write 生产 500 项 → 协程 cogo_spsc_read park 消费 | OS↔协程握手：满时 notify+真 sleep 重试、显式 notify 唤醒、无丢项、和=Σ1..500 |
 | integ_cond_mutex_bounded | 2 生产者 / 2 消费者、容量 8、400 项，wait/notify 全在锁内 | cond+mutex 在多 worker 协程上不丢唤醒（left 归零时 notify_one(ne) 唤醒同类观察者）；sum=1..400 |
-| integ_hook_echo（POSIX only） | `cogo_netio_install(COGO_HOOK_AUTO)` 后**纯阻塞风格**代码（read/write/accept/connect/poll/close，零 fd_wait）4 client × 30 轮回显 | hook 三条件 dispatch（installed ∧ fd_registered ∧ in_coroutine）：socket() post-install 自动注册+nb；accept/connect/poll 自动 park；close 无条件 on_close 唤醒收尾；uninstall 摘钩 |
+| integ_hook_echo（POSIX only） | `cogo_hook_install(COGO_HOOK_TARGET_NET)` 后**纯阻塞风格**代码（read/write/accept/connect/poll/close，零 fd_wait）4 client × 30 轮回显 | hook 三条件 dispatch（installed ∧ fd_registered ∧ in_coroutine）：socket() post-install 自动注册+nb；accept/connect/poll 自动 park；close 无条件 on_close 唤醒收尾；uninstall 摘钩 |
 | integ_proxy_pipeline | 4 TCP client 严格 ping-pong × 25 轮；per-conn 协程读请求→push 容量 8 req chan（满则 park=背压）→pop 自己的 resp chan→写回；2 worker pop、`cogo_sleep_us(50)` 处理、XOR-0x5A 推回 req.resp | sched+chan+netio+timer 四模块协同：显式 netio API、chan MPMC 背压、timer 挂起/期限等待、单 fd 单 waiter 约束（见下） |
 
 实测矩阵：

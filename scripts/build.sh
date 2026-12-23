@@ -22,6 +22,8 @@ if [ "$MODE" = "x86" ]; then
     echo "built: build/smoke_ctx"
     $CC "${COMMON[@]}" -o build/smoke_sched tests/smoke_sched.c $CORE_SRC src/cogo/timer.c
     echo "built: build/smoke_sched"
+    $CC "${COMMON[@]}" -o build/smoke_sched_here tests/smoke_sched_here.c $CORE_SRC src/cogo/timer.c
+    echo "built: build/smoke_sched_here"
     $CC "${COMMON[@]}" -o build/stress_cancel tests/stress_cancel.c $CORE_SRC src/cogo/timer.c
     echo "built: build/stress_cancel"
     $CC "${COMMON[@]}" -o build/smoke_sync tests/smoke_sync.c $CORE_SRC src/cogo/timer.c
@@ -32,8 +34,12 @@ if [ "$MODE" = "x86" ]; then
     echo "built: build/smoke_spsc"
     $CC "${COMMON[@]}" -o build/smoke_timer tests/smoke_timer.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c
     echo "built: build/smoke_timer"
-    $CC "${COMMON[@]}" -o build/smoke_netio tests/smoke_netio.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c
+    $CC "${COMMON[@]}" -o build/smoke_netio tests/smoke_netio.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c src/cogo/fs_uring_linux.c
     echo "built: build/smoke_netio"
+    $CC "${COMMON[@]}" -o build/smoke_fs_hook tests/smoke_fs_hook.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c src/cogo/fs_uring_linux.c
+    echo "built: build/smoke_fs_hook"
+    $CC "${COMMON[@]}" -o build/bench_fs_hook tests/bench_fs_hook.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c src/cogo/fs_uring_linux.c
+    echo "built: build/bench_fs_hook"
     $CC "${COMMON[@]}" -o build/diag_gdb tests/diag_gdb.c $CORE_SRC src/cogo/timer.c
     $CC "${COMMON[@]}" -o build/diag_noyield tests/diag_noyield.c $CORE_SRC src/cogo/timer.c
     echo "built: diag_gdb + diag_noyield (W>=4; gdb/ptrace-free sync diagnostics)"
@@ -45,7 +51,7 @@ elif [ "$MODE" = "arm64" ]; then
     clang --target=aarch64-none-linux-gnu \
         --sysroot="$TC/aarch64-none-linux-gnu/libc" \
         --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
-        -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
         src/cogo/asm/make_arm64_aapcs_elf_gas.S \
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
         -o build/smoke_ctx_arm64 tests/smoke_context.c $CORE_SRC src/cogo/timer.c
@@ -53,7 +59,7 @@ elif [ "$MODE" = "arm64" ]; then
     clang --target=aarch64-none-linux-gnu \
         --sysroot="$TC/aarch64-none-linux-gnu/libc" \
         --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
-        -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
         src/cogo/asm/make_arm64_aapcs_elf_gas.S \
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
         -o build/smoke_sched_arm64 tests/smoke_sched.c $CORE_SRC src/cogo/timer.c
@@ -61,7 +67,15 @@ elif [ "$MODE" = "arm64" ]; then
     clang --target=aarch64-none-linux-gnu \
         --sysroot="$TC/aarch64-none-linux-gnu/libc" \
         --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
-        -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
+        src/cogo/asm/make_arm64_aapcs_elf_gas.S \
+        src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
+        -o build/smoke_sched_here_arm64 tests/smoke_sched_here.c $CORE_SRC src/cogo/timer.c
+    echo "built: build/smoke_sched_here_arm64"
+    clang --target=aarch64-none-linux-gnu \
+        --sysroot="$TC/aarch64-none-linux-gnu/libc" \
+        --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
         src/cogo/asm/make_arm64_aapcs_elf_gas.S \
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
         -o build/stress_cancel_arm64 tests/stress_cancel.c $CORE_SRC src/cogo/timer.c
@@ -69,7 +83,7 @@ elif [ "$MODE" = "arm64" ]; then
     clang --target=aarch64-none-linux-gnu \
         --sysroot="$TC/aarch64-none-linux-gnu/libc" \
         --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
-        -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
         src/cogo/asm/make_arm64_aapcs_elf_gas.S \
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
         -o build/bench_switch_arm64 tests/bench_switch.c $CORE_SRC src/cogo/timer.c
@@ -77,7 +91,7 @@ elif [ "$MODE" = "arm64" ]; then
     clang --target=aarch64-none-linux-gnu \
         --sysroot="$TC/aarch64-none-linux-gnu/libc" \
         --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
-        -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
         src/cogo/asm/make_arm64_aapcs_elf_gas.S \
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
         -o build/smoke_sync_arm64 tests/smoke_sync.c $CORE_SRC src/cogo/timer.c
@@ -85,7 +99,7 @@ elif [ "$MODE" = "arm64" ]; then
     clang --target=aarch64-none-linux-gnu \
         --sysroot="$TC/aarch64-none-linux-gnu/libc" \
         --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
-        -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
         src/cogo/asm/make_arm64_aapcs_elf_gas.S \
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
         -o build/smoke_chan_arm64 tests/smoke_chan.c $CORE_SRC src/cogo/chan.c src/cogo/timer.c
@@ -93,7 +107,7 @@ elif [ "$MODE" = "arm64" ]; then
     clang --target=aarch64-none-linux-gnu \
         --sysroot="$TC/aarch64-none-linux-gnu/libc" \
         --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
-        -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
         src/cogo/asm/make_arm64_aapcs_elf_gas.S \
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
         -o build/smoke_spsc_arm64 tests/smoke_spsc.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c
@@ -101,7 +115,7 @@ elif [ "$MODE" = "arm64" ]; then
     clang --target=aarch64-none-linux-gnu \
         --sysroot="$TC/aarch64-none-linux-gnu/libc" \
         --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
-        -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
         src/cogo/asm/make_arm64_aapcs_elf_gas.S \
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
         -o build/smoke_timer_arm64 tests/smoke_timer.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c
@@ -109,11 +123,27 @@ elif [ "$MODE" = "arm64" ]; then
     clang --target=aarch64-none-linux-gnu \
         --sysroot="$TC/aarch64-none-linux-gnu/libc" \
         --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
-        -static -std=c11 -O2 -Wall -pthread -Iinclude -Isrc/cogo \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
         src/cogo/asm/make_arm64_aapcs_elf_gas.S \
         src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
-        -o build/smoke_netio_arm64 tests/smoke_netio.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c
+        -o build/smoke_netio_arm64 tests/smoke_netio.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c src/cogo/fs_uring_linux.c
     echo "built: build/smoke_netio_arm64"
+    clang --target=aarch64-none-linux-gnu \
+        --sysroot="$TC/aarch64-none-linux-gnu/libc" \
+        --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
+        src/cogo/asm/make_arm64_aapcs_elf_gas.S \
+        src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
+        -o build/smoke_fs_hook_arm64 tests/smoke_fs_hook.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c src/cogo/fs_uring_linux.c
+    echo "built: build/smoke_fs_hook_arm64"
+    clang --target=aarch64-none-linux-gnu \
+        --sysroot="$TC/aarch64-none-linux-gnu/libc" \
+        --gcc-install-dir="$TC/lib/gcc/aarch64-none-linux-gnu/9.2.1" \
+        -static -std=c11 -O2 -Wall -D_GNU_SOURCE -pthread -Iinclude -Isrc/cogo \
+        src/cogo/asm/make_arm64_aapcs_elf_gas.S \
+        src/cogo/asm/jump_arm64_aapcs_elf_gas.S \
+        -o build/bench_fs_hook_arm64 tests/bench_fs_hook.c $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c src/cogo/fs_uring_linux.c
+    echo "built: build/bench_fs_hook_arm64"
 
 elif [ "$MODE" = "windows-arm64" ]; then
     # Windows context backend = fcontext PE asm (m9), cross-compiled with
@@ -131,9 +161,9 @@ elif [ "$MODE" = "windows-arm64" ]; then
     # and a real x64 Windows box is reachable over a reverse SSH tunnel.
     ZIG=${ZIG:-$HOME/projects/mediaserver-eval/zig-get/zig/zig}
     WIN_ASM="src/cogo/asm/make_arm64_aapcs_pe_armclang.S src/cogo/asm/jump_arm64_aapcs_pe_armclang.S"
-    WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio_win.c"
-    WIN_LIBS="-lwinmm -lws2_32"
-    for t in smoke_context smoke_sched smoke_sync smoke_chan smoke_spsc smoke_timer; do
+    WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio_win.c src/cogo/fs_iocp_win.c src/cogo/win_iocp_internal.c"
+    WIN_LIBS="-lwinmm -lws2_32 -lpsapi"
+    for t in smoke_context smoke_sched smoke_sched_here smoke_sync smoke_chan smoke_spsc smoke_timer; do
         $ZIG cc -target aarch64-windows-gnu -std=c11 -O2 -Wall \
             -Iinclude -Isrc -Isrc/cogo \
             -o "build/${t}_win_arm64.exe" "tests/$t.c" $WIN_CORE $WIN_ASM $WIN_LIBS
@@ -152,9 +182,9 @@ elif [ "$MODE" = "windows-x64" ]; then
     # target: a real x64 Windows box over SSH.
     ZIG=${ZIG:-$HOME/projects/mediaserver-eval/zig-get/zig/zig}
     WIN_ASM="src/cogo/asm/make_x86_64_ms_pe_clang_gas.S src/cogo/asm/jump_x86_64_ms_pe_clang_gas.S"
-    WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio_win.c"
-    WIN_LIBS="-lwinmm -lws2_32"
-    for t in smoke_context smoke_sched smoke_sync smoke_chan smoke_spsc smoke_timer; do
+    WIN_CORE="src/cogo/context.c src/cogo/scheduler.c src/cogo/sync.c src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio_win.c src/cogo/fs_iocp_win.c src/cogo/win_iocp_internal.c"
+    WIN_LIBS="-lwinmm -lws2_32 -lpsapi"
+    for t in smoke_context smoke_sched smoke_sched_here smoke_sync smoke_chan smoke_spsc smoke_timer; do
         $ZIG cc -target x86_64-windows-gnu -std=c11 -O2 -Wall \
             -Iinclude -Isrc -Isrc/cogo \
             -o "build/${t}_win_x64.exe" "tests/$t.c" $WIN_CORE $WIN_ASM $WIN_LIBS
@@ -180,7 +210,7 @@ elif [ "$MODE" = "android-arm64" ] || [ "$MODE" = "android-x64" ]; then
         ASM="src/cogo/asm/make_x86_64_sysv_elf_gas.S src/cogo/asm/jump_x86_64_sysv_elf_gas.S"
         SUF=android_x64
     fi
-    for t in smoke_context smoke_sched smoke_sync smoke_chan smoke_spsc smoke_timer smoke_netio; do
+    for t in smoke_context smoke_sched smoke_sched_here smoke_sync smoke_chan smoke_spsc smoke_timer smoke_netio; do
         $CCX -std=c11 -O2 -Wall $INC -o "build/${t}_${SUF}" "tests/$t.c" \
             $CORE_SRC src/cogo/chan.c src/cogo/spsc.c src/cogo/timer.c src/cogo/netio.c $ASM
         echo "built: build/${t}_${SUF}"

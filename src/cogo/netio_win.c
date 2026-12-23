@@ -25,15 +25,17 @@
  *   - SOCKET handles are ints-in-practice (per-process small handles);
  *     fd_ok() rejects anything above COGO_NETIO_FD_MAX with EINVAL
  *     rather than guessing at a map.
- *   - The STATIC hook layer does not exist here: Windows has no
- *     LD_PRELOAD. install(HOOK_AUTO) succeeds with an empty hook table
- *     and describe() says so; the explicit cogo_net_* API is the way.
+ *   - The libc network hook layer does not exist here: Windows has no
+ *     LD_PRELOAD. cogo_hook_install(COGO_HOOK_TARGET_NET) returns
+ *     EUNSUPPORTED; COGO_HOOK_TARGET_FILE installs the IOCP file IAT hook;
+ *     the explicit cogo_net_* API is the way for networking.
  *   - errno is the CRT errno (bridged like netio.c), and wsa2errno
  *     maps WSAEWOULDBLOCK->EAGAIN so rw_generic's retry loop keeps its
  *     POSIX shape unchanged.
  *
- * Lock ordering (same as netio.c): fd_mu -> g_lock. The reactor thread
- * takes fd_mu, never g_lock.
+ * Lock ordering (same as netio.c): fd_mu -> g_lock. Packet handlers run on
+ * the shared IOCP hub reactor or on an fs_iocp inline-polling worker; both
+ * enter reactor_complete under s_fdmu, never hold s_fdmu while sleeping.
  */
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -61,6 +63,8 @@
 #include "cogo/sync.h"
 #include "cogo/timer.h"
 #include "internal.h"
+#include "fs_iocp_win.h"
+#include "win_iocp_internal.h"
 
 /* ---------------------------------------------------------------- */
 /* errno across coroutine migration (same trick as netio.c)          */
@@ -276,6 +280,7 @@ static cogo_os_mu s_fdmu = COGO_OS_MU_INIT;
 static atomic_int s_installed = 0;
 static cogo_os_mu s_install_mu = COGO_OS_MU_INIT;
 static int s_hook_mode = COGO_HOOK_NONE;
+static int s_hook_target = COGO_HOOK_TARGET_NONE;
 static char s_missing[256];
 
 /* SOCKET handle value in range (the fd table is indexed by them). */
@@ -378,11 +383,13 @@ COGO_EXPORT cogo_us cogo_fd_get_recv_timeout(int fd) {
 }
 
 /* ---------------------------------------------------------------- */
-/* 2. reactor: one IOCP thread + PQCS stop + shared accept event     */
+/* 2. reactor: shared process-wide IOCP hub + shared accept event    */
 /* ---------------------------------------------------------------- */
 
+/* s_iocp caches the hub port for bind_iocp/describe; the hub thread (shared
+ * with the file backend and timer sets) owns the GQCS loop.  s_reactor_on
+ * reflects whether the net backend is registered/active. */
 static HANDLE s_iocp = NULL;
-static cogo_os_thread s_reactor_thr = NULL;
 static atomic_int s_reactor_on = 0;
 static WSAEVENT s_accept_evt = WSA_INVALID_EVENT;
 static atomic_int s_wsa_started = 0;
@@ -398,6 +405,23 @@ typedef struct fd_waiter {
 
 static fd_waiter *s_wait[COGO_NETIO_FD_MAX];
 
+/* Claim the single waiter slot for fd and register one net waiter with the
+ * shared IOCP hub (keeps the reactor polling GQCS while a wait is armed).
+ * Caller holds s_fdmu. */
+static void wait_slot_set_locked(int fd, fd_waiter *w) {
+    s_wait[fd] = w;
+    cogo_win_iocp_waiter_enter(COGO_WIN_IOCP_WAIT_NET);
+}
+
+/* Release fd's waiter slot if set and drop its hub waiter registration.
+ * Caller holds s_fdmu; idempotent on an already-cleared slot. */
+static void wait_slot_clear_locked(int fd) {
+    if (s_wait[fd]) {
+        s_wait[fd] = NULL;
+        cogo_win_iocp_waiter_exit(COGO_WIN_IOCP_WAIT_NET);
+    }
+}
+
 /* Deliver one completion for fd (s_fdmu held): wake the waiter, free the
  * slot. Canceled pre-posted ops come back as OPERATIONS_ABORTED packets
  * and reach here as ok=0 -> COGO_EV_ERROR. */
@@ -410,7 +434,7 @@ static void waiter_finish_locked(int fd, int fired, int ev, int canceled) {
     w->events_out = ev;
     w->canceled = canceled;
     if (fired || canceled) {
-        s_wait[fd] = NULL;
+        wait_slot_clear_locked(fd);
     }
     cogo_wakeup_now(w->tok);
 }
@@ -500,31 +524,20 @@ static void reactor_complete(wsaop *op, int good) {
     cogo_os_mu_unlock(&s_fdmu);
 }
 
-/* Reactor thread body: GetQueuedCompletionStatus loop delivering packets
- * via reactor_complete; also polls FD_ACCEPT after every iteration (bounded
- * by the 200ms timeout previously, which starved listeners under a steady
- * completion stream); exits when s_reactor_on clears. */
-static void *reactor_main(void *arg) {
-    (void)arg;
-    while (atomic_load(&s_reactor_on)) {
-        DWORD bytes = 0;
-        ULONG_PTR key = 0;
-        OVERLAPPED *ov = NULL;
-        BOOL ok = GetQueuedCompletionStatus(s_iocp, &bytes, &key, &ov, 200);
-        reactor_poll_accepts();
-        if (!ok && ov == NULL) {
-            /* timeout or spurious: loop to the flag check / accept poll */
-            continue;
-        }
-        wsaop *op = CONTAINING_RECORD(ov, wsaop, ov);
-        if (!ok) {
-            int e = (int)GetLastError();
-            reactor_complete(op, e == 0 ? 1 : 0);
-            continue;
-        }
-        reactor_complete(op, 1);
+/* Shared-hub packet handler: decode the wsaop and deliver it under s_fdmu.
+ * May run on the hub reactor thread or on an fs_iocp inline-polling worker,
+ * so it must not assume single-threaded callers; reactor_complete's s_fdmu
+ * check is the synchronization point. */
+static void net_iocp_packet(ULONG_PTR key, DWORD bytes, LPOVERLAPPED ov,
+                            BOOL ok, DWORD err) {
+    (void)key;
+    (void)bytes;
+    if (!ov) {
+        return;
     }
-    return NULL;
+    wsaop *op = CONTAINING_RECORD(ov, wsaop, ov);
+    int good = ok ? 1 : (err == 0 ? 1 : 0);
+    reactor_complete(op, good);
 }
 
 /* WSAStartup once per process; 0 ok, -1 on failure. */
@@ -540,8 +553,11 @@ static int wsa_start_once(void) {
     return 0;
 }
 
-/* Create the IOCP + accept event, set s_reactor_on, spawn the thread;
- * full rollback on any failure. Caller holds s_install_mu. */
+/* Ensure WSAStartup ran, the shared IOCP hub is running, the accept event
+ * exists and the net handler/poll callback are registered with the hub.  The
+ * hub thread is process-wide (shared with fs_iocp_win and timer sets), so
+ * there is no per-net thread to roll back; failure leaves s_reactor_on clear
+ * and invalidates the cached port/event. Caller holds s_install_mu. */
 static cogo_result reactor_start_locked(void) {
     if (atomic_load(&s_reactor_on)) {
         return COGO_OK;
@@ -549,25 +565,22 @@ static cogo_result reactor_start_locked(void) {
     if (wsa_start_once() != 0) {
         return COGO_ERROR;
     }
-    s_iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    if (cogo_win_iocp_start() != 0) {
+        return COGO_ERROR;
+    }
+    s_iocp = cogo_win_iocp_port();
     if (s_iocp == NULL) {
         return COGO_ERROR;
     }
-    s_accept_evt = WSACreateEvent();
     if (s_accept_evt == WSA_INVALID_EVENT) {
-        CloseHandle(s_iocp);
-        s_iocp = NULL;
-        return COGO_ERROR;
+        s_accept_evt = WSACreateEvent();
+        if (s_accept_evt == WSA_INVALID_EVENT) {
+            s_iocp = NULL;
+            return COGO_ERROR;
+        }
     }
+    cogo_win_iocp_register_net(net_iocp_packet, reactor_poll_accepts);
     atomic_store(&s_reactor_on, 1);
-    if (cogo_os_thread_create(&s_reactor_thr, reactor_main, NULL) != 0) {
-        atomic_store(&s_reactor_on, 0);
-        WSACloseEvent(s_accept_evt);
-        s_accept_evt = WSA_INVALID_EVENT;
-        CloseHandle(s_iocp);
-        s_iocp = NULL;
-        return COGO_ERROR;
-    }
     return COGO_OK;
 }
 
@@ -589,7 +602,7 @@ static int bind_iocp(int fd) {
      * (documented) or ERROR_INVALID_PARAMETER (measured on ARM64, the
      * original gle=87 fault). Both mean "already associated" = success. */
     HANDLE h = CreateIoCompletionPort((HANDLE)(uintptr_t)(SOCKET)(uintptr_t)fd,
-                                      s_iocp, (ULONG_PTR)fd, 0);
+                                      s_iocp, COGO_WIN_IOCP_KEY_NET(fd), 0);
     if (h == NULL) {
         int e = (int)GetLastError();
         if (e != ERROR_ALREADY_EXISTS && e != ERROR_INVALID_PARAMETER) {
@@ -731,7 +744,7 @@ COGO_EXPORT cogo_result cogo_fd_wait(int fd, int events, cogo_us deadline_us,
         cogo_os_mu_unlock(&s_fdmu);
         return COGO_EBUSY;
     }
-    s_wait[fd] = &w;
+    wait_slot_set_locked(fd, &w);
     s_fd[fd].listening = 0;
     cogo_os_mu_unlock(&s_fdmu);
 
@@ -775,7 +788,7 @@ COGO_EXPORT cogo_result cogo_fd_wait(int fd, int events, cogo_us deadline_us,
 
     if (arm_err) {
         cogo_os_mu_lock(&s_fdmu);
-        s_wait[fd] = NULL;
+        wait_slot_clear_locked(fd);
         cogo_os_mu_unlock(&s_fdmu);
         /* nothing was pre-posted or the submit failed outright: no packet
          * will ever arrive for this op, so it is ours to drop */
@@ -794,7 +807,7 @@ COGO_EXPORT cogo_result cogo_fd_wait(int fd, int events, cogo_us deadline_us,
     s_fd[fd].listening = 0;
     if (!fired) {
         if (!canceled) {
-            s_wait[fd] = NULL;
+            wait_slot_clear_locked(fd);
         }
         if (!was_listening && op != NULL) {
             /* Mark canceled and cancel while s_fdmu is held: the reactor
@@ -848,6 +861,23 @@ COGO_EXPORT cogo_result cogo_fd_wait_readable(int fd, cogo_us deadline_us) {
 COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us) {
     return cogo_fd_wait(fd, COGO_EV_WRITE | COGO_EV_ERROR | COGO_EV_HUP,
                         deadline_us, NULL);
+}
+
+/* [ANY] Callback watches are not implemented on the Windows backend yet.
+ * Declared in netio.h for API parity; the Linux/epoll backend implements
+ * them (used by the io_uring experiment's cold-fallback path). */
+COGO_EXPORT cogo_result cogo_fd_watch_add(int fd, int events,
+                                          cogo_fd_watch_fn cb, void *ctx) {
+    (void)fd;
+    (void)events;
+    (void)cb;
+    (void)ctx;
+    return COGO_EUNSUPPORTED;
+}
+
+COGO_EXPORT cogo_result cogo_fd_watch_del(int fd) {
+    (void)fd;
+    return COGO_EUNSUPPORTED;
 }
 
 /* ---------------------------------------------------------------- */
@@ -1207,15 +1237,45 @@ COGO_EXPORT cogo_result cogo_fd_on_close(int fd) {
 /* 5. hook layer: NOT AVAILABLE on Windows (no preload mechanism)     */
 /* ---------------------------------------------------------------- */
 
-COGO_EXPORT cogo_result cogo_netio_install(cogo_hook_mode mode) {
-    if (mode != COGO_HOOK_NONE) {
-        snprintf(s_missing, sizeof(s_missing),
-                 "static hooks unsupported on Windows (no preload); "
-                 "explicit cogo_net_* API only");
-        return COGO_EUNSUPPORTED;
+COGO_EXPORT cogo_result cogo_hook_install(cogo_hook_target target) {
+    if (((unsigned)target & ~(unsigned)(COGO_HOOK_TARGET_NET |
+                                       COGO_HOOK_TARGET_FILE)) != 0) {
+        cogo_set_last_error("netio: invalid hook target bits");
+        return COGO_EINVAL;
     }
     cogo_os_mu_lock(&s_install_mu);
-    s_hook_mode = COGO_HOOK_NONE;
+    if (atomic_load(&s_installed)) {
+        cogo_os_mu_unlock(&s_install_mu);
+        return COGO_OK; /* idempotent */
+    }
+    if (target == COGO_HOOK_TARGET_NONE) {
+        s_hook_mode = COGO_HOOK_NONE;
+        s_hook_target = COGO_HOOK_TARGET_NONE;
+        cogo_os_mu_unlock(&s_install_mu);
+        return COGO_OK;
+    }
+    if ((unsigned)target & (unsigned)COGO_HOOK_TARGET_NET) {
+        snprintf(s_missing, sizeof(s_missing),
+                 "network libc hooks unsupported on Windows (no preload); "
+                 "use explicit cogo_net_* API or FILE target");
+        cogo_set_last_error(s_missing);
+        cogo_os_mu_unlock(&s_install_mu);
+        return COGO_EUNSUPPORTED;
+    }
+    /* FILE target: patch IAT for the Win32 file APIs; all non-device paths
+     * are hooked (prefix filter is only exposed by the experiment header). */
+    int rc = cogo_fs_iocp_hook_install(NULL);
+    if (rc != 0) {
+        snprintf(s_missing, sizeof(s_missing),
+                 "file IOCP hook install failed (win32 error %d)", -rc);
+        cogo_set_last_error(s_missing);
+        cogo_os_mu_unlock(&s_install_mu);
+        return rc == -(int)ERROR_CALL_NOT_IMPLEMENTED ? COGO_EUNSUPPORTED
+                                                       : COGO_ERROR;
+    }
+    s_hook_mode = COGO_HOOK_STATIC;
+    s_hook_target = (int)target;
+    s_missing[0] = '\0';
     atomic_store(&s_installed, 1);
     cogo_os_mu_unlock(&s_install_mu);
     return COGO_OK;
@@ -1227,8 +1287,12 @@ COGO_EXPORT int cogo_netio_is_installed(void) {
 
 COGO_EXPORT cogo_result cogo_netio_uninstall(void) {
     cogo_os_mu_lock(&s_install_mu);
+    if ((unsigned)s_hook_target & (unsigned)COGO_HOOK_TARGET_FILE) {
+        cogo_fs_iocp_hook_uninstall();
+    }
     atomic_store(&s_installed, 0);
     s_hook_mode = COGO_HOOK_NONE;
+    s_hook_target = COGO_HOOK_TARGET_NONE;
     cogo_os_mu_unlock(&s_install_mu);
     return COGO_OK;
 }
@@ -1237,13 +1301,18 @@ COGO_EXPORT cogo_result cogo_netio_describe(char *report, size_t report_size) {
     if (!report || report_size == 0) {
         return COGO_EINVAL;
     }
+    const char *hooks =
+        ((unsigned)s_hook_target & (unsigned)COGO_HOOK_TARGET_FILE)
+            ? "file(IAT/IOCP)"
+            : "none(explicit API only)";
     int n = snprintf(report, report_size,
                      "netio[win-IOCP]: reactor=%s iocp=%s accept_evt=%s "
-                     "hooks=none(explicit API only) wsa=%s "
+                     "hooks=%s wsa=%s "
                      "missing: %s",
                      atomic_load(&s_reactor_on) ? "on" : "off",
                      s_iocp ? "ok" : "down",
                      s_accept_evt != WSA_INVALID_EVENT ? "ok" : "down",
+                     hooks,
                      atomic_load(&s_wsa_started) ? "2.2" : "no",
                      s_missing[0] ? s_missing : "-");
     return (n > 0 && (size_t)n < report_size) ? COGO_OK : COGO_ERROR;
@@ -1257,11 +1326,24 @@ COGO_EXPORT cogo_result cogo_netio_get_hooks(cogo_libc_hooks *out) {
     if (!out) {
         return COGO_EINVAL;
     }
-    memset(out, 0, sizeof(*out)); /* Windows: nothing is hooked, ever */
+    memset(out, 0, sizeof(*out)); /* Windows: no libc network hooks; file hook
+                                   * is IAT-level and not in this table. */
     return COGO_OK;
 }
 
 COGO_EXPORT int cogo_netio_hook_active(const char *name) {
-    (void)fd_registered; (void)name; /* no hooks -> never active */
+    if (!name || !((unsigned)s_hook_target &
+                   (unsigned)COGO_HOOK_TARGET_FILE)) {
+        return 0;
+    }
+    static const char *const file_hooks[] = {
+        "CreateFileW", "CreateFileA", "ReadFile", "WriteFile",
+        "SetFilePointerEx", "SetFilePointer", "CloseHandle"
+    };
+    for (size_t i = 0; i < sizeof(file_hooks) / sizeof(file_hooks[0]); i++) {
+        if (strcmp(name, file_hooks[i]) == 0) {
+            return 1;
+        }
+    }
     return 0;
 }

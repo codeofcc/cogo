@@ -54,10 +54,9 @@
  *     returned EPERM). Zero-initialized storage works, per the COGO_*_INIT
  *     contract. cogo_once keeps its own single-word state (low 2 bits).
  *
- * Deadline variants: cogo_mutex_lock_until/lock_for and
- * cogo_waitgroup_wait_ms are implemented (timer WAKE entries); the cond
- * predicate/deadline trio (cond_wait_for/until/for_ms) is still a v0.1
- * EUNSUPPORTED stub - see NOTES.md "v0.1 scope".
+ * Deadline variants: cogo_mutex_lock_until/lock_for, cogo_waitgroup_wait_ms
+ * and the cond predicate/deadline trio (cond_wait_for/until/for_ms) all use
+ * timer WAKE entries on coroutines and cv timed waits on OS threads.
  */
 #include "cogo/sync.h"
 #include "internal.h"
@@ -1195,7 +1194,11 @@ static swait *cond_take_all_locked(cond_impl *ci, int *n_coros)
     return list;
 }
 
-cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
+/* Validate cond/mutex pair and that the caller currently owns m
+ * (cogo_cond_wait's pthread-style precondition). On success fills impl
+ * pointers; on failure returns the same codes as the public entry points. */
+static cogo_result cond_validate_held(cogo_cond *c, cogo_mutex *m,
+                                      cond_impl **ci_out, mux_impl **mi_out)
 {
     if (!c || !m) {
         return COGO_EINVAL;
@@ -1206,7 +1209,6 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
         return COGO_ENOMEM;
     }
     whoami me = whoami_now();
-
     cogo_os_mu_lock(&mi->mu);
     int holds = (atomic_load(&mi->state) & MUX_LOCKED) &&
                 mux_owner_is_me(mi, &me);
@@ -1214,6 +1216,22 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
     if (!holds) {
         return COGO_EPERM;             /* pthread would be UB here       */
     }
+    *ci_out = ci;
+    *mi_out = mi;
+    return COGO_OK;
+}
+
+/* Core wait on `c` with m held, returning with m held again.
+ * deadline_us == COGO_NO_DEADLINE waits forever (notify/cancel only);
+ * otherwise a timer WAKE entry bounds the park and timeout is reported as
+ * COGO_ETIMEDOUT. A notify that races the deadline (node already dequeued)
+ * resolves to COGO_OK, matching wait_until's "grant beat deadline" rule.
+ * Called only after cond_validate_held() succeeded. */
+static cogo_result cond_wait_deadline_impl(cogo_mutex *m,
+                                           cond_impl *ci, mux_impl *mi,
+                                           cogo_us deadline_us)
+{
+    whoami me = whoami_now();
 
     if (!me.coro) {
         /* OS thread: release m, block on the condvar, retake m.
@@ -1261,13 +1279,44 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
          * way.  We already published n_os, so every notify from here on
          * either increments the ticket count or signals while we hold
          * ci->mu across the predicate check. */
+        int timedout = 0;
         while (!ci->os_wake_pending) {
-            cogo_os_cv_wait(&ci->cv_os, &ci->mu);
+            if (deadline_us == COGO_NO_DEADLINE) {
+                cogo_os_cv_wait(&ci->cv_os, &ci->mu);
+                continue;
+            }
+            cogo_us now = cogo_now_us();
+            if (now >= deadline_us) {
+                timedout = 1;
+                break;
+            }
+            cogo_us rem = deadline_us - now;
+            long ms = (long)((rem + 999) / 1000);
+            if (ms <= 0) {
+                ms = 1;
+            }
+            if (ms > 0x7FFFFFFFL) {
+                ms = 0x7FFFFFFFL;
+            }
+            struct timespec ts;
+            cogo_os_deadline_after_ms(&ts, ms);
+            (void)cogo_os_cv_wait_until(&ci->cv_os, &ci->mu, &ts);
         }
-        ci->os_wake_pending--;  /* consume ONE ticket; extras stay valid */
+        int notified = 0;
+        if (ci->os_wake_pending) {
+            ci->os_wake_pending--; /* consume ONE ticket; extras stay valid */
+            notified = 1;
+        }
         ci->n_os--;
         cogo_os_mu_unlock(&ci->mu);
-        return cogo_mutex_lock(m);
+        cogo_result rr = cogo_mutex_lock(m);
+        if (rr != COGO_OK) {
+            return rr;
+        }
+        if (notified) {
+            return COGO_OK;
+        }
+        return timedout ? COGO_ETIMEDOUT : COGO_OK;
     }
 
     /* Coroutine path. */
@@ -1281,7 +1330,12 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
     cogo_os_mu_unlock(&ci->mu);
 
     cogo_mutex_unlock(m);                    /* release while parked     */
-    cogo_suspend();
+    cogo_result sr = COGO_OK;
+    if (deadline_us == COGO_NO_DEADLINE) {
+        cogo_suspend();
+    } else {
+        sr = cogo_suspend_until(deadline_us, NULL);
+    }
 
     /* Resumed. Reconcile under ci->mu ALWAYS, even when a notify dequeued
      * us: the notifier holds ci->mu while it walks the detached chain and
@@ -1291,7 +1345,8 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
      * node). If we are still queued this unlink removes us and undoes
      * the nwait++ done at push time. */
     cogo_os_mu_lock(&ci->mu);
-    if (swait_unlink(&ci->q, &w)) {
+    int queued = swait_unlink(&ci->q, &w);
+    if (queued) {
         ci->nwait--;
     }
     cogo_os_mu_unlock(&ci->mu);
@@ -1301,30 +1356,88 @@ cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
     if (r != COGO_OK) {
         return r;                      /* real error (ENOMEM/EINVAL)     */
     }
-    return cogo_task_canceled() ? COGO_ECANCELED : COGO_OK;
+    if (cogo_task_canceled()) {
+        return COGO_ECANCELED;
+    }
+    if (!queued) {
+        return COGO_OK;                /* notify dequeued us            */
+    }
+    if (sr == COGO_ETIMEDOUT) {
+        return COGO_ETIMEDOUT;
+    }
+    if (sr != COGO_OK) {
+        return sr;                     /* stopped timer set, arm failure */
+    }
+    return COGO_OK;                    /* spurious wake before deadline  */
+}
+
+cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m)
+{
+    cond_impl *ci;
+    mux_impl *mi;
+    cogo_result vr = cond_validate_held(c, m, &ci, &mi);
+    if (vr != COGO_OK) {
+        return vr;
+    }
+    return cond_wait_deadline_impl(m, ci, mi, COGO_NO_DEADLINE);
+}
+
+/* Shared body of the predicate forms. `pred` is evaluated with m held;
+ * every return path leaves m held, like cogo_cond_wait. */
+static cogo_result cond_wait_pred_until(cogo_cond *c, cogo_mutex *m,
+                                        cogo_us deadline_us,
+                                        cogo_predicate pred, void *pred_ctx)
+{
+    if (!c || !m || !pred) {
+        return COGO_EINVAL;
+    }
+    cond_impl *ci;
+    mux_impl *mi;
+    cogo_result vr = cond_validate_held(c, m, &ci, &mi);
+    if (vr != COGO_OK) {
+        return vr;
+    }
+    for (;;) {
+        if (pred(pred_ctx)) {
+            return COGO_OK;
+        }
+        if (deadline_us != COGO_NO_DEADLINE &&
+            deadline_us <= cogo_now_us()) {
+            return COGO_ETIMEDOUT;
+        }
+        cogo_result r = cond_wait_deadline_impl(m, ci, mi, deadline_us);
+        if (r == COGO_OK) {
+            continue;                  /* re-check predicate under m    */
+        }
+        if (r == COGO_ETIMEDOUT) {
+            return pred(pred_ctx) ? COGO_OK : COGO_ETIMEDOUT;
+        }
+        return r;
+    }
 }
 
 cogo_result cogo_cond_wait_for(cogo_cond *c, cogo_mutex *m,
                                cogo_predicate pred, void *pred_ctx)
 {
-    (void)c; (void)m; (void)pred; (void)pred_ctx;
-    return COGO_EUNSUPPORTED;          /* timer module pending */
+    return cond_wait_pred_until(c, m, COGO_NO_DEADLINE, pred, pred_ctx);
 }
 
 cogo_result cogo_cond_wait_until(cogo_cond *c, cogo_mutex *m,
                                  cogo_us deadline_us,
                                  cogo_predicate pred, void *pred_ctx)
 {
-    (void)c; (void)m; (void)deadline_us; (void)pred; (void)pred_ctx;
-    return COGO_EUNSUPPORTED;
+    return cond_wait_pred_until(c, m, deadline_us, pred, pred_ctx);
 }
 
 cogo_result cogo_cond_wait_for_ms(cogo_cond *c, cogo_mutex *m,
                                   cogo_ms timeout_ms,
                                   cogo_predicate pred, void *pred_ctx)
 {
-    (void)c; (void)m; (void)timeout_ms; (void)pred; (void)pred_ctx;
-    return COGO_EUNSUPPORTED;
+    if (timeout_ms < 0) {
+        return COGO_EINVAL;
+    }
+    cogo_us dl = cogo_deadline_add_ms(cogo_now_us(), timeout_ms);
+    return cond_wait_pred_until(c, m, dl, pred, pred_ctx);
 }
 
 int cogo_cond_notify_one(cogo_cond *c)

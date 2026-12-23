@@ -95,42 +95,43 @@ typedef enum cogo_io_event {
  * Install / inspect
  * ========================================================================== */
 
-/* [ANY] Install the libc hook layer and start the reactor thread(s).
- * Idempotent. Safe to call before any scheduler start.
- *
- * Two hooking modes, and the choice is a build-time property, not a runtime
- * one - getting this wrong is how the predecessor shipped a broken Linux
- * build for months:
- *
- *   dynamic: hooks resolve the original libc symbols with dlsym(RTLD_NEXT).
- *            Works when cogo is a shared library. FAILS when everything is
- *            statically linked, because RTLD_NEXT then has nothing to find.
- *   static:  hooks call libc.a's internal aliases (__read, __recv, ...).
- *            Required for static links. Not every libc provides every alias:
- *            glibc's libc.a has no __recv/__send, bionic's has no __usleep,
- *            so a static build must be verified per libc, and cogo reports
- *            which aliases it found at install time rather than crashing at
- *            first use (COGO_EUNSUPPORTED with the missing name in
- *            cogo_last_error()).
- *
- * mode: COGO_HOOK_AUTO picks static when the link is known-static, else
- * dynamic. Override it when you know better - the heuristic that the
- * predecessor used (BUILD_SHARED_LIBS == OFF, or a "-static" *substring* in
- * the linker flags) misclassified Android builds, because the NDK always
- * passes -static-libstdc++, and that substring matched. */
-typedef enum cogo_hook_mode {
-    COGO_HOOK_AUTO = 0,
-    COGO_HOOK_DYNAMIC = 1,
-    COGO_HOOK_STATIC = 2,
-    COGO_HOOK_NONE = 3      /* no libc hooking: explicit API only */
-} cogo_hook_mode;
+/* [ANY] What the hook layer should cover. Values are a bitmask so callers
+ * can OR them: 0 = nothing, 2 = network (libc socket/pipe/poll/read/write
+ * wrappers on POSIX), 4 = file (Linux: io_uring-backed open/open64/openat/
+ * openat64/pread/pwrite/pread64/pwrite64/read/write on regular files opened
+ * inside a coroutine after install; Windows: CreateFile/ReadFile/WriteFile/
+ * SetFilePointer/CloseHandle via IOCP), 6 = both. */
+typedef enum cogo_hook_target {
+    COGO_HOOK_TARGET_NONE = 0,
+    COGO_HOOK_TARGET_NET  = 2,
+    COGO_HOOK_TARGET_FILE = 4,
+    COGO_HOOK_TARGET_ALL  = 6
+} cogo_hook_target;
 
-COGO_EXPORT cogo_result cogo_netio_install(cogo_hook_mode mode);
+/* [ANY] Install hooks for the selected target(s) and start the reactor
+ * thread(s). Idempotent. Safe to call before any scheduler start. The POSIX
+ * backend uses the static symbol-wrapper layer (originals via libc.a
+ * aliases/syscall, so it works for both static and shared links); cogo
+ * reports which aliases it found at install time rather than crashing at
+ * first use (COGO_EUNSUPPORTED with the missing name in cogo_last_error()).
+ *
+ * Call before starting coroutines or doing I/O. Passing COGO_HOOK_TARGET_NONE
+ * installs no hooks (explicit API only) and returns COGO_OK. Returns
+ * COGO_EUNSUPPORTED when a requested target has no backend on this platform
+ * (FILE on non-Linux POSIX/Android, NET on Windows), when the Linux kernel
+ * rejects io_uring_setup (old kernel / seccomp: ENOSYS, EPERM, EINVAL,
+ * EOPNOTSUPP, ENOTTY), or COGO_EINVAL for invalid bits. On Linux the FILE
+ * backend needs a running kernel io_uring (5.1+); a successful install
+ * starts one reactor thread for the ring, so file operations issued inside
+ * coroutines suspend until the reactor posts their CQE (buffered pread on a
+ * hot page cache first tries a non-blocking RWF_NOWAIT fast path). */
+COGO_EXPORT cogo_result cogo_hook_install(cogo_hook_target target);
 
 /* [ANY] Report what actually happened, because "install succeeded" is not
  * enough information to debug with. `report` receives a multi-line,
  * human-readable summary: mode chosen, which libc aliases were resolved,
- * which were missing, reactor thread count. */
+ * which were missing, reactor thread count, and FILE backend state (e.g.
+ * "file hook: io_uring (on)" on Linux). */
 COGO_EXPORT cogo_result cogo_netio_describe(char *report, size_t report_size);
 
 /* [ANY] Detach hooks. Only for teardown/testing: code already blocked inside
@@ -144,7 +145,9 @@ COGO_EXPORT int cogo_netio_is_installed(void);
  * Tunable through cogo_options.reactor_count BEFORE install. In the
  * predecessor this was hard-coded to 1 and raising it to 8 measured almost
  * no end-to-end gain at 24 concurrent network players - so treat raising it
- * as an experiment to be measured, not a fix to be assumed. */
+ * as an experiment to be measured, not a fix to be assumed. Reactor 0 also
+ * services the Linux io_uring ring fd and timerfds (tagged internal sources,
+ * not separately counted). */
 COGO_EXPORT int cogo_netio_reactor_count(void);
 
 /* ==========================================================================
@@ -177,6 +180,26 @@ COGO_EXPORT cogo_result cogo_fd_wait_for(int fd, int events, cogo_us duration_us
  * or something to write. Handles the ERROR/HUP combination for you. */
 COGO_EXPORT cogo_result cogo_fd_wait_readable(int fd, cogo_us deadline_us);
 COGO_EXPORT cogo_result cogo_fd_wait_writable(int fd, cogo_us deadline_us);
+
+/* ==========================================================================
+ * Reactor callbacks (default-off; explicit API only)
+ * ========================================================================== */
+
+/* Callback invoked on the reactor thread when `fd` is ready. It must not
+ * block or suspend, and should drain the source before returning; the watch
+ * stays armed (level-triggered) until cogo_fd_watch_del() is called. It may
+ * call cogo_fd_watch_del() for its own fd to stop further events. */
+typedef void (*cogo_fd_watch_fn)(int fd, int events, void *ctx);
+
+/* [ANY] Add a callback watch for `fd` on the shared reactor. The fd must not
+ * currently be parked in cogo_fd_wait() (COGO_EBUSY). Starts the reactor if
+ * needed. Existing cogo_fd_wait/socket paths are unchanged. Linux/epoll
+ * backend implements this; the Windows IOCP backend returns COGO_EUNSUPPORTED. */
+COGO_EXPORT cogo_result cogo_fd_watch_add(int fd, int events,
+                                          cogo_fd_watch_fn cb, void *ctx);
+/* [ANY] Remove a callback watch and its epoll registration. Safe from inside
+ * the callback. A delivery already copied by the reactor may still finish. */
+COGO_EXPORT cogo_result cogo_fd_watch_del(int fd);
 
 /* ==========================================================================
  * Descriptor setup
@@ -389,7 +412,11 @@ typedef struct cogo_libc_hooks {
  * that call is not hooked (it goes straight to libc). */
 COGO_EXPORT cogo_result cogo_netio_get_hooks(cogo_libc_hooks *out);
 
-/* [ANY] 1 if `name` (e.g. "recv") is currently hooked. Debugging aid. */
+/* [ANY] 1 if `name` (e.g. "recv") is currently hooked. Debugging aid.
+ * With the Linux FILE target active, file names "open", "open64", "openat",
+ * "openat64", "creat", "pread", "pread64", "pwrite", "pwrite64", "read",
+ * "write", and "file" also report 1; the Windows FILE target reports
+ * "ReadFile"/"WriteFile"/... as before. */
 COGO_EXPORT int cogo_netio_hook_active(const char *name);
 
 COGO_EXTERN_C_END

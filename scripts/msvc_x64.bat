@@ -55,20 +55,23 @@ if "%TEST%"=="unit_sync" set NETIO_LIB=ws2_32.lib
 if "%TEST%"=="unit_boundary" set NETIO_SRC=src\cogo\netio_win.c
 if "%TEST%"=="unit_boundary" set NETIO_OBJ=netio_win.obj
 if "%TEST%"=="unit_boundary" set NETIO_LIB=ws2_32.lib
+if not "%NETIO_SRC%"=="" set NETIO_SRC=%NETIO_SRC% src\cogo\fs_iocp_win.c
+if not "%NETIO_OBJ%"=="" set NETIO_OBJ=%NETIO_OBJ% fs_iocp_win.obj
+if not "%NETIO_LIB%"=="" set NETIO_LIB=%NETIO_LIB% psapi.lib
 
 cl /nologo /std:c11 /experimental:c11atomics /O2 /W3 ^
    /D_WIN32_WINNT=0x0601 /D_CRT_SECURE_NO_WARNINGS %EXTRA_INC% ^
    /Iinclude /Isrc /Isrc\cogo /c ^
    %TESTDIR%\%TEST%.c %TESTLIB_SRC% src\cogo\context.c src\cogo\scheduler.c ^
    src\cogo\sync.c src\cogo\chan.c src\cogo\spsc.c src\cogo\timer.c ^
-   %NETIO_SRC% || exit /b 1
+   src\cogo\win_iocp_internal.c %NETIO_SRC% || exit /b 1
 
 %MINGW%\bin\as.exe --64 -o make.obj src\cogo\asm\make_x86_64_ms_pe_clang_gas.S || exit /b 1
 %MINGW%\bin\as.exe --64 -o jump.obj src\cogo\asm\jump_x86_64_ms_pe_clang_gas.S || exit /b 1
 
 link /nologo /OUT:%TEST%_msvc.exe /SUBSYSTEM:CONSOLE ^
      %TEST%.obj %TESTLIB_OBJ% context.obj scheduler.obj sync.obj chan.obj ^
-     spsc.obj timer.obj %NETIO_OBJ% make.obj jump.obj kernel32.lib winmm.lib ^
+     spsc.obj timer.obj win_iocp_internal.obj %NETIO_OBJ% make.obj jump.obj kernel32.lib winmm.lib ^
      %NETIO_LIB% || exit /b 1
 
 echo msvc_x64: built %TEST%_msvc.exe

@@ -742,7 +742,7 @@ T_TEST(integ_cond_mutex_bounded)
 
 /* ======================================================================
  * 7. hook echo (POSIX only): the same loopback echo written in plain
- *    blocking style after cogo_netio_install(COGO_HOOK_AUTO) - read()/
+ *    blocking style after cogo_hook_install(COGO_HOOK_TARGET_NET) - read()/
  *    write()/accept()/connect()/poll()/close() are intercepted for
  *    registered fds inside coroutines and park on the reactor (Go
  *    netpoller shape, zero explicit fd_wait calls in this case).
@@ -862,7 +862,7 @@ T_TEST(integ_hook_echo)
 {
     T_REQUIRE(i_start());
     signal(SIGPIPE, SIG_IGN);
-    T_REQUIRE_EQ(cogo_netio_install(COGO_HOOK_AUTO), COGO_OK);
+    T_REQUIRE_EQ(cogo_hook_install(COGO_HOOK_TARGET_NET), COGO_OK);
     int lfd = -1, port = 0;
     T_REQUIRE(i_tcp_listen(&lfd, &port) == 0); /* socket() post-install:
                                                 * auto-registered + nb */

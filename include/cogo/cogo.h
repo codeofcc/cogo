@@ -28,8 +28,9 @@ COGO_EXPORT cogo_scheduler *cogo_default_scheduler(void);   /* [ANY] */
 COGO_EXPORT cogo_scheduler *cogo_scheduler_create(void);
 
 /* [ANY] min_threads: 0 -> number of CPU cores.
- * max_threads: 0 -> == min_threads. v0.1 runs a fixed pool of min_threads
- * (max_threads is validated and stored, dynamic growth lands later).
+ * max_threads: 0 -> == min_threads. Starts with min_threads workers and
+ * grows by one toward max_threads when every worker is marked blocked
+ * (running past cycle_timeout_us without yielding) and work is queued.
  * Upper bound is COGO_MAX_THREADS.
  *
  * Returns COGO_OK, or COGO_EBADSTATE if already started/shut down,
@@ -46,6 +47,29 @@ COGO_EXPORT cogo_result cogo_scheduler_start(cogo_scheduler *s,
  * the started pool's thread count on COGO_OK, 0 on failure. */
 COGO_EXPORT cogo_result cogo_start(int min_threads, int max_threads,
                                    int *cores_out /* may be NULL */);
+
+/* [ANY] Blocking libgo Scheduler::Start()-style start: the calling thread
+ * itself becomes worker 0 and runs the scheduler until it is stopped, so
+ * this call does not return while the scheduler is running. Only
+ * min_threads - 1 additional worker threads are created; min_threads == 0
+ * means CPU cores including the caller. max_threads/growth semantics match
+ * cogo_scheduler_start.
+ *
+ * Must be called from a plain OS thread (not from a coroutine and not from
+ * a scheduler worker): otherwise returns COGO_EBADSTATE without starting.
+ * Returns COGO_OK after cogo_scheduler_stop() / cogo_shutdown() stops and
+ * drains the scheduler; startup errors match cogo_scheduler_start. After
+ * it returns the caller is a plain OS thread again. */
+COGO_EXPORT cogo_result cogo_scheduler_start_here(cogo_scheduler *s,
+                                                  int min_threads,
+                                                  int max_threads);
+
+/* [ANY] Convenience for the default scheduler: blocking start on the
+ * calling thread (libgo Start() semantics). `cores_out` (when non-NULL) is
+ * filled with the worker count including the caller before blocking; 0 on
+ * failure. Returns when the scheduler stops, same as start_here. */
+COGO_EXPORT cogo_result cogo_start_here(int min_threads, int max_threads,
+                                        int *cores_out /* may be NULL */);
 
 /* [ANY] One-way: a stopped scheduler cannot be restarted. COGO_EBADSTATE. */
 COGO_EXPORT cogo_result cogo_scheduler_stop(cogo_scheduler *s);

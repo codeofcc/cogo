@@ -261,11 +261,12 @@ typedef enum cogo_fault_policy {
 typedef void (*cogo_fault_hook)(cogo_id task_id, cogo_result code,
                                 const char *msg, void *ctx);
 
-/* v0.1 status: stack_size, the stack allocator pair, reactor_count,
- * fault_policy/fault_hook and debug/debug_output are live. protect_stack_page,
- * cycle_timeout_us, dispatcher_thread_cycle_us, load_balance_rate,
- * epoll_event_size and enable_task_stat are stored for forward-compatible
- * options structs but are not consulted yet in this release. */
+/* v0.1 status (all options are live): protect_stack_page needs Linux and
+ * the built-in stack allocator (ignored with a custom stack_malloc_fn);
+ * reactor_count and epoll_event_size are read before netio install and are
+ * honored by the epoll backend (Windows IOCP always uses one reactor).
+ * enable_task_stat=0 makes cogo_task_stats/cogo_current_yield_count report
+ * zero and skips the per-event counters. */
 typedef struct cogo_options {
     /* ---- coroutine stacks ----
      * Per-coroutine stack bytes. 0 -> COGO_OPT_DEFAULT_STACK_SIZE.
@@ -303,7 +304,10 @@ typedef struct cogo_options {
      * InitializeReactorCount(1)) and raising it to 8 measured almost no
      * end-to-end improvement at 24 concurrent players. The knob exists here
      * because it must be measurable, not because 1 is known to be right.
-     * 0 -> implementation default (currently 1). */
+     * 0 -> implementation default (currently 1). Reactor 0 also services
+     * internal sources (the Linux io_uring ring fd and timerfds) via
+     * tagged epoll events, so those never add extra threads.
+     */
     int reactor_count;
 
     /* Events collected per epoll_wait. */

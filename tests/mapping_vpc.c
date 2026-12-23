@@ -260,7 +260,7 @@ static void vpc_consume_frame(void)
 static void vpc_netio(void)
 {
     /* Must happen before any ffmpeg call, not before the first cogo_go(). */
-    if (cogo_netio_install(COGO_HOOK_AUTO) != COGO_OK) return;
+    if (cogo_hook_install(COGO_HOOK_TARGET_NET) != COGO_OK) return;
 
     /* The assertion that the predecessor had to build by hand (probe4's
      * spinInWindow judge): prove the hook is really installed. */

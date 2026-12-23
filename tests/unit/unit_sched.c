@@ -368,6 +368,13 @@ T_TEST(options_roundtrip) /* must run FIRST: set_options is only legal before st
 {
     cogo_options opt;
     cogo_options_init(&opt);
+    /* Exercise the scheduler knobs the rest of this suite runs with:
+     * guard pages on Linux (ignored where unsupported), dispatcher live
+     * with a short blocking timeout so growth is observable. */
+    opt.protect_stack_page = 1;
+    opt.cycle_timeout_us = 1000;
+    opt.dispatcher_thread_cycle_us = 1000;
+    opt.load_balance_rate = 0.05f;
     T_REQUIRE_EQ(cogo_set_options(&opt), COGO_OK);
     {
         cogo_options got;
@@ -625,6 +632,92 @@ T_TEST(wb_go_null_fn)
     T_CHECK_EQ(cogo_go(NULL, NULL), (cogo_id)0);
 }
 
+/* Dispatcher feature coverage: a worker stuck in a long non-yielding
+ * coroutine is marked blocked after cycle_timeout_us; the dispatcher grows
+ * the pool toward max_threads and dispatches queued work to the new worker.
+ * Options must be the ones set in options_roundtrip (cycle timeout 1ms). */
+static atomic_int wb_grow_started;
+static atomic_int wb_grow_second;
+static atomic_int wb_grow_saw_second;
+
+static cogo_result wb_grow_spin_task(void *ctx)
+{
+    (void)ctx;
+    atomic_store(&wb_grow_started, 1);
+    cogo_us t0 = cogo_now_us();
+    while (!atomic_load(&wb_grow_second) &&
+           (cogo_now_us() - t0) < 5000 * 1000) {
+        /* busy without yielding: the worker is "blocked" past timeout */
+    }
+    atomic_store(&wb_grow_saw_second, atomic_load(&wb_grow_second));
+    return COGO_OK;
+}
+
+static cogo_result wb_grow_second_task(void *ctx)
+{
+    (void)ctx;
+    atomic_store(&wb_grow_second, 1);
+    return COGO_OK;
+}
+
+T_TEST(wb_dispatcher_grows_to_max_threads)
+{
+    T_REQUIRE(t_ensure_started());
+#if defined(__linux__) || defined(_WIN32)
+    cogo_options got;
+    T_REQUIRE_EQ(cogo_get_options(&got), COGO_OK);
+    T_REQUIRE(got.dispatcher_thread_cycle_us > 0);
+    T_REQUIRE(got.cycle_timeout_us > 0);
+    cogo_scheduler *s = cogo_scheduler_create();
+    T_REQUIRE(s != NULL);
+    T_REQUIRE_EQ(cogo_scheduler_start(s, 1, 2), COGO_OK);
+    atomic_store(&wb_grow_started, 0);
+    atomic_store(&wb_grow_second, 0);
+    atomic_store(&wb_grow_saw_second, 0);
+    cogo_go_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.scheduler = s;
+    T_REQUIRE(cogo_go_with(&opts, wb_grow_spin_task, NULL) != (cogo_id)0);
+    int waited = 0;
+    while (!atomic_load(&wb_grow_started) && waited++ < 2000) {
+        cogo_sleep_us(1000);
+    }
+    T_REQUIRE(atomic_load(&wb_grow_started));
+    T_REQUIRE(cogo_go_with(&opts, wb_grow_second_task, NULL) != (cogo_id)0);
+    waited = 0;
+    while (!atomic_load(&wb_grow_second) && waited++ < 3000) {
+        cogo_sleep_us(1000);
+    }
+    T_CHECK_EQ(atomic_load(&wb_grow_second), 1);
+    /* the second task must have run WHILE the first coroutine was still
+     * spinning on worker 0, i.e. on a dispatcher-grown worker */
+    T_CHECK_EQ(atomic_load(&wb_grow_saw_second), 1);
+    waited = 0;
+    while (cogo_scheduler_task_count(s) != 0 && waited++ < 3000) {
+        cogo_sleep_us(1000);
+    }
+    T_CHECK_EQ(cogo_scheduler_task_count(s), (uint64_t)0);
+    T_REQUIRE_EQ(cogo_scheduler_stop(s), COGO_OK);
+#endif
+}
+
+/* With protect_stack_page=1 (set in options_roundtrip) a stack too small
+ * for its guard pages is rejected at task creation on Linux. */
+T_TEST(wb_guard_rejects_tiny_stack)
+{
+    T_REQUIRE(t_ensure_started());
+#if defined(__linux__)
+    cogo_options got;
+    T_REQUIRE_EQ(cogo_get_options(&got), COGO_OK);
+    if (got.protect_stack_page > 0) {
+        cogo_go_opts opts;
+        memset(&opts, 0, sizeof opts);
+        opts.stack_size = 4096;
+        T_CHECK_EQ(cogo_go_with(&opts, wb_yield_task, NULL), (cogo_id)0);
+    }
+#endif
+}
+
 T_MAIN_BEGIN
 T_CASE(options_roundtrip)
 T_CASE(version_positive)
@@ -653,6 +746,8 @@ T_CASE(go_with_routes_to_given_scheduler)
     T_CASE(wb_scheduler_stop_drains_queued_task)
     T_CASE(wb_scheduler_start_zero_defaults)
     T_CASE(wb_go_null_fn)
+    T_CASE(wb_dispatcher_grows_to_max_threads)
+    T_CASE(wb_guard_rejects_tiny_stack)
     T_CASE(wb_strerror_all_enums)
 T_CASE(shutdown_is_terminal)
 T_MAIN_END

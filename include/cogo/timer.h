@@ -36,9 +36,13 @@ COGO_EXPORT cogo_timer_set *cogo_scheduler_timer(cogo_scheduler *s);
 COGO_EXPORT cogo_timer_set *cogo_default_timer(void);
 
 /* [ANY] Select dedicated-timer-thread mode (validated: alone must be 0/1).
- * v0.1 status: every timer set already dispatches from its own dedicated
- * thread, so the flag is recorded but does not change dispatch yet; 0 and 1
- * currently behave identically. (libgo called this UseAloneTimerThread.) */
+ * The flag is recorded but does not change dispatch in v0.1: 0 and 1 behave
+ * identically. Linux full-library builds drive timer sets from a timerfd on
+ * reactor 0 of the shared epoll reactor (no per-set thread); Windows builds
+ * drive them from the process-wide IOCP hub reactor shared with netio/file
+ * IOCP (no per-set thread, dedicated thread only as fallback); core-only
+ * builds that do not link netio.c, and other platforms, use a dedicated
+ * timer thread. (libgo called this UseAloneTimerThread.) */
 COGO_EXPORT cogo_result cogo_timer_set_alone_thread(cogo_timer_set *ts, int alone);
 
 /* [ANY] Stop the timer set. After this, pending timers are cancelled,

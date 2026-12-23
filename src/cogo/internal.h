@@ -50,6 +50,17 @@
 
 #define COGO_MAX_THREADS 256
 
+/* Internal hook mechanism selector. The public API exposes only
+ * cogo_hook_target via cogo_hook_install(); the implementation currently
+ * always uses the STATIC symbol-wrapper layer on POSIX. Kept here for
+ * describe/state bookkeeping and future backends. */
+typedef enum cogo_hook_mode {
+    COGO_HOOK_AUTO = 0,
+    COGO_HOOK_DYNAMIC = 1,
+    COGO_HOOK_STATIC = 2,
+    COGO_HOOK_NONE = 3
+} cogo_hook_mode;
+
 /* Saturating absolute deadline for the *_for entry points (now + delta).
  * cogo_us is int64_t: clamping to (cogo_us)UINT64_MAX yields -1, which IS
  * COGO_NO_DEADLINE ("forever") - a saturated timer_after landed at -1 in
@@ -104,6 +115,8 @@ struct cogo_task {
     void          *ctx;
     void          *stack;
     uint32_t       stack_size;
+    uint32_t       stack_total;   /* allocation bytes incl. guard pages;  */
+                                  /* == stack_size without guard pages    */
     cogo_fctx      handle;        /* see state machine comment            */
     cogo_fctx      back;          /* ctx of the last resuming worker;     */
                                   /* yield/suspend/exit jump here. Lives  */
@@ -162,9 +175,10 @@ enum cogo_sched_state { COGO_SCHED_CREATED = 0, COGO_SCHED_RUNNING, COGO_SCHED_S
  * push CASes the task in and a pop exchanges it out with no mutex at all;
  * the FIFO+cv only serve overflow, foreign pushes and idle parking. */
 typedef struct cogo_runq {
-    cogo_os_mu           mu;        /* guards head/tail and cv sleeps     */
+    cogo_os_mu           mu;        /* guards head/tail/len and cv sleeps */
     cogo_os_cv           cv;        /* popper parks here                  */
     cogo_task           *head, *tail;
+    int                  len;       /* FIFO entries, mu held (lane extra) */
     _Atomic(cogo_task *) lane;      /* runnext slot (CAS in, exchange out)*/
     _Atomic int          sleepers;  /* poppers parked on cv               */
 } cogo_runq;
@@ -177,17 +191,38 @@ struct cogo_scheduler {
                                          * first - ping-pong pairs settle
                                          * onto one worker and hand off
                                          * through the lock-free lane. */
-    cogo_os_thread *threads;
-    void          *worker_args;  /* worker_arg[] (scheduler.c), owned */
+    cogo_os_thread *threads;      /* [max_threads], indexed by worker id  */
+    void          *worker_args;  /* worker_arg[max_threads] (scheduler.c), owned */
                                  /* from start; freed in stop/rollback  */
-    int           nthreads;
-    int           max_threads;    /* growth beyond nthreads: v0.2         */
+    int           nthreads;       /* worker threads currently spawned,    */
+                                  /* g_lock held (set 0 at stop drain)    */
+    _Atomic int   nthreads_live;  /* snapshot workers read without g_lock */
+    int           max_threads;    /* growth ceiling (dispatcher/g_lock)   */
     unsigned int  rr;             /* foreign-push round-robin, g_lock     */
     _Atomic int   state;          /* cogo_sched_state; workers read it    */
                                 /* without g_lock (park/break check)      */
     _Atomic uint64_t live;        /* live coroutine count, g_lock held    */
     int           is_default;
     void         *timer_set;      /* lazy, owned by timer.c (opaque)      */
+    cogo_os_thread dispatch_thread;
+    int           dispatch_started; /* g_lock: dispatcher thread joined   */
+    /* Per-worker dispatcher probes: running != 0 while the worker is      */
+    /* inside a coroutine jump; mark_tick is refreshed at every jump entry */
+    /* / return. A worker with running && now-mark_tick > cycle_timeout    */
+    /* is "blocked" (long-running coroutine without a yield).             */
+    _Atomic int      worker_running[COGO_MAX_THREADS];
+    _Atomic uint64_t mark_tick[COGO_MAX_THREADS];
+    /* start_here mode: worker slot 0 is the calling thread of
+     * cogo_scheduler_start_here instead of a cogo_os_thread. There is no
+     * handle to join/detach for it; stop waits for worker0_exited instead.
+     * external_worker is written before RUNNING and never changes while
+     * workers exist; worker0_exited is guarded by qs[0].mu. */
+    int              external_worker;
+    int              worker0_exited; /* qs[0].mu */
+    cogo_os_cv       worker0_cv;     /* qs[0].mu: signals worker0_exited;
+                                      * dedicated so a runq push's signal
+                                      * cannot be stolen from a parked
+                                      * worker by stop's waiter. */
 };
 
 /* g_lock ordering: nothing else may be held while taking it.

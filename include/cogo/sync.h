@@ -136,11 +136,15 @@ COGO_EXPORT int cogo_mutex_is_locked(const cogo_mutex *m);
 COGO_EXPORT cogo_result cogo_cond_wait(cogo_cond *c, cogo_mutex *m);
 
 /* [ANY] Predicate form, so the loop above is one call and cannot be written
- * wrong. v0.1 STUB: always COGO_EUNSUPPORTED ("timer module pending" in
- * sync.c - the timer-driven park is not wired yet). Today's working form is
- * cogo_cond_wait + a manual predicate loop. When implemented this returns
- * COGO_OK when pred is true, COGO_ETIMEDOUT on deadline, COGO_ECANCELED on
- * cancellation. */
+ * wrong. Call with the mutex held; the mutex is held on EVERY return path.
+ * `pred(pred_ctx)` is evaluated while holding m. Returns COGO_OK when pred
+ * is true, COGO_ETIMEDOUT when the deadline passes with pred still false,
+ * COGO_ECANCELED if the coroutine is canceled while parked, COGO_EINVAL
+ * for NULL ctx/pred or negative timeout_ms, COGO_EPERM if m is not held.
+ *   - wait_for: no deadline (returns only on pred/cancel).
+ *   - wait_until: absolute monotonic deadline from cogo_now_us();
+ *     COGO_NO_DEADLINE means forever.
+ *   - wait_for_ms: relative timeout; 0 checks pred once without parking. */
 typedef int (*cogo_predicate)(void *pred_ctx);
 COGO_EXPORT cogo_result cogo_cond_wait_for(cogo_cond *c, cogo_mutex *m,
                                            cogo_predicate pred, void *pred_ctx);

@@ -23,24 +23,24 @@ if exist "tests\integ\%TEST%.c" set EXTRA_INC=-Itests\testlib
 
 set NETIO_SRC=
 set NETIO_LIB=
-if "%TEST%"=="smoke_netio" set NETIO_SRC=src\cogo\netio_win.c
-if "%TEST%"=="smoke_netio" set NETIO_LIB=-lws2_32
-if "%TEST%"=="unit_netio" set NETIO_SRC=src\cogo\netio_win.c
-if "%TEST%"=="unit_netio" set NETIO_LIB=-lws2_32
-if "%TEST%"=="integ_core" set NETIO_SRC=src\cogo\netio_win.c
-if "%TEST%"=="integ_core" set NETIO_LIB=-lws2_32
-if "%TEST%"=="stress_writable" set NETIO_SRC=src\cogo\netio_win.c
-if "%TEST%"=="stress_writable" set NETIO_LIB=-lws2_32
+if "%TEST%"=="smoke_netio" set NETIO_SRC=src\cogo\netio_win.c src\cogo\fs_iocp_win.c
+if "%TEST%"=="smoke_netio" set NETIO_LIB=-lws2_32 -lpsapi
+if "%TEST%"=="unit_netio" set NETIO_SRC=src\cogo\netio_win.c src\cogo\fs_iocp_win.c
+if "%TEST%"=="unit_netio" set NETIO_LIB=-lws2_32 -lpsapi
+if "%TEST%"=="integ_core" set NETIO_SRC=src\cogo\netio_win.c src\cogo\fs_iocp_win.c
+if "%TEST%"=="integ_core" set NETIO_LIB=-lws2_32 -lpsapi
+if "%TEST%"=="stress_writable" set NETIO_SRC=src\cogo\netio_win.c src\cogo\fs_iocp_win.c
+if "%TEST%"=="stress_writable" set NETIO_LIB=-lws2_32 -lpsapi
 rem unit_sync (spsc/net poll bridge) and unit_boundary also reference netio symbols
-if "%TEST%"=="unit_sync" set NETIO_SRC=src\cogo\netio_win.c
-if "%TEST%"=="unit_sync" set NETIO_LIB=-lws2_32
-if "%TEST%"=="unit_boundary" set NETIO_SRC=src\cogo\netio_win.c
-if "%TEST%"=="unit_boundary" set NETIO_LIB=-lws2_32
+if "%TEST%"=="unit_sync" set NETIO_SRC=src\cogo\netio_win.c src\cogo\fs_iocp_win.c
+if "%TEST%"=="unit_sync" set NETIO_LIB=-lws2_32 -lpsapi
+if "%TEST%"=="unit_boundary" set NETIO_SRC=src\cogo\netio_win.c src\cogo\fs_iocp_win.c
+if "%TEST%"=="unit_boundary" set NETIO_LIB=-lws2_32 -lpsapi
 
 gcc -std=c11 -O2 -Wall -Wextra -static -D_WIN32_WINNT=0x0601 -Iinclude -Isrc -Isrc\cogo %EXTRA_INC% ^
    -o %TEST%_mingw.exe %TESTDIR%\%TEST%.c %TESTLIB_SRC% src\cogo\context.c ^
    src\cogo\scheduler.c src\cogo\sync.c src\cogo\chan.c src\cogo\spsc.c ^
-   src\cogo\timer.c %NETIO_SRC% ^
+   src\cogo\timer.c src\cogo\win_iocp_internal.c %NETIO_SRC% ^
    src\cogo\asm\make_x86_64_ms_pe_clang_gas.S src\cogo\asm\jump_x86_64_ms_pe_clang_gas.S ^
    -lwinmm %NETIO_LIB% || exit /b 1
 

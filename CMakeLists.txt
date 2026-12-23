@@ -51,8 +51,8 @@ if(WIN32)
         message(FATAL_ERROR
             "cogo: no Windows PE context pair for '${CMAKE_SYSTEM_PROCESSOR}'")
     endif()
-    add_library(cogo STATIC ${COGO_CORE} src/cogo/netio_win.c ${_cogo_asm})
-    target_link_libraries(cogo PUBLIC winmm ws2_32)
+    add_library(cogo STATIC ${COGO_CORE} src/cogo/netio_win.c src/cogo/fs_iocp_win.c src/cogo/win_iocp_internal.c ${_cogo_asm})
+    target_link_libraries(cogo PUBLIC winmm ws2_32 psapi)
 elseif(APPLE)
     if(_cogo_arch MATCHES "arm64|aarch64")
         set(_cogo_asm
@@ -101,7 +101,11 @@ else() # ELF: Linux / BSD / Android
             "cogo: no ELF context pair for '${CMAKE_SYSTEM_PROCESSOR}'; "
             "use scripts/build.sh targets or extend CMakeLists.txt")
     endif()
-    add_library(cogo ${COGO_CORE} src/cogo/netio.c ${_cogo_asm})
+    set(_cogo_fs_uring "")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+        set(_cogo_fs_uring src/cogo/fs_uring_linux.c)
+    endif()
+    add_library(cogo ${COGO_CORE} src/cogo/netio.c ${_cogo_fs_uring} ${_cogo_asm})
 endif()
 
 # ---- include contract: public = include/ only ------------------------------
@@ -177,7 +181,7 @@ install(EXPORT cogo-targets
 option(COGO_BUILD_TESTS "Build cogo smoke tests (ctest)" OFF)
 if(COGO_BUILD_TESTS)
     enable_testing()
-    foreach(t smoke_context smoke_sched smoke_chan smoke_spsc
+    foreach(t smoke_context smoke_sched smoke_sched_here smoke_chan smoke_spsc
               smoke_sync smoke_timer smoke_netio)
         add_executable(${t} tests/${t}.c)
         target_link_libraries(${t} PRIVATE cogo)
@@ -190,4 +194,9 @@ if(COGO_BUILD_TESTS)
         endif()
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+        add_executable(smoke_fs_hook tests/smoke_fs_hook.c)
+        target_link_libraries(smoke_fs_hook PRIVATE cogo)
+        add_test(NAME smoke_fs_hook COMMAND smoke_fs_hook)
+    endif()
 endif()
