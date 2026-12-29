@@ -7,7 +7,9 @@
  * counts / waitgroup add/done/count + negative-delta EINVAL / wg Go on
  * every exit path / wg wait canceled / once runs init exactly once across
  * coroutines AND OS threads / once self-deadlock detection / deadline
- * variants return EUNSUPPORTED until the timer module.
+ * variants: [CORO]-only calls return EUNSUPPORTED from an OS thread, the
+ * predicate trio validates its arguments (NULL pred EINVAL, m not held
+ * EPERM, negative timeout EINVAL).
  */
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 199309L /* nanosleep/CLOCK_MONOTONIC under -std=c11 */
@@ -397,6 +399,7 @@ static void test_cond_pc(void)
     CHECK(cogo_waitgroup_count(&wg) == 0, "waitgroup count back to 0");
     CHECK(cogo_cond_waiter_count(&s_pc_cond) == 0, "no waiters left parked");
     CHECK(cogo_cond_destroy(&s_pc_cond) == COGO_OK, "cond destroy (idle)");
+    CHECK(cogo_waitgroup_destroy(&wg) == COGO_OK, "wg destroy (idle)");
 }
 
 /* ---------------------------------------------------------------- */
@@ -570,25 +573,45 @@ static void test_once_self_deadlock(void)
 }
 
 /* ---------------------------------------------------------------- */
-/* 11. deadline variants are EUNSUPPORTED until the timer module     */
+/* 11. deadline variants: [CORO]-only calls refuse on an OS thread;  */
+/*     the predicate trio validates its arguments (9987aa6 contract) */
 /* ---------------------------------------------------------------- */
 
-static void test_deadline_unsupported(void)
+static int deadline_pred_true(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
+static void test_deadline_variants(void)
 {
     cogo_mutex m = COGO_MUTEX_INIT;
     cogo_cond cv = COGO_COND_INIT;
+    /* [CORO]-only: from a plain OS thread these return EUNSUPPORTED. */
     CHECK(cogo_mutex_lock_for(&m, 1000) == COGO_EUNSUPPORTED, "lock_for");
     CHECK(cogo_mutex_lock_until(&m, 0) == COGO_EUNSUPPORTED, "lock_until");
-    CHECK(cogo_cond_wait_for(&cv, &m, NULL, NULL) == COGO_EUNSUPPORTED,
-          "cond_wait_for");
-    CHECK(cogo_cond_wait_until(&cv, &m, 0, NULL, NULL) == COGO_EUNSUPPORTED,
-          "cond_wait_until");
-    CHECK(cogo_cond_wait_for_ms(&cv, &m, 1, NULL, NULL) == COGO_EUNSUPPORTED,
-          "cond_wait_for_ms");
+    /* The predicate trio is implemented [ANY] (since 9987aa6): NULL pred
+     * is EINVAL, a real pred without m held is EPERM, negative ms EINVAL. */
+    CHECK(cogo_cond_wait_for(&cv, &m, NULL, NULL) == COGO_EINVAL,
+          "cond_wait_for NULL pred");
+    CHECK(cogo_cond_wait_until(&cv, &m, 0, NULL, NULL) == COGO_EINVAL,
+          "cond_wait_until NULL pred");
+    CHECK(cogo_cond_wait_for_ms(&cv, &m, 1, NULL, NULL) == COGO_EINVAL,
+          "cond_wait_for_ms NULL pred");
+    CHECK(cogo_cond_wait_for(&cv, &m, deadline_pred_true, NULL) == COGO_EPERM,
+          "cond_wait_for without m held is EPERM");
+    CHECK(cogo_cond_wait_for_ms(&cv, &m, -1, deadline_pred_true, NULL) ==
+              COGO_EINVAL,
+          "cond_wait_for_ms negative timeout is EINVAL");
     cogo_waitgroup wg = COGO_WAITGROUP_INIT;
     /* wait_ms is implemented now (it used to be a stub returning
      * COGO_EUNSUPPORTED); a zero-count group returns immediately. */
     CHECK(cogo_waitgroup_wait_ms(&wg, 1) == COGO_OK, "wg wait_ms");
+    /* The calls above lazily built impls for cv/m/wg; free them so the suite
+     * stays leak-free under ASan (smoke_sync is not run with detect_leaks=0). */
+    CHECK(cogo_cond_destroy(&cv) == COGO_OK, "cond destroy (idle)");
+    CHECK(cogo_mutex_destroy(&m) == COGO_OK, "mutex destroy (idle)");
+    CHECK(cogo_waitgroup_destroy(&wg) == COGO_OK, "wg destroy (idle)");
 }
 
 /* ---------------------------------------------------------------- */
@@ -1352,7 +1375,7 @@ int main(void)
     RUN_TEST(test_wg_wait_canceled, "wg wait canceled");
     RUN_TEST(test_once_concurrent, "once across coroutines + threads");
     RUN_TEST(test_once_self_deadlock, "once self-deadlock");
-    RUN_TEST(test_deadline_unsupported, "deadline variants EUNSUPPORTED");
+    RUN_TEST(test_deadline_variants, "deadline variants: coro-only + pred contract");
     RUN_TEST(test_mutex_lifecycle, "mutex init/destroy lifecycle");
     RUN_TEST(test_handoff_fairness, "handoff fairness");
     RUN_TEST(test_rwm_basic, "rwmutex basic shapes");
